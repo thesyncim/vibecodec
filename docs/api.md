@@ -1,0 +1,80 @@
+# API Reference
+
+## Package `columnbatch`
+
+Import path: `github.com/thesyncim/vibecodec/columnbatch`
+
+### Constants & Sentinel Errors
+
+- `MaxBatchRows = 4096`, `MaxWideStripeRows = 65536`, `MaxBatchCols = 4096`, `NullWordsPerBatch = 64`, `MaxCellLen = (1 << 24) - 1`
+- `StripeVersion uint8 = 1`, `StripeMagic = [4]byte{'V', 'C', 'S', 'B'}`
+- Errors: `ErrCorruptStream`, `ErrBadMagic`, `ErrBadVersion`, `ErrBadFlags`, `ErrBadCRC`, `ErrInvalidBatch`, `ErrInvalidColumn`, `ErrInvalidEncoding`, `ErrBoundsExceeded`
+
+### Core Types
+
+- `ColType`: `TypeInt64`, `TypeFloat64`, `TypeBool`, `TypeBytes`, `TypeDecimal`, `TypeDynamic`
+- `DynamicKind`: tagged kind for `TypeDynamic` cells
+- `Encoding`: `EncRaw`, `EncDeltaFOR`, `EncDict`, `EncRLE`, `EncConst`, `EncAllNull`, `EncLZ4`, `EncDoD`, `EncALP`, `EncFSST`, `EncTemplate` (with `String() string`)
+- `CompareOp`: `OpEQ`, `OpNE`, `OpLT`, `OpLE`, `OpGT`, `OpGE`
+- `ColSpec`: column descriptor (`Name`, `Type`, `Scale`)
+- `Column`: flat scalar slices + `Arena []byte` + `Refs []uint64` + null bitmap; append/read/view/dict helpers (`AppendInt64`, `AppendFloat64`, `AppendBool`, `AppendBytes`, `AppendString`, `AppendDecimal`, `AppendNull`, `AppendDynamic*`, `Int64`, `Float64`, `Bool`, `Bytes`, `Dynamic*`, `ViewInt64`, `ViewFloat64`, `View*Wide`, `HasNulls`, `IsNull`, `SetNull`, `ClearNull`, `NullCount`, `HasDict`, `DictBytes`, `Reset`, `Init`)
+- `Batch`: up to `MaxBatchRows` rows with optional `Sel []uint16` (`GetBatch`, `PutBatch`, `Reset`, `ResetWorkspace`, `ResetSchema`, `ResetSchemaFrom`, `ActiveSel`, `SetSel`, `ClearSel`, `NumActiveRows`, `AppendRowFrom`, `AppendRowForEncoding`, `ExtractRowInto`, `SliceRowsInto`)
+- `WideBatch`: up to `MaxWideStripeRows` rows (`Reset`, `ResetSchema`)
+- `StripeEncoder`: reusable stripe encoder (`EncodeBatch`, `EncodeWideStripe`, `ResetScratch`)
+- `StripeBufLease`: `vibemem.TieredSlab`-backed buffer lease (`Bytes`, `IsOffHeap`, `Release`)
+- `VerifiedStripe`: pre-validated stripe handle (`OpenVerifiedStripe`, `NumCols`, `ColEncoding`, `FilterInt64Range`, `FilterFloat64Range`, `FilterDictEq`, `FilterDictRange`, `MatchTextEq`, `MatchTextLikeRange`)
+- `CompressedOpScratch`: reusable scratch for compressed-domain ops
+- `EncodedDictCodeMap`, `DictAggOp`, `DictGroupAgg`, `TimeBucketCount`, `TimeBucketAggOp`, `TimeBucketAggSpec`, `TimeBucketAggState`, `TimeBucketDictKey`, `TimeBucketDictResult`, `JoinMode`, `JoinPair`
+
+### Stripe Encoding, Validation & Slab Leasing
+
+- `EncodeBatch(dst []byte, b *Batch) ([]byte, error)`
+- `EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, error)`
+- `EncodeBatchSlab(b *Batch) ([]byte, StripeBufLease, error)`
+- `AcquireStripeBuf(minBytes int) StripeBufLease`
+- `ValidateStripe(src []byte) (numCols, numRows int, err error)`
+- `ValidateWideStripe(src []byte) (numCols, numRows int, err error)`
+- `MatchesStripeSchema(src []byte, b *Batch) bool`
+- `StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error`
+- `DecodeBatchInto(dst *Batch, src []byte) error`
+- `DecodeBatchProjectedInto(dst *Batch, src []byte, cols []int) error`
+- `DecodeBatchProjectedTrustedCRCInto(dst *Batch, src []byte, cols []int) error`
+- `DecodeRowProjectedInto(dst *Batch, src []byte, rowIdx int, cols []int) error`
+- `DecodeRowProjectedTrustedCRCInto(dst *Batch, src []byte, rowIdx int, cols []int) error`
+- `DecodeWideStripeChunkInto(dst *Batch, src []byte, rowStart, rowCount int, cols []int) error`
+- `DecodeWideStripeChunkWithScratchInto(...)`
+- `DecodeSelectedRowsInto(...)`
+
+### Vectorized Kernels & Bit-Packing
+
+- Filtering: `FilterInt64`, `FilterFloat64`, `FilterDictCodes`, `FilterBytesEQ`, `FilterBytesPrefix`, `FilterIsNull`, `FilterNotNull`
+- Aggregates: `SumInt64`, `MinMaxInt64`, `SumFloat64`, `CountNonNull`
+- Hashing: `HashColumn64`, `MixHash64`, `CanonicalHash64`, `CanonicalHash64Int64`
+- Refs & null words: `PackRef`, `UnpackRef`, `NullWords`
+- FOR/Delta bit-packing: `PackedByteLen`, `PackFORInt64`, `UnpackFORInt64`, `PackDeltaInt64`, `UnpackDeltaInt64`
+
+### Compressed-Domain Operators
+
+- `FilterEncodedInt64Range`, `FilterEncodedFloat64Range`
+- `BuildEncodedDictCodeMap`, `FilterEncodedDictEq`, `FilterEncodedDictRange`, `FilterEncodedDictLike`
+- `MatchEncodedTextEq`, `MatchEncodedTextLike`, `MatchEncodedTextLikeRange`
+- `AggregateEncodedTimeBuckets`, `AggregateEncodedTimeBucketDict`, `GroupByEncodedDict`
+- `JoinEncodedDictStripes`, `ProbeEncodedDictSelected`, `JoinSmallDimBytesToEncodedFact`, `JoinSmallDimInt64ToEncodedFact`
+
+---
+
+## Package `colview`
+
+Import path: `github.com/thesyncim/vibecodec/colview`
+
+### Constants & Errors
+
+- `ColKind`: `ColInvalid`, `ColInt64`, `ColFloat64`, `ColBool`, `ColDictText` (with `String() string`)
+- Errors: `ErrInvalidShape`, `ErrInvalidNullBitmap`, `ErrInvalidKind`
+
+### Helpers & Types
+
+- `NullBitmapWords(rows int) int`, `IsNullBit(nulls []uint64, row int) bool`, `HasAnyNull(nulls []uint64, rows int) bool`
+- `TableReader`: read-only interface implemented by `TableView`
+- `ColView`: non-owning single-column view (`Name`, `Kind`, `RowCount`, `Ints`, `Floats`, `Bools`, `DictCodes`, `Dict`, `Nulls`; methods `Len`, `NullBitmap`, `IsNull`, `Int64`, `Float64`, `Bool`, `DictBytes`, `Validate`)
+- `TableView`: non-owning multi-column view (`NewTableView`, `Len`, `NumCols`, `Kind`, `Col`, `ColName`, `FindCol`, `NullBitmap`, `IsNull`, `Int64`, `Float64`, `Bool`, `DictBytes`, `Int64Slice`, `Float64Slice`, `BoolSlice`, `Validate`)

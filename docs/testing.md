@@ -1,0 +1,51 @@
+# Testing & Verification
+
+## Local Checks
+
+```bash
+go vet ./...
+go test -race -count=1 ./...
+GOEXPERIMENT=simd go test -count=1 ./...
+go test -run=^$ -fuzz=FuzzValidateAndDecodeStripe -fuzztime=2s ./columnbatch
+```
+
+## Example Tests
+
+Runnable `Example*` doc tests live in:
+
+- `columnbatch/example_test.go` — `ExampleEncodeBatch`, `ExampleEncodeBatchSlab`
+- `colview/example_test.go` — `ExampleTableView`
+
+## Fuzzing
+
+- `columnbatch/fuzz_test.go` — `FuzzValidateAndDecodeStripe` validates and decodes arbitrary byte streams into a pooled `Batch`, asserting no panics and that every successfully decoded non-empty batch round-trips through `EncodeBatch`.
+
+## Benchmarks
+
+```bash
+GOEXPERIMENT=simd go test -bench=. -benchmem -benchtime=500ms ./columnbatch ./colview
+```
+
+Key benchmark suites include:
+
+- `columnbatch/columnbatch_bench_test.go` — `FilterInt64_4096`, `SumInt64_4096`, `MinMaxInt64_4096`, `SumFloat64_4096`, `HashColumn64_Int64_4096`, `StripeEncode_4096`, `StripeDecodeInto_Warm_4096`, `StripeEncode_HighCard_4096`, `FilterBytesEQ_Dict_4096`, `FilterBytesPrefix_Dict_4096`, `UnpackFORInt64_4096`, `UnpackDeltaInt64_4096`, `UnpackUint32_4096`
+- `columnbatch/swar_filter_bitset_test.go` — `BenchmarkSWARFilterPackedBitset_4096`
+- `columnbatch/stripe_row_decode_test.go` — `BenchmarkDecodeRowProjectedVsFull4096`
+- `columnbatch/compressed_ops_test.go` — `BenchmarkNewCodecsVsLZ4`, `BenchmarkMatchEncodedTextLikeLongPattern`
+- `columnbatch/codec_turbo_test.go` — `BenchmarkCodecTurbo`
+- `colview/view_test.go` — `BenchmarkColViewInt64Scan`
+
+## CI Matrix (`.github/workflows/ci.yml`)
+
+Every push and pull request runs:
+
+1. `go vet ./...`
+2. `go test -race -count=1 ./...`
+3. `GOEXPERIMENT=simd go test -count=1 ./...`
+4. `go test -run=^$ -fuzz=FuzzValidateAndDecodeStripe -fuzztime=2s ./columnbatch`
+5. 5-target cross-build:
+   - `GOOS=linux GOARCH=amd64 GOEXPERIMENT=simd go build ./...`
+   - `GOOS=linux GOARCH=arm64 go build ./...`
+   - `GOOS=linux GOARCH=386 go build ./...`
+   - `GOOS=windows GOARCH=386 go build ./...`
+   - `GOOS=windows GOARCH=amd64 go build ./...`

@@ -1,0 +1,128 @@
+# vibecodec
+
+Pure-Go, zero-CGO SIMD columnar batch execution and compression codecs (`columnbatch`, `colview`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
+
+## Guarantees
+
+- **Go 1.27+, zero CGO**: builds cleanly across `linux/amd64` (`GOEXPERIMENT=simd`), `linux/arm64`, `linux/386`, `windows/amd64`, and `windows/386`.
+- **Zero `unsafe` in repository source**: all batch storage, SWAR bitset filters, FSST symbol tables, and `VCSB` stripe codecs are bounds-safe pure Go.
+- **GC-invisible layout**: flat scalar slices (`[]int64`, `[]float64`, `[]uint64`, `[]uint8`, `[]uint32`, `[]byte`) with packed `Arena` refs (`(off << 24) | len`) — zero Go pointers per row or cell.
+- **Zero steady-state allocations**: pooled `Batch`/`StripeEncoder` instances (poison-aware via `vibekit/bufpoison`), shared Castagnoli CRC-32C (`vibekit/crc32c`), and tiered off-heap slab stripe buffers (`vibemem.TieredSlab`).
+- **Hardware SIMD with bit-identical scalar fallbacks**: optional Go 1.27 `GOEXPERIMENT=simd` (`simd/archsimd`) kernels on `arm64` (NEON) and `amd64` (AVX2 runtime-gated).
+
+## Packages
+
+| Package | Purpose |
+| :--- | :--- |
+| [`columnbatch`](columnbatch/) | GC-invisible vectorized batches (`MaxBatchRows = 4096`, `WideBatch` up to `65536`), `VCSB` stripe codec with 11 encodings, direct compressed-domain filters/aggregates/joins/text matching, SIMD/SWAR kernels, FOR/Delta bit-packing, and `vibemem.TieredSlab` stripe leasing |
+| [`colview`](colview/) | Pure-stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) and 32-bit-safe null bitmap helpers |
+
+Internal support package:
+- `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.
+
+## Encoding Matrix (`VCSB` v1)
+
+| Encoding | ID | Best For |
+| :--- | :---: | :--- |
+| `EncRaw` | 1 | Uncompressed typed columns and null bitmaps |
+| `EncDeltaFOR` | 2 | Delta / Frame-of-Reference bit-packed integers |
+| `EncDict` | 3 | Low/medium-cardinality columns (`<= 2048` entries, inline head/tail fast path for `<= 16 B` cells) |
+| `EncRLE` | 4 | Long constant runs |
+| `EncConst` | 5 | Single constant non-null value |
+| `EncAllNull` | 6 | All-NULL columns (zero value payload) |
+| `EncLZ4` | 7 | General-purpose block compression (`pierrec/lz4/v4`) |
+| `EncDoD` | 8 | Regular integer and timestamp series (delta-of-delta) |
+| `EncALP` | 9 | Lossless floating-point values with exception patching |
+| `EncFSST` | 10 | Pure-Go bounds-safe Fast Static Symbol Table text compression |
+| `EncTemplate` | 11 | Semi-structured text and log lines (up to 16 templates, 16 typed slots) |
+
+## Quickstart
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"github.com/thesyncim/vibecodec/columnbatch"
+)
+
+func main() {
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+
+	b.ResetSchema(
+		columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64},
+		columnbatch.ColSpec{Name: "region", Type: columnbatch.TypeBytes},
+		columnbatch.ColSpec{Name: "metric", Type: columnbatch.TypeFloat64},
+	)
+	for i := range 4 {
+		b.Cols[0].AppendInt64(int64(i + 1))
+		b.Cols[1].AppendString("us-east-1")
+		b.Cols[2].AppendFloat64(float64(i) * 2.5)
+	}
+	b.Rows = 4
+
+	wire, lease, err := columnbatch.EncodeBatchSlab(b)
+	if err != nil {
+		panic(err)
+	}
+	defer lease.Release()
+
+	out := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(out)
+	if err := columnbatch.DecodeBatchInto(out, wire); err != nil {
+		panic(err)
+	}
+	sel := columnbatch.FilterInt64(columnbatch.OpGE, &out.Cols[0], 3, nil, nil)
+	sum, count, _ := columnbatch.SumInt64(&out.Cols[0], sel)
+	fmt.Printf("matched=%d sum=%d\n", count, sum)
+}
+```
+
+## Benchmarks
+
+Measured on **Apple M4 Max**, `go1.27.0 darwin/arm64`, `GOEXPERIMENT=simd`, `GOMAXPROCS=2`, `-benchmem -benchtime=500ms`:
+
+| Package | Benchmark | Time | Throughput | Alloc |
+| :--- | :--- | ---: | ---: | ---: |
+| `columnbatch` | `FilterInt64_4096` | 2,814 ns/op | 11,645.53 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `SumInt64_4096` | 3,061 ns/op | 10,706.62 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `MinMaxInt64_4096` | 5,184 ns/op | 6,321.48 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `SumFloat64_4096` | 2,599 ns/op | 12,609.56 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `HashColumn64_Int64_4096` | 33,878 ns/op | 967.24 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `StripeEncode_4096` | 1,092,808 ns/op | 18.61 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `StripeDecodeInto_Warm_4096` | 28,164 ns/op | 722.27 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `StripeEncode_HighCard_4096` | 20,530,942 ns/op | 2.61 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `FilterBytesEQ_Dict_4096/hit` | 3,278 ns/op | — | 0 B/op, 0 allocs/op |
+| `columnbatch` | `FilterBytesEQ_Dict_4096/miss` | 39.13 ns/op | — | 0 B/op, 0 allocs/op |
+| `columnbatch` | `FilterBytesPrefix_Dict_4096` | 3,330 ns/op | — | 0 B/op, 0 allocs/op |
+| `columnbatch` | `UnpackFORInt64_4096/bw8` | 2,858 ns/op | 11,466.99 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `UnpackFORInt64_4096/bw12` | 2,472 ns/op | 13,256.40 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `UnpackFORInt64_4096/bw16` | 1,689 ns/op | 19,401.71 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `UnpackDeltaInt64_4096/bw1` | 2,315 ns/op | 14,154.57 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `UnpackDeltaInt64_4096/bw8` | 3,469 ns/op | 9,446.81 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `UnpackUint32_4096/bw4` | 1,679 ns/op | 9,760.03 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `UnpackUint32_4096/bw8` | 1,470 ns/op | 11,146.08 MB/s | 0 B/op, 0 allocs/op |
+| `columnbatch` | `SWARFilterPackedBitset_4096/bw8` | 8,543 ns/op | — | 0 B/op, 0 allocs/op |
+| `colview` | `ColViewInt64Scan` | 4,747 ns/op | — | 0 B/op, 0 allocs/op |
+
+## Documentation
+
+- [Documentation Index](docs/README.md)
+- [Architecture](docs/architecture.md)
+- [API Reference](docs/api.md)
+- [Testing & Verification](docs/testing.md)
+
+## Verification
+
+```bash
+go vet ./...
+go test -race -count=1 ./...
+GOEXPERIMENT=simd go test -count=1 ./...
+go test -run=^$ -fuzz=FuzzValidateAndDecodeStripe -fuzztime=2s ./columnbatch
+```
+
+## License
+
+[MIT](LICENSE)
