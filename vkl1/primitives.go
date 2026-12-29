@@ -15,10 +15,12 @@ const (
 	// CommonPrimaryLeafMaxExtentBytes bounds a single leaf extent (64 KiB).
 	CommonPrimaryLeafMaxExtentBytes = 64 << 10
 
-	// CompactStreamFront identifies front-coded key streams.
-	CompactStreamFront uint8 = 1
-	// CompactStreamAlphabet identifies alphabet-packed key streams.
-	CompactStreamAlphabet uint8 = 7
+	// CompactStreamFront identifies front-coded key streams (matching
+	// compactstream.KindFront).
+	CompactStreamFront uint8 = 3
+	// CompactStreamAlphabet identifies alphabet-packed key streams (matching
+	// compactstream.KindAlphabet).
+	CompactStreamAlphabet uint8 = 9
 
 	compactStreamFront    = CompactStreamFront
 	compactStreamAlphabet = CompactStreamAlphabet

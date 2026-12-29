@@ -26,6 +26,15 @@ type PointLookupScratch struct {
 	alphaCode      [256]uint8
 }
 
+// VKL1 returns the cached ephemeral VKL1 restart-block locator model so
+// callers can inspect its state or disable it for benchmarking.
+func (sc *PointLookupScratch) VKL1() *vkl1.LeafModel {
+	if sc == nil {
+		return nil
+	}
+	return &sc.vkl1
+}
+
 // Reset clears all cached lookup state.
 func (sc *PointLookupScratch) Reset() {
 	if sc == nil {
