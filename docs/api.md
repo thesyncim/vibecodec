@@ -124,3 +124,60 @@ Import path: `github.com/thesyncim/vibecodec/backupimage`
 - `Codec`: `NewCodec`, `ChunkSize`, `EncodeChunkInto`, `DecodeChunkInto`, `EncodeAllInto`, `DecodeAllInto`
 - `StreamWriter`: `NewStreamWriter`, `Write`, `Close`, `Reset`, `Stats`
 - `StreamReader`: `NewStreamReader`, `Read`, `Reset`, `Stats`
+
+---
+
+## Package `rans`
+
+Import path: `github.com/thesyncim/vibecodec/rans`
+
+- Errors: `ErrRANSCorrupt`, `ErrRANSInputLimit`
+- Types: `RANSMode` (`RANSModeRaw`, `RANSModeConst`, `RANSModeRANS`, `RANSModeDeltaRANS`, `RANSModeXorRANS`), `RANSScratch`
+- Functions: `EncodeRANSInto`, `EncodeRANSModeInto`, `DecodeRANSInto`
+
+---
+
+## Package `alp`
+
+Import path: `github.com/thesyncim/vibecodec/alp`
+
+- Errors: `ErrALPCorrupt`, `ErrALPWrongMode`
+- Types: `ALPMode`, `ALPDecimal`, `ALPScratch`, `ALPView`, `ColumnSpan`
+- Functions & methods: `OpenALP`, `EncodeALPFloat64Into`, `EncodeALPDecimalStringsInto`, `ALPView.Mode`, `ALPView.Rows`, `ALPView.Exceptions`, `ALPView.Scale`, `ALPView.DecodeALPFloat64Into`, `ALPView.DecodeALPDecimalStringInto`, `ALPView.DecodeAllALPDecimalStringsInto`, `ALPView.CountALPFloat64Range`, `ALPView.FilterALPFloat64RangeInto`, `ALPView.FilterALPDecimalRangeInto`
+
+---
+
+## Package `bwv1`
+
+Import path: `github.com/thesyncim/vibecodec/bwv1`
+
+- Errors: `ErrBWV1Corrupt`, `ErrBWV1Op`
+- Types: `BWV1Op` (`BWV1OpEq`, `BWV1OpGT`, `BWV1OpGE`, `BWV1OpLT`, `BWV1OpLE`, `BWV1OpBetween`), `BWV1Column`
+- Functions & methods: `EncodeBWV1Int64`, `EncodeBWV1Uint64`, `OpenBWV1View`, `BWV1Column.Count`, `BWV1Column.Signed`, `BWV1Column.FirstDiffBank`, `BWV1Column.StoredBanks`, `BWV1Column.DataBytes`, `BWV1Column.MinMaxKeys`, `BWV1Column.DecodeInt64At`, `BWV1Column.DecodeUint64At`, `BWV1Column.CountInt64`, `BWV1Column.CountUint64`, `BWV1Column.FilterInt64Into`, `BWV1Column.FilterUint64Into`
+
+---
+
+## Package `structuralfsst`
+
+Import path: `github.com/thesyncim/vibecodec/structuralfsst`
+
+- Errors: `ErrStructuralCorrupt`, `ErrStructuralRowOutOfRange`, `ErrStructuralWrongKind`
+- Types: `StructuralKind` (`StructuralRaw`, `StructuralFSST`, reserved `StructuralTimestamp`/`StructuralUUID`/`StructuralIP`), `Scratch`, `Column`
+- Functions & methods: `EncodeInto`, `EncodeBoundedInto`, `Open`, `OpenInto`, `AppendQuotedAdmitted`, `Column.Kind`, `Column.Rows`, `Column.DecodeRow`
+
+---
+
+## Package `codec`
+
+Import path: `github.com/thesyncim/vibecodec/codec`
+
+- Magics: `ALPMagic` (`AFM1`), `XCR1Magic` (`XCR1`), `FormulaMagic` (`FRL1`), `HexPackMagic` (`HXP1`), `ShredMagic` (`GSH1`), `TreeMagic` (`CTR1`), `UnifiedTableMagic` (`UCT1`)
+- Errors: `ErrALPCorrupt`, `ErrCondCorrupt`, `ErrXCR1Corrupt`, `ErrFormulaCorrupt`, `ErrShredCorrupt`, `ErrUnifiedTableCorrupt`, `ErrHexPackCorrupt`, `ErrTreeCorrupt`
+- `AFM1`: `ALPMode`, `ALPFrame`, `ALPDecodeScratch`, `MarshalALPInto`, `OpenALPFrame`
+- Conditional MDL: `CondColumn`, `CondEdge`, `CondLearnOptions`, `CondModel`, `CondPatch`, `LearnCondModel`, `OpenCondModel`, `OpenCondColumn`, `SelectOptimalBitWidth`
+- `XCR1`: `XCR1Kind`, `XCR1Mode`, `XCR1Column`, `XCR1ColumnMeta`, `XCR1Decoded`, `XCR1Scratch`, `ParseXCR1Header`, `EncodeXCR1Into`, `DecodeXCR1Into`, `DecodeXCR1RowAt`
+- `FRL1`: `FormulaColKind`, `FormulaColMeta`, `FormulaColumn`, `FormulaFrame`, `FormulaOp`, `FormulaScratch`, `EncodeFormulaInto`, `OpenFormulaFrame`
+- `HXP1`: `HexPackFrame`, `TryEncodeHexPackInto`, `OpenHexPack`
+- `GSH1`: `ShredEncodeScratch`, `ShredFrame`, `MarshalShredInto`, `MarshalShredWithScratchInto`, `OpenShredFrame`
+- `CTR1`: `TreeColKind`, `TreeColStats`, `TreeColumn`, `TreeDecodeScratch`, `TreeEncodeScratch`, `TreeFrame`, `TreeStats`, `TreeStrategy`, `EncodeTreeInto`, `EncodeTreeWithScratchInto`, `OpenTree`
+- `UCT1`: `UnifiedBackend`, `UnifiedColKind`, `UnifiedColumn`, `UnifiedDecoded`, `UnifiedTableScratch`, `UnifiedTableStats`, `EncodeUnifiedTableInto`, `DecodeUnifiedTableInto`

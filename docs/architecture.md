@@ -8,6 +8,11 @@
 - `colview` — pure stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) for non-owning columnar inspection with bounds checks and 32-bit-safe null bitmap helpers.
 - `pipe` — pointer-free compressed-domain operators over FOR-delta blocks, RLE runs, flat string dictionaries, and functional-dependency mappings, plus 256-way cacheline write-combining radix-partitioned SWAR hash joins and group-by aggregations. Uses `github.com/thesyncim/vibekit/bytemap` for zero-alloc byte-slice lookups.
 - `backupimage` — authenticated `BKI1` streaming backup image codec with chunked LZ4 compression (`github.com/pierrec/lz4/v4`) and Castagnoli CRC-32C integrity verification (`github.com/thesyncim/vibekit/crc32c`).
+- `rans` — `VRA1` 8-lane interleaved rANS entropy codec supporting raw, constant, rANS, delta-rANS, and xor-rANS payloads with pooled scratch (`github.com/thesyncim/vibemem/memlife`) and Castagnoli CRC-32C framing (`github.com/thesyncim/vibekit/crc32c`).
+- `alp` — `ALP1` Adaptive Lossless Floating-Point and exact JSON decimal spelling codec with SIMD decode kernels (`arm64` NEON, `amd64` AVX-512 runtime-gated) and compressed-domain range filtering.
+- `bwv1` — `BWV1` MSB-first ByteSlice / BitWeaving-V columnar view with leading constant bank elision, sign-bit flipped order preservation, and SIMD (`arm64` NEON, `amd64` AVX2 runtime-gated) predicate evaluation.
+- `structuralfsst` — standalone structural `VS` v1 FSST string-column codec with 16-row offset checkpoints, O(1) random access, SIMD escape scanning (`arm64` NEON, `amd64` AVX2), and a 2-hit admission lock-free decoder cache.
+- `codec` — multi-frame columnar codecs layered on `rans`, `vibemem/memlife`, `vibekit/bytemap`, and `vibekit/crc32c`: `AFM1` (ALP+Markov float64), `XCR1` (cross-column FD quotient), `FRL1` (formula synthesis), `HXP1` (hex-pack), `GSH1` (shred), `CTR1` (tree), `UCT1` (unified table), and conditional MDL coding.
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper (`Pool[T]`) and slice reuse helpers (`ReuseCap`, `ReuseBytes`) backed by `github.com/thesyncim/vibekit/bufpoison`.
 
 ## GC-Invisible Columnar Memory Model

@@ -1,6 +1,6 @@
 # vibecodec
 
-Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs, compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
+Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `alp`, `bwv1`, `structuralfsst`, `codec`), compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
 
 ## Guarantees
 
@@ -18,6 +18,11 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs, compressed-
 | [`colview`](colview/) | Pure-stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) and 32-bit-safe null bitmap helpers |
 | [`pipe`](pipe/) | Pointer-free compressed-domain execution operators (FOR-delta blocks, RLE aggregates/grouping, dict-code filters/joins/grouping, functional-dependency filters) and 256-way radix-partitioned SWAR hash joins and group-by aggregations |
 | [`backupimage`](backupimage/) | Authenticated `BKI1` streaming backup image codec with chunked LZ4 compression (`pierrec/lz4/v4`), per-header/chunk/EOF Castagnoli CRC-32C verification (`vibekit/crc32c`), and O(chunkSize) reusable `Codec`/`StreamWriter`/`StreamReader` buffers |
+| [`rans`](rans/) | `VRA1` 8-lane interleaved rANS entropy codec with raw/const/rANS/delta-rANS/xor-rANS modes, pooled scratch (`vibemem/memlife`), and Castagnoli CRC-32C framing (`vibekit/crc32c`) |
+| [`alp`](alp/) | `ALP1` Adaptive Lossless Floating-Point and exact JSON decimal spelling codec with SIMD (`arm64` NEON / `amd64` AVX-512) decode and compressed-domain range filtering |
+| [`bwv1`](bwv1/) | `BWV1` MSB-first ByteSlice / BitWeaving-V columnar view with leading constant bank elision and SIMD (`arm64` NEON / `amd64` AVX2) predicate scans |
+| [`structuralfsst`](structuralfsst/) | Standalone structural `VS` v1 FSST string-column codec with 16-row offset checkpoints, O(1) random access, SIMD escape scanning, and a 2-hit lock-free decoder cache |
+| [`codec`](codec/) | Multi-frame columnar codecs: `AFM1` (ALP+Markov float64), `XCR1` (cross-column FD quotient), `FRL1` (formula synthesis), `HXP1` (hex-pack), `GSH1` (grammar/prefix shred), `CTR1` (tree), `UCT1` (unified table), and conditional MDL coding |
 
 Internal support package:
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.
