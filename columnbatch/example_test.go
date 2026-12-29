@@ -67,3 +67,15 @@ func ExampleEncodeBatchSlab() {
 	// Output:
 	// cols=1 rows=8 valid=true
 }
+
+func ExampleEncodeKeyBlockInto() {
+	keys := [][]byte{[]byte("k-001"), []byte("k-002"), []byte("k-005")}
+	block, err := columnbatch.EncodeKeyBlockInto(nil, keys)
+	if err != nil {
+		panic(err)
+	}
+	row, ok := columnbatch.FindKeyInBlock(block, len(keys), []byte("k-002"))
+	fmt.Printf("row=%d ok=%v\n", row, ok)
+	// Output:
+	// row=1 ok=true
+}
