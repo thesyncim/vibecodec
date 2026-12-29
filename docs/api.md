@@ -141,9 +141,10 @@ Import path: `github.com/thesyncim/vibecodec/rans`
 
 Import path: `github.com/thesyncim/vibecodec/alp`
 
+- Constants: `HeaderLen` (`16`)
 - Errors: `ErrALPCorrupt`, `ErrALPWrongMode`
 - Types: `ALPMode`, `ALPDecimal`, `ALPScratch`, `ALPView`, `ColumnSpan`
-- Functions & methods: `OpenALP`, `EncodeALPFloat64Into`, `EncodeALPDecimalStringsInto`, `ALPView.Mode`, `ALPView.Rows`, `ALPView.Exceptions`, `ALPView.Scale`, `ALPView.DecodeALPFloat64Into`, `ALPView.DecodeALPDecimalStringInto`, `ALPView.DecodeAllALPDecimalStringsInto`, `ALPView.CountALPFloat64Range`, `ALPView.FilterALPFloat64RangeInto`, `ALPView.FilterALPDecimalRangeInto`
+- Functions & methods: `OpenALP`, `EncodeALPFloat64Into`, `EncodeALPDecimalStringsInto`, `FormatCanonicalDecimal`, `CountRangeInt64`, `ALPScratch.RetainedBytes`, `ALPView.Mode`, `ALPView.Rows`, `ALPView.Exceptions`, `ALPView.Scale`, `ALPView.Width`, `ALPView.Base`, `ALPView.DeltaBase`, `ALPView.MinVal`, `ALPView.MaxVal`, `ALPView.Packed`, `ALPView.ExcPosAt`, `ALPView.ExcLenAt`, `ALPView.FindExcIndex`, `ALPView.DecodeALPFloat64Into`, `ALPView.DecodeALPDecimalStringInto`, `ALPView.DecodeAllALPDecimalStringsInto`, `ALPView.CountALPFloat64Range`, `ALPView.FilterALPFloat64RangeInto`, `ALPView.CountALPDecimalRange`, `ALPView.FilterALPDecimalRangeInto`
 
 ---
 
@@ -161,9 +162,16 @@ Import path: `github.com/thesyncim/vibecodec/bwv1`
 
 Import path: `github.com/thesyncim/vibecodec/structuralfsst`
 
+- Constants: `HeaderLen` (`8`), `OffsetBlockRows` (`16`), `MaxRows` (`1 << 24`), `EscapeCode` (`255`), `MaxSymbols` (`255`), `MaxSymLen` (`8`)
 - Errors: `ErrStructuralCorrupt`, `ErrStructuralRowOutOfRange`, `ErrStructuralWrongKind`
-- Types: `StructuralKind` (`StructuralRaw`, `StructuralFSST`, reserved `StructuralTimestamp`/`StructuralUUID`/`StructuralIP`), `Scratch`, `Column`
-- Functions & methods: `EncodeInto`, `EncodeBoundedInto`, `Open`, `OpenInto`, `AppendQuotedAdmitted`, `Column.Kind`, `Column.Rows`, `Column.DecodeRow`
+- Types: `StructuralKind` (`StructuralRaw`, `StructuralFSST`, reserved `StructuralTimestamp`/`StructuralUUID`/`StructuralIP`), `Scratch`, `Column`, `OffsetIndex`, `Table`, `Decoder`, `CachedDecoder`
+- Frame & helper functions: `EncodeInto`, `TryEncodeInto`, `EncodeBoundedInto`, `Open`, `OpenInto`, `AppendQuotedAdmitted`, `HasHeader`, `AppendHeader`, `SymbolHeaderSize`, `SerializedHeader`, `Mask`, `LoadUpTo8`, `DecodeWithTables`, `BuildSampleInto`, `EncodeOffsets`, `EncodeOffsetsFromLens`, `ParseOffsets`, `ParseDecoderHeader`, `LookupOrCacheDecoderInto`
+- `Column` methods: `Kind`, `Rows`, `DecodeRow`, `DecodeAll`
+- `Scratch` methods: `SetHintBody`, `ClearBorrowed`, `RetainedBytes`, `Table`, `TrainTable`, `CompBuf`, `SetCompBuf`, `GrowCompLens`
+- `OffsetIndex` methods: `LenWidth`, `Rows`, `Bases`, `Lens`, `RowLen`, `RowBounds`, `RowSpan`, `TotalBytes`, `Validate`, `ValidateFSST`
+- `Table` methods: `Reset`, `Count`, `Len`, `Val`, `HeaderBytes`, `Add`, `Contains`, `ParseFromBody`, `FindLongest`, `EncodeRow`, `AppendCanonicalHeader`
+- `Decoder` methods: `Reset`, `SymCount`, `Syms`, `Lens`, `Offsets`, `Data`, `DecodedLen`, `Decode`, `DecodeAll`, `ParseMode`, `ParseTable`
+- `CachedDecoder` methods: `SymCount`, `Syms`, `Lens`
 
 ---
 

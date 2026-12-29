@@ -39,7 +39,7 @@ Key benchmark suites include:
 - `colview/view_test.go` — `BenchmarkColViewInt64Scan`
 - `pipe/compressed_domain_exec_test.go`, `pipe/compressed_exec_test.go`, `pipe/radix_hash_test.go`, `pipe/radix_hash_fast_test.go` — compressed-domain and radix SWAR benchmarks
 - `backupimage/stream_test.go` — `BenchmarkBackupImage1MiB`
-- `rans/rans_column_codec_test.go`, `alp/alp_test.go`, `bwv1/bwv1_byteslice_test.go`, `structuralfsst/structural_fsst_cache_test.go`, `structuralfsst/structural_fsst_noscan_test.go` — entropy, ALP float/decimal, BWV1 ByteSlice, and structural FSST unit/race/zero-alloc/fuzz/benchmark suites
+- `rans/rans_column_codec_test.go`, `alp/alp_test.go`, `alp/accessors_test.go`, `bwv1/bwv1_byteslice_test.go`, `structuralfsst/structural_fsst_cache_test.go`, `structuralfsst/structural_fsst_noscan_test.go`, `structuralfsst/accessors_test.go` — entropy, ALP float/decimal, BWV1 ByteSlice, and structural FSST unit/race/zero-alloc/fuzz/benchmark suites
 - `codec/*_test.go` — `AFM1`, `XCR1`, `FRL1`, `GSH1`, `CTR1`, `UCT1`, and conditional MDL round-trip, corruption, zero-alloc, and comparative benchmarks
 
 ## CI Matrix (`.github/workflows/ci.yml`)

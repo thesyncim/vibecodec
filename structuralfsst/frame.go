@@ -144,7 +144,7 @@ func OpenInto(dst *Column, src []byte) error {
 		dst.rawData = data
 		return nil
 	case StructuralFSST:
-		return dst.parseFSSTMode(body, true)
+		return dst.fsst.parseMode(body, rowCount, true)
 	default:
 		return ErrStructuralWrongKind
 	}

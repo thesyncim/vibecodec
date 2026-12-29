@@ -26,8 +26,8 @@ func TestFSSTTrainerNoscanZeroAllocs(t *testing.T) {
 	var col Column
 	col.rows = len(rows)
 	hdrLen := len(appendStructuralHeader(nil, StructuralFSST, len(rows)))
-	if err := col.parseFSSTMode(dst[hdrLen:], true); err != nil {
-		t.Fatalf("parseFSSTMode: %v", err)
+	if err := col.fsst.parseMode(dst[hdrLen:], col.rows, true); err != nil {
+		t.Fatalf("parseMode: %v", err)
 	}
 	var decBuf []byte
 	for i, want := range rows {

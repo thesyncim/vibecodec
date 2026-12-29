@@ -200,14 +200,13 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 	return dst, true
 }
 
-func (c *Column) parseFSSTMode(body []byte, validate bool) error {
+func (dec *fsstDecoder) parseMode(body []byte, rows int, validate bool) error {
 	if fsstSymbolHeaderSize(body) == 0 {
 		return ErrStructuralCorrupt
 	}
 	symCnt := int(body[0])
 	lens := body[1 : 1+symCnt]
 	body = body[1+symCnt:]
-	dec := &c.fsst
 	dec.symCnt = symCnt
 	for i, size := range lens {
 		dec.lens[i] = size
@@ -221,7 +220,7 @@ func (c *Column) parseFSSTMode(body []byte, validate bool) error {
 	}
 	clear(dec.syms[symCnt:])
 	clear(dec.lens[symCnt:])
-	idx, data, err := parseRawOffsets(body, c.rows)
+	idx, data, err := parseRawOffsets(body, rows)
 	if err != nil {
 		return err
 	}
