@@ -1,6 +1,6 @@
 # vibecodec
 
-Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `alp`, `bwv1`, `structuralfsst`, `vcd1`, `vdf1`, `codec`), filters and packed-lane scanners (`bloom`, `swar`), compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
+Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `alp`, `bwv1`, `structuralfsst`, `vcd1`, `vdf1`, `codec`, `vrs1`, `termposting`, `bp128`), filters and packed-lane scanners (`bloom`, `swar`, `crc32cpatch`), compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
 
 ## Guarantees
 
@@ -21,20 +21,24 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 | [`rans`](rans/) | `VRA1` 8-lane interleaved rANS entropy codec with raw/const/rANS/delta-rANS/xor-rANS modes, pooled scratch (`vibemem/memlife`), and Castagnoli CRC-32C framing (`vibekit/crc32c`) |
 | [`alp`](alp/) | `ALP1` Adaptive Lossless Floating-Point and exact JSON decimal spelling codec with SIMD (`arm64` NEON / `amd64` AVX-512) decode, compressed-domain range filtering/counting, and zero-alloc view/scratch accessors |
 | [`bwv1`](bwv1/) | `BWV1` MSB-first ByteSlice / BitWeaving-V columnar view with leading constant bank elision and SIMD (`arm64` NEON / `amd64` AVX2) predicate scans |
-| [`structuralfsst`](structuralfsst/) | Standalone structural `VS` v1 FSST string-column codec with 16-row offset checkpoints, O(1) random access, SIMD escape scanning, reusable encoder `Table`/`OffsetIndex`/`Decoder` APIs, and a 2-hit lock-free `CachedDecoder` |
+| [`structuralfsst`](structuralfsst/) | Standalone structural `VS` v1 FSST string-column codec with 16-row offset checkpoints, O(1) random access, exported SIMD escape scanning (`NextEscape`), reusable encoder `Table`/`OffsetIndex`/`Decoder` APIs, and a 2-hit lock-free `CachedDecoder` |
 | [`vcd1`](vcd1/) | `VCD1` cross-column integer/timestamp delta + PFOR wire codec with Castagnoli CRC-32C framing, optional opaque null-bitmap payload, and SIMD (`arm64` NEON / `amd64` AVX2) fused decode |
 | [`vdf1`](vdf1/) | `VDF1` functional-dependency dictionary folding wire codec with Castagnoli CRC-32C framing, sorted dependent dictionary binary search, and sparse sorted exception patching |
 | [`bloom`](bloom/) | Zero-allocation L1 cache-line `SplitBlockBloom64` (including 64-hash batch mask probing), exact `DenseDomainFilter` (`<= 65,536` keys / 8 KiB), and pushdown `JoinKeyFilter` |
 | [`swar`](swar/) | Branchless SWAR packed-lane scanners for 7/8/10/16-bit widths (`CountEqual*`, `CountLess*`, `CountBetween*`) plus arbitrary 0..64-bit little-endian reservoir scanners and `GuardSIMD` / `CountTail` helpers |
 | [`codec`](codec/) | Multi-frame columnar codecs: `AFM1` (ALP+Markov float64), `XCR1` (cross-column FD quotient), `FRL1` (formula synthesis), `HXP1` (hex-pack), `GSH1` (grammar/prefix shred), `CTR1` (tree), `UCT1` (unified table), and conditional MDL coding |
 | [`paxblock`](paxblock/) | Hybrid hot/sealed columnar PAX block engine with `BinaryFuse8` PK filters (`vibedb-corpus/index`), `UCT1`/`CTR1`/`XCR1` sealing, CRC-32C snapshot framing, and zero-alloc query scratch |
-| [`structural`](structural/) | Structural `VS` v1 columnar string codec supporting `Raw`, `Timestamp` (strict RFC3339/SQL + delta bitpack + SIMD/SWAR range scans), `UUID`, `IP`, `ALP` decimal, `FSST`, and `VRT1` byte-plane tuple codecs |
+| [`structural`](structural/) | Structural `VS` v1 columnar string codec supporting `Raw`, `Timestamp` (strict RFC3339/SQL + delta bitpack + exported `CountRangeU32` SIMD/SWAR range scans), `UUID`, `IP`, `ALP` decimal, `FSST`, and `VRT1` byte-plane tuple codecs |
 | [`tabledict`](tabledict/) | Append-only, content-deduplicated `VTD1` table dictionary (templates + canonical `VFC1` FSST symbol tables), SIMD block-length mask predicate scanners (`NEON`/`AVX2`), and top-level JSON key Bloom filters |
 | [`vcs1`](vcs1/) | `VST1` columnar statistics block codec (equi-depth histograms, MCVs, HyperLogLog NDV, cross-column correlation metadata) with Castagnoli CRC-32C framing |
 | [`vli1`](vli1/) | Lightweight linear piece model and SWAR ASCII-decimal parser (`ParseASCIIDecimal8SWAR`) with branchless/SIMD upper-bound search |
 | [`vli2`](vli2/) | `VLI2` multi-level Piecewise Geometric Model (PGM) learned index builder and zero-copy CRC-32C validated read view |
-| [`vkl1`](vkl1/) | Ephemeral 3-point leaf block locator for front-coded and alphabet-packed key streams with restart-block galloping verification |
+| [`vkl1`](vkl1/) | Exported pointer-free (`noscan`) ephemeral 3-point leaf block locator (`LeafModel`, `LocateFrontBlock`, `LocateAlphaBlock`) for front-coded and alphabet-packed key streams with restart-block galloping verification |
 | [`vjw1`](vjw1/) | Pure `VJW1` front-coded + LZ4 batch body wire codec with bounded pooled `*lz4.Compressor` cache and canonical key-order validation |
+| [`vrs1`](vrs1/) | Schema-compiled `VRS1` typed columnar stripe codec (`Const`, `FOR`, `DeltaFOR`, `BoolPack`, `UUIDRaw`, `ALP`, `Structural`, inline `TextDict`) with Castagnoli CRC-32C framing and zero-alloc warm encode/decode/projection |
+| [`termposting`](termposting/) | Pure-stdlib canonical 4,096-row tile posting-list codec (`Empty`, `AllLive`, `Dense`, `Runs`, `SparseMasks`, `SparseRows`) with deterministic SHA-256 `ComponentID` verification and zero-alloc streaming iteration |
+| [`bp128`](bp128/) | Pure-stdlib LSB-first bit-packed `uint32` codec with canonical padding validation, 3-bit/4-bit fast paths, and Go 1.27 SIMD (`arm64` NEON / `amd64` AVX2) 8-/16-/32-bit unpack kernels |
+| [`crc32cpatch`](crc32cpatch/) | GF(2)-linear Castagnoli CRC-32C span patching in `O(len(diff) + log(tail))` with a 4 KiB L1-resident shift matrix and 0 B/op, 0 allocs/op |
 
 Internal support package:
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.
@@ -125,6 +129,12 @@ Measured on **Apple M4 Max**, `go1.27.0 darwin/arm64`, `GOEXPERIMENT=simd`, `GOM
 | `columnbatch` | `UnpackUint32_4096/bw8` | 1,470 ns/op | 11,146.08 MB/s | 0 B/op, 0 allocs/op |
 | `columnbatch` | `SWARFilterPackedBitset_4096/bw8` | 8,543 ns/op | — | 0 B/op, 0 allocs/op |
 | `colview` | `ColViewInt64Scan` | 4,747 ns/op | — | 0 B/op, 0 allocs/op |
+| `vkl1` | `LocateFrontBlock` | 69.17 ns/op | — | 0 B/op, 0 allocs/op |
+| `vrs1` | `EncodeAndOpen_512Rows` | 519,493 ns/op | 26.08 MB/s | 277 B/op, 0 allocs/op |
+| `termposting` | `IterateDense` | 264.9 ns/op | — | 0 B/op, 0 allocs/op |
+| `bp128` | `Unpack8_128` | 17.40 ns/op | 29,424.46 MB/s | 0 B/op, 0 allocs/op |
+| `bp128` | `Unpack16_128` | 33.08 ns/op | 15,475.37 MB/s | 0 B/op, 0 allocs/op |
+| `crc32cpatch` | `PatchBytes_8B_Tail64KiB` | 30.49 ns/op | — | 0 B/op, 0 allocs/op |
 
 ## Documentation
 

@@ -13,6 +13,10 @@
 - `bwv1` — `BWV1` MSB-first ByteSlice / BitWeaving-V columnar view with leading constant bank elision, sign-bit flipped order preservation, and SIMD (`arm64` NEON, `amd64` AVX2 runtime-gated) predicate evaluation.
 - `structuralfsst` — standalone structural `VS` v1 FSST string-column codec with 16-row offset checkpoints, O(1) random access, SIMD escape scanning (`arm64` NEON, `amd64` AVX2), and a 2-hit admission lock-free decoder cache.
 - `codec` — multi-frame columnar codecs layered on `rans`, `vibemem/memlife`, `vibekit/bytemap`, and `vibekit/crc32c`: `AFM1` (ALP+Markov float64), `XCR1` (cross-column FD quotient), `FRL1` (formula synthesis), `HXP1` (hex-pack), `GSH1` (shred), `CTR1` (tree), `UCT1` (unified table), and conditional MDL coding.
+- `vrs1` — schema-compiled `VRS1` typed columnar stripe codec selecting among `Const`, `FOR`, `DeltaFOR`, `BoolPack`, `UUIDRaw`, `ALP`, `Structural`, and inline `TextDict` (`<= 256` entries), framed with Castagnoli CRC-32C (`vibekit/crc32c`) and zero-allocation warm encode/decode/projection.
+- `termposting` — pure-stdlib canonical 4,096-row tile posting-list codec (`Empty`, `AllLive`, `Dense`, `Runs`, `SparseMasks`, `SparseRows`) with deterministic SHA-256 `ComponentID` verification and zero-allocation streaming iteration.
+- `bp128` — pure-stdlib LSB-first bit-packed `uint32` codec with fail-closed canonical padding validation, specialized 3-bit and 4-bit aligned unpackers, and Go 1.27 SIMD (`arm64` NEON, `amd64` AVX2 runtime-gated) 8-/16-/32-bit unpack kernels.
+- `crc32cpatch` — GF(2)-linear Castagnoli CRC-32C span patching using a 4 KiB L1-resident shift matrix table (`vibekit/crc32c`) for `O(len(diff) + log(tail))` updates with 0 B/op, 0 allocs/op.
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper (`Pool[T]`) and slice reuse helpers (`ReuseCap`, `ReuseBytes`) backed by `github.com/thesyncim/vibekit/bufpoison`.
 
 ## GC-Invisible Columnar Memory Model

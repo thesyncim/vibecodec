@@ -165,7 +165,7 @@ Import path: `github.com/thesyncim/vibecodec/structuralfsst`
 - Constants: `HeaderLen` (`8`), `OffsetBlockRows` (`16`), `MaxRows` (`1 << 24`), `EscapeCode` (`255`), `MaxSymbols` (`255`), `MaxSymLen` (`8`)
 - Errors: `ErrStructuralCorrupt`, `ErrStructuralRowOutOfRange`, `ErrStructuralWrongKind`
 - Types: `StructuralKind` (`StructuralRaw`, `StructuralFSST`, reserved `StructuralTimestamp`/`StructuralUUID`/`StructuralIP`), `Scratch`, `Column`, `OffsetIndex`, `Table`, `Decoder`, `CachedDecoder`
-- Frame & helper functions: `EncodeInto`, `TryEncodeInto`, `EncodeBoundedInto`, `Open`, `OpenInto`, `AppendQuotedAdmitted`, `HasHeader`, `AppendHeader`, `SymbolHeaderSize`, `SerializedHeader`, `Mask`, `LoadUpTo8`, `DecodeWithTables`, `BuildSampleInto`, `EncodeOffsets`, `EncodeOffsetsFromLens`, `ParseOffsets`, `ParseDecoderHeader`, `LookupOrCacheDecoderInto`
+- Frame & helper functions: `EncodeInto`, `TryEncodeInto`, `EncodeBoundedInto`, `Open`, `OpenInto`, `AppendQuotedAdmitted`, `HasHeader`, `AppendHeader`, `SymbolHeaderSize`, `SerializedHeader`, `Mask`, `LoadUpTo8`, `NextEscape`, `DecodeWithTables`, `BuildSampleInto`, `EncodeOffsets`, `EncodeOffsetsFromLens`, `ParseOffsets`, `ParseDecoderHeader`, `LookupOrCacheDecoderInto`
 - `Column` methods: `Kind`, `Rows`, `DecodeRow`, `DecodeAll`
 - `Scratch` methods: `SetHintBody`, `ClearBorrowed`, `RetainedBytes`, `Table`, `TrainTable`, `CompBuf`, `SetCompBuf`, `GrowCompLens`
 - `OffsetIndex` methods: `LenWidth`, `Rows`, `Bases`, `Lens`, `RowLen`, `RowBounds`, `RowSpan`, `TotalBytes`, `Validate`, `ValidateFSST`
@@ -251,7 +251,8 @@ Import path: `github.com/thesyncim/vibecodec/structural`
 
 - Types: `StructuralKind` (`StructuralRaw`, `StructuralTimestamp`, `StructuralUUID`, `StructuralIP`, `StructuralFSST`, `StructuralALP`, `StructuralVRT1`), `StructuralColumn`, `StructuralScratch`, `RawOffsetIndex`
 - Constants & errors: `OffsetBlockRows`, `ErrStructuralCorrupt`, `ErrStructuralRowOutOfRange`, `ErrStructuralWrongKind`
-- Functions: `EncodeStructuralStrings`, `EncodeStructuralStringsInto`, `DecodeStructuralColumn`, `DecodeStructuralColumnInto`, `TryEncodeVRT1`, `EncodeRawOffsetsFromLens`, `ParseRawOffsets`
+- Functions: `EncodeStructuralStrings`, `EncodeStructuralStringsInto`, `DecodeStructuralColumn`, `DecodeStructuralColumnInto`, `TryEncodeVRT1`, `EncodeRawOffsetsFromLens`, `ParseRawOffsets`, `CountRangeU32`
+- `StructuralScratch` methods: `ClearBorrowed`, `RetainedBytes`
 
 ---
 
@@ -297,8 +298,9 @@ Import path: `github.com/thesyncim/vibecodec/vli2`
 
 Import path: `github.com/thesyncim/vibecodec/vkl1`
 
-- Constants: `CompactStreamRestart`, `CommonPrimaryLeafMaxExtentBytes`
-- Ephemeral 3-point leaf block locator for front-coded and alphabet-packed key streams with restart-block galloping verification.
+- Constants: `CompactStreamRestart` (`64`), `CommonPrimaryLeafMaxExtentBytes` (`65536`), `CompactStreamFront` (`1`), `CompactStreamAlphabet` (`7`), `MinBlocks` (`16`), `MaxMidErr` (`2`), `MaxPrefixBytes` (`16`), `MaxDecimalDigits` (`18`), `StateEmpty`, `StateActive`, `StateDisabled`, `ModeRaw`, `ModeDecimal`, `ModeAlphabet`
+- Types: `LeafModel` (pointer-free/noscan; exported fields `State`, `Mode`, `Skip`, `DigitLen`, `Base`, `Slope`, `AlphaN`; methods `Matches`, `SetTag`, `FitThreePoint`, `FitFront`, `FitAlpha`, `Predict`, `MapFrontKey`)
+- Functions: `LocateFrontBlock`, `LocateAlphaBlock`, `EncodeAlphabetKey`, `EncodeAlphabetPacked`, `ReadAlphaRestartMeta`, `CompareAlphaRestart`, `ReadRestartUvarint`, `ReadFrontRestartKey`, `CompareFrontRestartKey`, `GallopLowerBound`, `ParseDecimal`, `PackWindow`, `ReadCompactUvarint`, `CmpAlphabetWord`, `CmpAlphabetCodes`
 
 ---
 
@@ -309,3 +311,41 @@ Import path: `github.com/thesyncim/vibecodec/vjw1`
 - Constants & errors: `BatchMagic`, `BatchHeaderSize`, `DefaultMaxBytes`, `MinCompressBytes`, `ErrCorrupt`, `ErrNotSmaller`
 - Types: `Entry`, `Scratch`
 - Functions: `EncodeBatchBodyInto`, `DecodeBatchBodyInto`, `DrainCompressorCache`, `Checksum`, `PageChecksum`, `CommonPrefix`, `AppendVarint`, `ReadVarint`
+
+---
+
+## Package `vrs1`
+
+Import path: `github.com/thesyncim/vibecodec/vrs1`
+
+- Constants: `MaxStripeColumns` (`1024`), `MaxStripeRows` (`1 << 20`)
+- Errors: `ErrCorrupt`, `ErrSchema`, `ErrType`
+- Types: `ColumnKind` (`ColInvalid`, `ColInt64`, `ColFloat64`, `ColBool`, `ColText`, `ColTimestamp`, `ColUUID`), `ColumnSpec`, `ColumnCodec`, `ColumnInput`, `Schema` (`CompileSchema`, `ColumnCount`, `ColumnKind`), `Scratch` (`ClearBorrowed`, `RetainedBytes`), `Stripe` (`RowCount`, `ReadRowInt64`, `ReadRowText`, `ProjectInt64ColumnInto`, `ProjectFloat64ColumnInto`, `ProjectBoolColumnInto`, `ProjectUUIDColumnInto`, `ProjectTextColumnInto`)
+- Functions: `CompileSchema`, `EncodeInto`, `Open`
+
+---
+
+## Package `termposting`
+
+Import path: `github.com/thesyncim/vibecodec/termposting`
+
+- Constants: `TileChunks` (`64`), `TileRows` (`4096`), `InlineBytes` (`24`), `DenseBytes` (`512`), `MaxPayloadBytes` (`512`), `InlineHeaderBytes` (`8`), `ManifestEntryBytes` (`28`)
+- Errors: `ErrInvalidPosting`, `ErrCorrupt`
+- Types: `Codec` (`Empty`, `AllLive`, `Dense`, `Runs`, `SparseMasks`, `SparseRows`, `String`), `Placement` (`Inline`, `Manifest`), `ComponentID` (`[16]byte`), `Posting`, `Mask`, `View` (`Iterator`, `MasksInto`), `Iterator` (`Next`)
+- Functions: `Build`, `Open`
+
+---
+
+## Package `bp128`
+
+Import path: `github.com/thesyncim/vibecodec/bp128`
+
+- Functions: `PackedBytes`, `BitWidth`, `Pack`, `ValidatePadding`, `UnpackSlice`, `UnpackDeltaChunk`
+
+---
+
+## Package `crc32cpatch`
+
+Import path: `github.com/thesyncim/vibecodec/crc32cpatch`
+
+- Functions: `PatchBytes`

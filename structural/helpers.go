@@ -93,6 +93,36 @@ func countCompactPacked16BetweenImpl(data []byte, count int, lo, hi uint64) int 
 	return swar.CountBetween16(data, count, lo, hi)
 }
 
+// CountRangeU32 counts little-endian uint32 lanes in data[:rows*4] whose value
+// lies in the inclusive interval [lo, hi], using AVX2/NEON SIMD when available
+// and falling back to scalar code otherwise.
+func CountRangeU32(data []byte, rows int, lo, hi uint32) int {
+	return countStructuralRangeU32Impl(data, rows, lo, hi)
+}
+
+// ClearBorrowed drops borrowed input references held inside s while retaining
+// owned buffer capacities for zero-allocation reuse.
+func (s *StructuralScratch) ClearBorrowed() {
+	if s == nil {
+		return
+	}
+	s.fsst.ClearBorrowed()
+}
+
+// RetainedBytes reports the approximate capacity held by owned scratch slices
+// so callers can enforce pool retention budgets. Returns 0 if s is nil.
+func (s *StructuralScratch) RetainedBytes() int {
+	if s == nil {
+		return 0
+	}
+	return cap(s.rawBuf) + cap(s.candBuf) +
+		8*cap(s.tsValues) +
+		cap(s.uuidRaws) + cap(s.uuidBits) + cap(s.ipRaws) +
+		8*cap(s.decodeEnds) +
+		s.fsst.RetainedBytes() +
+		s.alp.RetainedBytes()
+}
+
 func decodedFSSTLen(dec *structuralfsst.Decoder, src []byte) int {
 	lens := dec.Lens()
 	n := 0

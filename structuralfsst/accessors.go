@@ -72,6 +72,13 @@ func LoadUpTo8(src []byte) uint64 {
 	return loadUpTo8(src)
 }
 
+// NextEscape returns the index of the first EscapeCode byte in src, or
+// len(src) if none is present. Uses AVX2/NEON SIMD when available and falls
+// back to scalar code otherwise.
+func NextEscape(src []byte) int {
+	return fsstNextEscapeImpl(src)
+}
+
 // DecodeWithTables appends one compressed FSST row decoded via caller-supplied
 // symbol and length lookup tables to dst.
 func DecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) []byte {

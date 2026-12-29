@@ -15,9 +15,14 @@ const (
 	// CommonPrimaryLeafMaxExtentBytes bounds a single leaf extent (64 KiB).
 	CommonPrimaryLeafMaxExtentBytes = 64 << 10
 
-	compactStreamFront    uint8 = 1
-	compactStreamAlphabet uint8 = 7
-	compactStreamRestart        = CompactStreamRestart
+	// CompactStreamFront identifies front-coded key streams.
+	CompactStreamFront uint8 = 1
+	// CompactStreamAlphabet identifies alphabet-packed key streams.
+	CompactStreamAlphabet uint8 = 7
+
+	compactStreamFront    = CompactStreamFront
+	compactStreamAlphabet = CompactStreamAlphabet
+	compactStreamRestart  = CompactStreamRestart
 )
 
 func parseASCIIDecimal(s []byte) (uint64, bool) {
@@ -26,6 +31,11 @@ func parseASCIIDecimal(s []byte) (uint64, bool) {
 
 func compactReadBits(src []byte, bit, width int) uint64 {
 	return swar.ReadBits(src, bit, width)
+}
+
+// ReadCompactUvarint decodes an unsigned varint from src, returning (value, bytesRead, ok).
+func ReadCompactUvarint(src []byte) (uint64, int, bool) {
+	return readCompactUvarint(src)
 }
 
 func readCompactUvarint(src []byte) (uint64, int, bool) {
@@ -58,6 +68,13 @@ func readCompactUvarint(src []byte) (uint64, int, bool) {
 	return 0, 0, false
 }
 
+// CmpAlphabetWord compares a fixed-length packed alphabet key at bitPos against
+// targetWord when it fits in a single 64-bit little-endian load, falling back
+// to CmpAlphabetCodes otherwise.
+func CmpAlphabetWord(data []byte, dataBits, bitPos, targetLen, symWidth int, uSymWidth uint, symMask, alphaLen, wordMask, targetWord uint64, codes []byte) (cmp int, valid bool) {
+	return cmpAlphabetWord(data, dataBits, bitPos, targetLen, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
+}
+
 func cmpAlphabetWord(data []byte, dataBits, bitPos, targetLen, symWidth int, uSymWidth uint, symMask, alphaLen, wordMask, targetWord uint64, codes []byte) (cmp int, valid bool) {
 	if (bitPos&7)+targetLen*symWidth <= 64 && (bitPos>>3)+8 <= len(data) && bitPos+targetLen*symWidth <= dataBits {
 		word := (binary.LittleEndian.Uint64(data[bitPos>>3:]) >> uint(bitPos&7)) & wordMask
@@ -75,6 +92,21 @@ func cmpAlphabetWord(data []byte, dataBits, bitPos, targetLen, symWidth int, uSy
 		return 1, true
 	}
 	return cmpAlphabetCodes(data, dataBits, bitPos, targetLen, symWidth, symMask, alphaLen, codes)
+}
+
+// CmpAlphabetCodes compares a packed alphabet key of length candLen at bitPos
+// against targetCodes.
+func CmpAlphabetCodes(
+	data []byte,
+	dataBits int,
+	bitPos int,
+	candLen int,
+	symWidth int,
+	mask uint64,
+	alphaLen uint64,
+	targetCodes []byte,
+) (int, bool) {
+	return cmpAlphabetCodes(data, dataBits, bitPos, candLen, symWidth, mask, alphaLen, targetCodes)
 }
 
 func cmpAlphabetCodes(

@@ -8,36 +8,44 @@ import (
 )
 
 const (
-	// vkl1MinBlocks skips the ephemeral locator on small leaves where pure
-	// binary search already finishes in <= 3-4 restart-block probes.
-	vkl1MinBlocks = 16
+	// MinBlocks skips the ephemeral locator on small leaves where pure binary
+	// search already finishes in <= 3-4 restart-block probes.
+	MinBlocks = 16
 
-	// vkl1MaxMidErr is the maximum tolerated error (in restart blocks) on the
+	// MaxMidErr is the maximum tolerated error (in restart blocks) on the
 	// 3-point linearity check (first, mid, last). Skewed leaves mark the cached
 	// model disabled so subsequent lookups go straight to binary search.
-	vkl1MaxMidErr = 2
+	MaxMidErr = 2
 
-	vkl1MaxPrefixBytes   = 16
-	vkl1MaxDecimalDigits = 18
+	// MaxPrefixBytes caps the cached common key prefix length.
+	MaxPrefixBytes = 16
+	// MaxDecimalDigits caps the decimal digit run length parsed as uint64.
+	MaxDecimalDigits = 18
 
-	vkl1StateEmpty    uint8 = 0
-	vkl1StateActive   uint8 = 1
-	vkl1StateDisabled uint8 = 2
+	// StateEmpty indicates no leaf has been fitted into the model yet.
+	StateEmpty uint8 = 0
+	// StateActive indicates the fitted model is usable for block prediction.
+	StateActive uint8 = 1
+	// StateDisabled indicates the cached leaf failed linearity or was disabled.
+	StateDisabled uint8 = 2
 
-	vkl1ModeRaw      uint8 = 0
-	vkl1ModeDecimal  uint8 = 1
-	vkl1ModeAlphabet uint8 = 2
+	// ModeRaw maps the first 8 post-prefix bytes as a big-endian uint64.
+	ModeRaw uint8 = 0
+	// ModeDecimal maps a fixed-width ASCII decimal run as uint64.
+	ModeDecimal uint8 = 1
+	// ModeAlphabet maps a fixed-width packed alphabet sequence in base AlphaN.
+	ModeAlphabet uint8 = 2
 )
 
-// vkl1LeafModel is a 100% pointer-free (noscan), ephemeral intra-leaf restart
-// block predictor cached inside CompactPointScratch. It requires zero extra
-// bytes on disk and zero heap allocations.
+// LeafModel is a 100% pointer-free (noscan), ephemeral intra-leaf restart
+// block predictor suitable for caching inside per-reader scratch state. It
+// requires zero extra bytes on disk and zero heap allocations.
 //
 // Soundness never depends on cache-tag uniqueness or model accuracy: every
 // lookup probes the predicted restart block directly on the live leaf and
 // falls back to exponential/galloping + binary search on any mismatch, so even
 // adversarial skew or a colliding leaf produces the exact lower-bound rank.
-type vkl1LeafModel struct {
+type LeafModel struct {
 	// Lightweight cache identity tag (zero pointers).
 	dataLen  uint32
 	rows     uint32
@@ -45,20 +53,21 @@ type vkl1LeafModel struct {
 	lastOff  uint32
 	kind     uint8
 
-	state    uint8
-	mode     uint8
-	skip     uint8
-	digitLen uint8
+	State    uint8
+	Mode     uint8
+	Skip     uint8
+	DigitLen uint8
 	_        [7]byte
 
-	base   uint64
-	slope  uint64 // 0 when active indicates exact step-1 integer mapping
-	alphaN uint64 // alphabet length when mode == vkl1ModeAlphabet
-	prefix [vkl1MaxPrefixBytes]byte
+	Base   uint64
+	Slope  uint64 // 0 when active indicates exact step-1 integer mapping
+	AlphaN uint64 // alphabet length when Mode == ModeAlphabet
+	prefix [MaxPrefixBytes]byte
 }
 
-func (m *vkl1LeafModel) matches(dataLen, rows int, firstOff, lastOff uint32, kind uint8) bool {
-	return m.state != vkl1StateEmpty &&
+// Matches reports whether m was fitted against a leaf matching the given tag.
+func (m *LeafModel) Matches(dataLen, rows int, firstOff, lastOff uint32, kind uint8) bool {
+	return m.State != StateEmpty &&
 		m.dataLen == uint32(dataLen) &&
 		m.rows == uint32(rows) &&
 		m.firstOff == firstOff &&
@@ -66,19 +75,22 @@ func (m *vkl1LeafModel) matches(dataLen, rows int, firstOff, lastOff uint32, kin
 		m.kind == kind
 }
 
-func (m *vkl1LeafModel) setTag(dataLen, rows int, firstOff, lastOff uint32, kind uint8) {
-	*m = vkl1LeafModel{
+// SetTag resets m to StateDisabled with the given leaf cache tag.
+func (m *LeafModel) SetTag(dataLen, rows int, firstOff, lastOff uint32, kind uint8) {
+	*m = LeafModel{
 		dataLen:  uint32(dataLen),
 		rows:     uint32(rows),
 		firstOff: firstOff,
 		lastOff:  lastOff,
 		kind:     kind,
-		state:    vkl1StateDisabled,
+		State:    StateDisabled,
 	}
 }
 
-func (m *vkl1LeafModel) fitThreePoint(baseVal, midVal, topVal uint64, midBlock, numBlocks int, mode uint8) bool {
-	if numBlocks < vkl1MinBlocks || midBlock <= 0 || midBlock >= numBlocks-1 {
+// FitThreePoint fits a linear predictor from first, mid, and last key values
+// and marks m active iff the midpoint prediction error is <= MaxMidErr blocks.
+func (m *LeafModel) FitThreePoint(baseVal, midVal, topVal uint64, midBlock, numBlocks int, mode uint8) bool {
+	if numBlocks < MinBlocks || midBlock <= 0 || midBlock >= numBlocks-1 {
 		return false
 	}
 	if topVal <= baseVal || midVal < baseVal || midVal > topVal {
@@ -101,48 +113,51 @@ func (m *vkl1LeafModel) fitThreePoint(baseVal, midVal, topVal uint64, midBlock, 
 	} else {
 		return false
 	}
-	m.base = baseVal
-	m.slope = slope
-	m.mode = mode
-	predMid := m.predict(midVal, numBlocks)
+	m.Base = baseVal
+	m.Slope = slope
+	m.Mode = mode
+	predMid := m.Predict(midVal, numBlocks)
 	d := predMid - midBlock
 	if d < 0 {
 		d = -d
 	}
-	if d > vkl1MaxMidErr {
-		m.state = vkl1StateDisabled
+	if d > MaxMidErr {
+		m.State = StateDisabled
 		return false
 	}
-	m.state = vkl1StateActive
+	m.State = StateActive
 	return true
 }
 
-func (m *vkl1LeafModel) predict(val uint64, count int) int {
-	if count <= 1 || val <= m.base {
+// Predict returns the clamped restart block estimate in [0, count-1] for val.
+func (m *LeafModel) Predict(val uint64, count int) int {
+	if count <= 1 || val <= m.Base {
 		return 0
 	}
-	d := val - m.base
-	if m.slope == 0 {
+	d := val - m.Base
+	if m.Slope == 0 {
 		if d >= uint64(count-1) {
 			return count - 1
 		}
 		return int(d)
 	}
-	p, _ := bits.Mul64(d, m.slope)
+	p, _ := bits.Mul64(d, m.Slope)
 	if p >= uint64(count-1) {
 		return count - 1
 	}
 	return int(p)
 }
 
-func vkl1ParseDecimal(s []byte) (uint64, bool) {
-	if len(s) > vkl1MaxDecimalDigits {
+// ParseDecimal parses an ASCII decimal byte slice up to MaxDecimalDigits.
+func ParseDecimal(s []byte) (uint64, bool) {
+	if len(s) > MaxDecimalDigits {
 		return 0, false
 	}
 	return parseASCIIDecimal(s)
 }
 
-func vkl1PackWindow(s []byte) uint64 {
+// PackWindow packs up to 8 bytes of s in big-endian order (zero-padded right).
+func PackWindow(s []byte) uint64 {
 	if len(s) >= 8 {
 		return binary.BigEndian.Uint64(s[:8])
 	}
@@ -151,50 +166,52 @@ func vkl1PackWindow(s []byte) uint64 {
 	return binary.BigEndian.Uint64(buf[:])
 }
 
-func (m *vkl1LeafModel) fitFront(data []byte, rows, numBlocks int, firstOff, lastOff uint32) bool {
-	m.setTag(len(data), rows, firstOff, lastOff, uint8(compactStreamFront))
-	if numBlocks < vkl1MinBlocks {
+// FitFront fits m against a front-coded restart-block key stream.
+func (m *LeafModel) FitFront(data []byte, rows, numBlocks int, firstOff, lastOff uint32) bool {
+	m.SetTag(len(data), rows, firstOff, lastOff, CompactStreamFront)
+	if numBlocks < MinBlocks {
 		return false
 	}
 	midBlock := numBlocks >> 1
-	k0, ok0 := readFrontRestartKey(data, 0)
-	kMid, okM := readFrontRestartKey(data, midBlock)
-	kLast, okL := readFrontRestartKey(data, numBlocks-1)
+	k0, ok0 := ReadFrontRestartKey(data, 0)
+	kMid, okM := ReadFrontRestartKey(data, midBlock)
+	kLast, okL := ReadFrontRestartKey(data, numBlocks-1)
 	if !ok0 || !okM || !okL {
 		return false
 	}
 	skip := 0
-	limit := min(len(k0), len(kLast), vkl1MaxPrefixBytes)
+	limit := min(len(k0), len(kLast), MaxPrefixBytes)
 	for skip < limit && k0[skip] == kLast[skip] {
 		skip++
 	}
 	if len(kMid) < skip || (skip > 0 && !bytes.Equal(kMid[:skip], k0[:skip])) {
 		return false
 	}
-	m.skip = uint8(skip)
+	m.Skip = uint8(skip)
 	copy(m.prefix[:skip], k0[:skip])
 
 	t0, tMid, tLast := k0[skip:], kMid[skip:], kLast[skip:]
 	dLen := 0
-	for dLen < len(t0) && dLen < vkl1MaxDecimalDigits && t0[dLen] >= '0' && t0[dLen] <= '9' {
+	for dLen < len(t0) && dLen < MaxDecimalDigits && t0[dLen] >= '0' && t0[dLen] <= '9' {
 		dLen++
 	}
 	if dLen >= 1 && len(tMid) >= dLen && len(tLast) >= dLen {
-		v0, ok0 := vkl1ParseDecimal(t0[:dLen])
-		vM, okM := vkl1ParseDecimal(tMid[:dLen])
-		vL, okL := vkl1ParseDecimal(tLast[:dLen])
+		v0, ok0 := ParseDecimal(t0[:dLen])
+		vM, okM := ParseDecimal(tMid[:dLen])
+		vL, okL := ParseDecimal(tLast[:dLen])
 		if ok0 && okM && okL && v0 < vL {
-			m.digitLen = uint8(dLen)
-			if m.fitThreePoint(v0, vM, vL, midBlock, numBlocks, vkl1ModeDecimal) {
+			m.DigitLen = uint8(dLen)
+			if m.FitThreePoint(v0, vM, vL, midBlock, numBlocks, ModeDecimal) {
 				return true
 			}
 		}
 	}
-	return m.fitThreePoint(vkl1PackWindow(t0), vkl1PackWindow(tMid), vkl1PackWindow(tLast), midBlock, numBlocks, vkl1ModeRaw)
+	return m.FitThreePoint(PackWindow(t0), PackWindow(tMid), PackWindow(tLast), midBlock, numBlocks, ModeRaw)
 }
 
-func (m *vkl1LeafModel) mapFrontKey(key []byte) (uint64, bool) {
-	skip := int(m.skip)
+// MapFrontKey maps key into m's uint64 prediction domain when its prefix matches.
+func (m *LeafModel) MapFrontKey(key []byte) (uint64, bool) {
+	skip := int(m.Skip)
 	if len(key) < skip {
 		return 0, false
 	}
@@ -208,17 +225,18 @@ func (m *vkl1LeafModel) mapFrontKey(key []byte) (uint64, bool) {
 		}
 	}
 	tail := key[skip:]
-	if m.mode == vkl1ModeDecimal {
-		dLen := int(m.digitLen)
+	if m.Mode == ModeDecimal {
+		dLen := int(m.DigitLen)
 		if len(tail) < dLen {
 			return 0, false
 		}
-		return vkl1ParseDecimal(tail[:dLen])
+		return ParseDecimal(tail[:dLen])
 	}
-	return vkl1PackWindow(tail), true
+	return PackWindow(tail), true
 }
 
-func readRestartUvarint(data []byte, block int) (val uint64, next int, ok bool) {
+// ReadRestartUvarint reads the leading uvarint at restart block's offset in data.
+func ReadRestartUvarint(data []byte, block int) (val uint64, next int, ok bool) {
 	off := block * 4
 	if off+4 > len(data) {
 		return 0, 0, false
@@ -237,23 +255,29 @@ func readRestartUvarint(data []byte, block int) (val uint64, next int, ok bool) 
 	return l, cursor + n, true
 }
 
-func readFrontRestartKey(data []byte, block int) ([]byte, bool) {
-	l, cursor, ok := readRestartUvarint(data, block)
+// ReadFrontRestartKey returns the full restart key at block in a front-coded stream.
+func ReadFrontRestartKey(data []byte, block int) ([]byte, bool) {
+	l, cursor, ok := ReadRestartUvarint(data, block)
 	if !ok || l > uint64(len(data)-cursor) {
 		return nil, false
 	}
 	return data[cursor : cursor+int(l)], true
 }
 
-func compareFrontRestartKey(data []byte, block int, key []byte) (int, bool) {
-	head, ok := readFrontRestartKey(data, block)
+// CompareFrontRestartKey compares the restart key at block against key.
+func CompareFrontRestartKey(data []byte, block int, key []byte) (int, bool) {
+	head, ok := ReadFrontRestartKey(data, block)
 	if !ok {
 		return 0, false
 	}
 	return bytes.Compare(head, key), true
 }
 
-func vkl1GallopLowerBound(numBlocks, pred int, cmpFn func(block int) (int, bool)) (int, bool, bool) {
+// GallopLowerBound verifies pred via cmpFn and falls back to exponential
+// galloping + binary search on any mismatch. Returns (row, true, true) on exact
+// restart-key hit, (block, false, true) for the lower-bound block, or
+// (0, false, false) on corrupt data.
+func GallopLowerBound(numBlocks, pred int, cmpFn func(block int) (int, bool)) (int, bool, bool) {
 	cmp, valid := cmpFn(pred)
 	if !valid {
 		return 0, false, false
@@ -348,21 +372,22 @@ func vkl1GallopLowerBound(numBlocks, pred int, cmpFn func(block int) (int, bool)
 	return lo, false, true
 }
 
-// vkl1LocateFrontBlock locates the lower-bound restart block using m when
-// active, verifying directly against the live leaf and galloping on any miss.
-func vkl1LocateFrontBlock(data []byte, numBlocks int, key []byte, m *vkl1LeafModel) (int, bool, bool) {
-	val, ok := m.mapFrontKey(key)
+// LocateFrontBlock locates the lower-bound restart block using m when active,
+// verifying directly against the live leaf and galloping on any miss.
+// Returns (-1, false, false) when key falls outside m's shared prefix.
+func LocateFrontBlock(data []byte, numBlocks int, key []byte, m *LeafModel) (int, bool, bool) {
+	val, ok := m.MapFrontKey(key)
 	if !ok {
 		return -1, false, false
 	}
-	return vkl1GallopLowerBound(numBlocks, m.predict(val, numBlocks), func(block int) (int, bool) {
-		return compareFrontRestartKey(data, block, key)
+	return GallopLowerBound(numBlocks, m.Predict(val, numBlocks), func(block int) (int, bool) {
+		return CompareFrontRestartKey(data, block, key)
 	})
 }
 
-// vkl1EncodeAlphabetKey maps a fixed-width symbol sequence into a strictly
+// EncodeAlphabetKey maps a fixed-width symbol sequence into a strictly
 // order-preserving base-alphaLen uint64 when it fits without overflow.
-func vkl1EncodeAlphabetKey(codes []byte, alphaLen uint64) (uint64, bool) {
+func EncodeAlphabetKey(codes []byte, alphaLen uint64) (uint64, bool) {
 	if len(codes) == 0 || alphaLen < 2 {
 		return 0, false
 	}
@@ -377,7 +402,9 @@ func vkl1EncodeAlphabetKey(codes []byte, alphaLen uint64) (uint64, bool) {
 	return acc, true
 }
 
-func vkl1EncodeAlphabetPacked(data []byte, dataBits, bitPos, length, symWidth int, symMask, alphaLen uint64) (uint64, bool) {
+// EncodeAlphabetPacked maps a fixed-width packed symbol sequence at bitPos into
+// a strictly order-preserving base-alphaLen uint64 when it fits without overflow.
+func EncodeAlphabetPacked(data []byte, dataBits, bitPos, length, symWidth int, symMask, alphaLen uint64) (uint64, bool) {
 	if length <= 0 || alphaLen < 2 || bitPos+length*symWidth > dataBits {
 		return 0, false
 	}
@@ -393,9 +420,10 @@ func vkl1EncodeAlphabetPacked(data []byte, dataBits, bitPos, length, symWidth in
 	return acc, true
 }
 
-func vkl1ReadAlphaRestartMeta(data []byte, rows, block int) (base uint64, lengthWidth, lengthBytes, headerEnd, bitPos int, firstLen int, ok bool) {
+// ReadAlphaRestartMeta parses the restart-block header of an alphabet-packed stream.
+func ReadAlphaRestartMeta(data []byte, rows, block int) (base uint64, lengthWidth, lengthBytes, headerEnd, bitPos int, firstLen int, ok bool) {
 	var next int
-	base, next, ok = readRestartUvarint(data, block)
+	base, next, ok = ReadRestartUvarint(data, block)
 	if !ok || next >= len(data) {
 		return 0, 0, 0, 0, 0, 0, false
 	}
@@ -416,34 +444,37 @@ func vkl1ReadAlphaRestartMeta(data []byte, rows, block int) (base uint64, length
 	return base, lengthWidth, lengthBytes, headerEnd, (headerEnd + lengthBytes) * 8, int(length), true
 }
 
-func (m *vkl1LeafModel) fitAlpha(data []byte, dataBits, rows, numBlocks, symWidth int, symMask, alphaLen uint64, firstOff, lastOff uint32) bool {
-	m.setTag(len(data), rows, firstOff, lastOff, uint8(compactStreamAlphabet))
-	if numBlocks < vkl1MinBlocks || alphaLen < 2 {
+// FitAlpha fits m against a CompactStreamAlphabet restart-block stream.
+func (m *LeafModel) FitAlpha(data []byte, dataBits, rows, numBlocks, symWidth int, symMask, alphaLen uint64, firstOff, lastOff uint32) bool {
+	m.SetTag(len(data), rows, firstOff, lastOff, CompactStreamAlphabet)
+	if numBlocks < MinBlocks || alphaLen < 2 {
 		return false
 	}
 	midBlock := numBlocks >> 1
-	_, _, _, _, bp0, l0, ok0 := vkl1ReadAlphaRestartMeta(data, rows, 0)
-	_, _, _, _, bpM, lM, okM := vkl1ReadAlphaRestartMeta(data, rows, midBlock)
-	_, _, _, _, bpL, lL, okL := vkl1ReadAlphaRestartMeta(data, rows, numBlocks-1)
+	_, _, _, _, bp0, l0, ok0 := ReadAlphaRestartMeta(data, rows, 0)
+	_, _, _, _, bpM, lM, okM := ReadAlphaRestartMeta(data, rows, midBlock)
+	_, _, _, _, bpL, lL, okL := ReadAlphaRestartMeta(data, rows, numBlocks-1)
 	if !ok0 || !okM || !okL || l0 <= 0 || l0 != lM || l0 != lL {
 		return false
 	}
-	v0, ok0 := vkl1EncodeAlphabetPacked(data, dataBits, bp0, l0, symWidth, symMask, alphaLen)
-	vM, okM := vkl1EncodeAlphabetPacked(data, dataBits, bpM, lM, symWidth, symMask, alphaLen)
-	vL, okL := vkl1EncodeAlphabetPacked(data, dataBits, bpL, lL, symWidth, symMask, alphaLen)
+	v0, ok0 := EncodeAlphabetPacked(data, dataBits, bp0, l0, symWidth, symMask, alphaLen)
+	vM, okM := EncodeAlphabetPacked(data, dataBits, bpM, lM, symWidth, symMask, alphaLen)
+	vL, okL := EncodeAlphabetPacked(data, dataBits, bpL, lL, symWidth, symMask, alphaLen)
 	if !ok0 || !okM || !okL {
 		return false
 	}
-	m.digitLen = uint8(l0)
-	m.alphaN = alphaLen
-	return m.fitThreePoint(v0, vM, vL, midBlock, numBlocks, vkl1ModeAlphabet)
+	m.DigitLen = uint8(l0)
+	m.AlphaN = alphaLen
+	return m.FitThreePoint(v0, vM, vL, midBlock, numBlocks, ModeAlphabet)
 }
 
-func vkl1CompareAlphaRestart(
+// CompareAlphaRestart compares the restart key at block in an alphabet-packed
+// stream against the target word/codes.
+func CompareAlphaRestart(
 	data []byte, dataBits, rows, block, targetLen, symWidth int,
 	symMask, alphaLen uint64, useWord bool, targetWord, wordMask uint64, codes []byte,
 ) (int, bool) {
-	_, _, _, _, bitPos, length, ok := vkl1ReadAlphaRestartMeta(data, rows, block)
+	_, _, _, _, bitPos, length, ok := ReadAlphaRestartMeta(data, rows, block)
 	if !ok {
 		return 0, false
 	}
@@ -453,15 +484,15 @@ func vkl1CompareAlphaRestart(
 	return cmpAlphabetCodes(data, dataBits, bitPos, length, symWidth, symMask, alphaLen, codes)
 }
 
-// vkl1LocateAlphaBlock locates the lower-bound restart block in a
-// compactStreamAlphabet stream using m with direct live-leaf verification and
+// LocateAlphaBlock locates the lower-bound restart block in a
+// CompactStreamAlphabet stream using m with direct live-leaf verification and
 // exponential galloping fallback.
-func vkl1LocateAlphaBlock(
+func LocateAlphaBlock(
 	data []byte, dataBits, rows, numBlocks, targetLen, symWidth int,
 	symMask, alphaLen uint64, useWord bool, targetWord, wordMask uint64, codes []byte,
-	targetVal uint64, m *vkl1LeafModel,
+	targetVal uint64, m *LeafModel,
 ) (int, bool, bool) {
-	return vkl1GallopLowerBound(numBlocks, m.predict(targetVal, numBlocks), func(block int) (int, bool) {
-		return vkl1CompareAlphaRestart(data, dataBits, rows, block, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
+	return GallopLowerBound(numBlocks, m.Predict(targetVal, numBlocks), func(block int) (int, bool) {
+		return CompareAlphaRestart(data, dataBits, rows, block, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
 	})
 }
