@@ -116,6 +116,30 @@ func (s *SeqState) AppendValue(dst []byte, v *View, row int) ([]byte, bool) {
 	return s.appendValue(dst, v, row)
 }
 
+// AppendDictionary appends row from a dictionary stream using sequential cursor
+// state s and precomputed entry boundary offsets bounds.
+func (s *SeqState) AppendDictionary(dst []byte, v *View, row int, bounds []uint16) ([]byte, bool) {
+	return s.appendDictionary(dst, v, row, bounds)
+}
+
+// SkipAlphabet advances s across an alphabet-coded row within its current
+// restart block without materializing the output bytes.
+func (s *SeqState) SkipAlphabet(v *View, row int) bool {
+	return s.skipAlphabet(v, row)
+}
+
+// Next returns the next expected sequential row ordinal tracked by s.
+func (s *SeqState) Next() int { return s.next }
+
+// SetNext updates the next expected sequential row ordinal tracked by s.
+func (s *SeqState) SetNext(next int) { s.next = next }
+
+// PreviousLen returns the previously decoded key byte length tracked by s.
+func (s *SeqState) PreviousLen() int { return int(s.previousLen) }
+
+// CanonicalDecimalPairs holds the two-ASCII-digit lookup table "00".."99".
+const CanonicalDecimalPairs = canonicalDecimalPairs
+
 // --- Scratch encoders & dictionary planners ---
 
 // EncodeAlphabet attempts to encode values with an alphabet stream under limit bytes.

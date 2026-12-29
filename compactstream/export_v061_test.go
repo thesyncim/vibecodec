@@ -98,6 +98,53 @@ func TestExportV061ScratchAndSeqState(t *testing.T) {
 		t.Fatalf("MeasureDictionaryWithLimit expected abort > 10, got %d", sz)
 	}
 
+	// SeqState AppendDictionary, Next/SetNext, PreviousLen, SkipAlphabet, CanonicalDecimalPairs.
+	if len(compactstream.CanonicalDecimalPairs) != 200 || compactstream.CanonicalDecimalPairs[84:86] != "42" {
+		t.Fatalf("CanonicalDecimalPairs mismatch")
+	}
+	var seq compactstream.SeqState
+	seq.SetNext(7)
+	if seq.Next() != 7 || seq.PreviousLen() != 0 {
+		t.Fatalf("SeqState Next/PreviousLen mismatch: next=%d prevLen=%d", seq.Next(), seq.PreviousLen())
+	}
+	dictBounds := make([]uint16, dictView.DictCount()+1)
+	copy(dictBounds[1:], make([]uint16, dictView.DictCount()))
+	for i := range dictView.DictCount() {
+		entry, ok := dictView.DictionaryEntry(i)
+		if !ok {
+			t.Fatalf("DictionaryEntry(%d) failed", i)
+		}
+		dictBounds[i+1] = dictBounds[i] + uint16(len(entry))
+	}
+	seq = compactstream.SeqState{}
+	seq.Seek(&dictView, 0)
+	for i, want := range dictVals {
+		got, ok := seq.AppendDictionary(nil, &dictView, i, dictBounds)
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("AppendDictionary(%d) = (%q,%v), want %q", i, got, ok, want)
+		}
+	}
+	seqAlphaVals := [][]byte{[]byte("item-0001"), []byte("item-0002"), []byte("item-0003"), []byte("item-0004")}
+	seqAlphaWire, err := sc.EncodeKeysInto(seqAlphaVals).AppendBinary(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqAlphaView, err := compactstream.Open(seqAlphaWire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seqAlphaView.Kind() == compactstream.KindAlphabet {
+		seq = compactstream.SeqState{}
+		seq.Seek(&seqAlphaView, 0)
+		if !seq.SkipAlphabet(&seqAlphaView, 0) {
+			t.Fatal("SkipAlphabet(0) failed")
+		}
+		got, ok := seq.AppendValue(nil, &seqAlphaView, 1)
+		if !ok || !bytes.Equal(got, seqAlphaVals[1]) {
+			t.Fatalf("after SkipAlphabet got (%q,%v), want %q", got, ok, seqAlphaVals[1])
+		}
+	}
+
 	// Front + SeqState.Seek + AppendFrontKey.
 	frontVals := [][]byte{
 		[]byte(`"prefix_0001"`), []byte(`"prefix_0002"`), []byte(`"prefix_0003"`), []byte(`"prefix_0004"`),
