@@ -54,9 +54,9 @@ func countCompactPacked7ExtremaAVX2(data []byte, count int) (uint64, uint64, boo
 	if count < 32 {
 		return countCompactPacked7ExtremaScalar(data, count)
 	}
-	indices0 := archsimd.LoadInt8x16Array(&compactPacked7AVX2Indices0)
-	indices1 := archsimd.LoadInt8x16Array(&compactPacked7AVX2Indices1)
-	factors := archsimd.LoadUint16x8Array(&compactPacked7AVX2Factors)
+	indices0 := archsimd.LoadInt8x16Array(&Packed7AVX2Indices0)
+	indices1 := archsimd.LoadInt8x16Array(&Packed7AVX2Indices1)
+	factors := archsimd.LoadUint16x8Array(&Packed7AVX2Factors)
 	minV, maxV := archsimd.BroadcastUint16x8(127), archsimd.Uint16x8{}
 	row, rem := 0, data
 	for ; row+16 <= count && len(rem) >= 16; row += 16 {
@@ -98,9 +98,9 @@ func countCompactPacked10ExtremaAVX2(data []byte, count int) (uint64, uint64, bo
 	if count < 32 {
 		return countCompactPacked10ExtremaScalar(data, count)
 	}
-	indices := archsimd.LoadInt8x16Array(&compactPacked10AVX2Indices)
-	indicesOffset6 := archsimd.LoadInt8x16Array(&compactPacked10AVX2IndicesOffset6)
-	factors := archsimd.LoadUint16x8Array(&compactPacked10AVX2Factors)
+	indices := archsimd.LoadInt8x16Array(&Packed10AVX2Indices)
+	indicesOffset6 := archsimd.LoadInt8x16Array(&Packed10AVX2IndicesOffset6)
+	factors := archsimd.LoadUint16x8Array(&Packed10AVX2Factors)
 	minV, maxV := archsimd.BroadcastUint16x8(1023), archsimd.Uint16x8{}
 	row, rem := 0, data
 	for ; row+32 <= count && len(rem) >= 40; row += 32 {

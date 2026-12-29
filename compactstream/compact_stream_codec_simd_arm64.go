@@ -24,25 +24,28 @@ var (
 )
 
 var (
-	compactPacked7NEONIndices0 = [16]uint8{
+	// Packed7NEONIndices0, Packed7NEONIndices1, Packed7NEONShifts,
+	// Packed10NEONIndices, Packed10NEONIndicesOffset6, and Packed10NEONShifts
+	// are the NEON lookup/shift tables for packed 7- and 10-bit lanes.
+	Packed7NEONIndices0 = [16]uint8{
 		0, 1, 0, 1, 1, 2, 2, 3,
 		3, 4, 4, 5, 5, 6, 6, 7,
 	}
-	compactPacked7NEONIndices1 = [16]uint8{
+	Packed7NEONIndices1 = [16]uint8{
 		7, 8, 7, 8, 8, 9, 9, 10,
 		10, 11, 11, 12, 12, 13, 13, 14,
 	}
-	compactPacked7NEONShifts = [8]int16{0, -7, -6, -5, -4, -3, -2, -1}
+	Packed7NEONShifts = [8]int16{0, -7, -6, -5, -4, -3, -2, -1}
 
-	compactPacked10NEONIndices = [16]uint8{
+	Packed10NEONIndices = [16]uint8{
 		0, 1, 1, 2, 2, 3, 3, 4,
 		5, 6, 6, 7, 7, 8, 8, 9,
 	}
-	compactPacked10NEONIndicesOffset6 = [16]uint8{
+	Packed10NEONIndicesOffset6 = [16]uint8{
 		6, 7, 7, 8, 8, 9, 9, 10,
 		11, 12, 12, 13, 13, 14, 14, 15,
 	}
-	compactPacked10NEONShifts = [8]int16{0, -2, -4, -6, 0, -2, -4, -6}
+	Packed10NEONShifts = [8]int16{0, -2, -4, -6, 0, -2, -4, -6}
 )
 
 func matchUint16x8NEON(lanes, lo, hi archsimd.Uint16x8, op compactPackedCmpOp) archsimd.Uint16x8 {
@@ -73,9 +76,9 @@ func countPacked7NEON(data []byte, count int, lo, hi uint64, op compactPackedCmp
 	if early, lo, done = guardPackedSIMD(data, count, 7, lo, hi, op); done {
 		return early
 	}
-	indices0 := archsimd.LoadUint8x16Array(&compactPacked7NEONIndices0)
-	indices1 := archsimd.LoadUint8x16Array(&compactPacked7NEONIndices1)
-	shifts := archsimd.LoadInt16x8Array(&compactPacked7NEONShifts)
+	indices0 := archsimd.LoadUint8x16Array(&Packed7NEONIndices0)
+	indices1 := archsimd.LoadUint8x16Array(&Packed7NEONIndices1)
+	shifts := archsimd.LoadInt16x8Array(&Packed7NEONShifts)
 	mask := archsimd.BroadcastUint16x8(127)
 	loV := archsimd.BroadcastUint16x8(uint16(lo))
 	hiV := archsimd.BroadcastUint16x8(uint16(hi))
@@ -106,9 +109,9 @@ func countPacked10NEON(data []byte, count int, lo, hi uint64, op compactPackedCm
 	if early, lo, done = guardPackedSIMD(data, count, 10, lo, hi, op); done {
 		return early
 	}
-	indices := archsimd.LoadUint8x16Array(&compactPacked10NEONIndices)
-	indicesOffset6 := archsimd.LoadUint8x16Array(&compactPacked10NEONIndicesOffset6)
-	shifts := archsimd.LoadInt16x8Array(&compactPacked10NEONShifts)
+	indices := archsimd.LoadUint8x16Array(&Packed10NEONIndices)
+	indicesOffset6 := archsimd.LoadUint8x16Array(&Packed10NEONIndicesOffset6)
+	shifts := archsimd.LoadInt16x8Array(&Packed10NEONShifts)
 	mask := archsimd.BroadcastUint16x8(1023)
 	loV := archsimd.BroadcastUint16x8(uint16(lo))
 	hiV := archsimd.BroadcastUint16x8(uint16(hi))

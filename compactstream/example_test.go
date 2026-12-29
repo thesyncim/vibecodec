@@ -27,3 +27,10 @@ func ExampleEncode() {
 	// Output:
 	// count=4 cell=104
 }
+
+func ExamplePrefixIntOrder() {
+	order := compactstream.NewPrefixIntOrder(13, 2, true, true)
+	fmt.Println(order.Compare(1), order.Compare(13), order.Compare(2))
+	// Output:
+	// -1 0 1
+}

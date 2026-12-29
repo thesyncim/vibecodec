@@ -46,25 +46,28 @@ func init() {
 }
 
 var (
-	compactPacked7AVX2Indices0 = [16]int8{
+	// Packed7AVX2Indices0, Packed7AVX2Indices1, Packed7AVX2Factors,
+	// Packed10AVX2Indices, Packed10AVX2IndicesOffset6, and Packed10AVX2Factors
+	// are the AVX2 shuffle/multiply lookup tables for packed 7- and 10-bit lanes.
+	Packed7AVX2Indices0 = [16]int8{
 		0, 1, 0, 1, 1, 2, 2, 3,
 		3, 4, 4, 5, 5, 6, 6, 7,
 	}
-	compactPacked7AVX2Indices1 = [16]int8{
+	Packed7AVX2Indices1 = [16]int8{
 		7, 8, 7, 8, 8, 9, 9, 10,
 		10, 11, 11, 12, 12, 13, 13, 14,
 	}
-	compactPacked7AVX2Factors = [8]uint16{512, 4, 8, 16, 32, 64, 128, 256}
+	Packed7AVX2Factors = [8]uint16{512, 4, 8, 16, 32, 64, 128, 256}
 
-	compactPacked10AVX2Indices = [16]int8{
+	Packed10AVX2Indices = [16]int8{
 		0, 1, 1, 2, 2, 3, 3, 4,
 		5, 6, 6, 7, 7, 8, 8, 9,
 	}
-	compactPacked10AVX2IndicesOffset6 = [16]int8{
+	Packed10AVX2IndicesOffset6 = [16]int8{
 		6, 7, 7, 8, 8, 9, 9, 10,
 		11, 12, 12, 13, 13, 14, 14, 15,
 	}
-	compactPacked10AVX2Factors = [8]uint16{64, 16, 4, 1, 64, 16, 4, 1}
+	Packed10AVX2Factors = [8]uint16{64, 16, 4, 1, 64, 16, 4, 1}
 )
 
 func reduceUint16x8AVX2(x archsimd.Uint16x8) uint16 {
@@ -130,9 +133,9 @@ func countPacked7AVX2(data []byte, count int, lo, hi uint64, op compactPackedCmp
 	if early, lo, done = guardPackedSIMD(data, count, 7, lo, hi, op); done {
 		return early
 	}
-	indices0 := archsimd.LoadInt8x16Array(&compactPacked7AVX2Indices0)
-	indices1 := archsimd.LoadInt8x16Array(&compactPacked7AVX2Indices1)
-	factors := archsimd.LoadUint16x8Array(&compactPacked7AVX2Factors)
+	indices0 := archsimd.LoadInt8x16Array(&Packed7AVX2Indices0)
+	indices1 := archsimd.LoadInt8x16Array(&Packed7AVX2Indices1)
+	factors := archsimd.LoadUint16x8Array(&Packed7AVX2Factors)
 	loV := archsimd.BroadcastUint16x8(uint16(lo))
 	hiV := archsimd.BroadcastUint16x8(uint16(hi))
 	row, rem := 0, data
@@ -165,9 +168,9 @@ func countPacked10AVX2(data []byte, count int, lo, hi uint64, op compactPackedCm
 	if early, lo, done = guardPackedSIMD(data, count, 10, lo, hi, op); done {
 		return early
 	}
-	indices := archsimd.LoadInt8x16Array(&compactPacked10AVX2Indices)
-	indicesOffset6 := archsimd.LoadInt8x16Array(&compactPacked10AVX2IndicesOffset6)
-	factors := archsimd.LoadUint16x8Array(&compactPacked10AVX2Factors)
+	indices := archsimd.LoadInt8x16Array(&Packed10AVX2Indices)
+	indicesOffset6 := archsimd.LoadInt8x16Array(&Packed10AVX2IndicesOffset6)
+	factors := archsimd.LoadUint16x8Array(&Packed10AVX2Factors)
 	loV := archsimd.BroadcastUint16x8(uint16(lo))
 	hiV := archsimd.BroadcastUint16x8(uint16(hi))
 	row, rem := 0, data
