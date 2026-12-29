@@ -465,3 +465,24 @@ Import path: `github.com/thesyncim/vibecodec/tablet`
 - `ResidentPrimaryRouter`:
   - Types: `ResidentPrimaryRouter` (`Route`, `RouteAtRank`, `ResolveBucketID`, `ResolveBucketFloor`, `CopyTabletLocalIDs`, `Floor`, `Generation`, `BoundsGeneration`, `TabletPrivateSince`, `PreviousTabletRouter`, `RotateTabletRouter`, `NextTabletID`, `AdvanceGeneration`, `MarkEmpty`, `ClearEmpty`, `Hint`, `Len`, `ResidentBytes`, `SplitLeafPartitionAllocationUpperBound`, `BuildDuration`, `BuildRankView`, `BuildRankViewInto`, `PrepareTabletUpdates`, `PrepareTabletRange`, `CanUpdateLeaf`, `UpdateLeaf`, `SplitLeaf`, `SplitLeaves`, `SplitLeafPartition`, `RemoveLeaf`, `ReplaceTablets`), `ResidentPrimaryRoute` (`Rank`, `FrameHint`), `ResidentPrimaryRankView` (`Len`, `RouteAtRank`), `ResidentPrimaryLeafSplit`, `ResidentPrimaryTabletReplacement`, `TabletUpdates` (`Publish`)
   - Functions: `BuildResidentPrimaryRouter`
+
+---
+
+## Package `columnarleaf`
+
+Import path: `github.com/thesyncim/vibecodec/columnarleaf`
+
+- Constants: `ColumnarPrimaryLeafVersion` (`1`), `ColumnarPrimaryLeafMaxRows`, `ColumnarPrimaryLeafMaxPayload`, `ColumnarWideLeafMaxRows`, `ColumnarWideMaxStripeBytes`, `ColumnarWideSkipMagic` (`"WSK1"`), `ColumnarWideSkipVersion` (`1`), `ColumnarWideSkipMaxBoundBytes` (`64`), `ColumnarWideSkipMaxInlineVTT1BytesPerCol` (`8 << 10`), `ColumnarWideSkipMaxTotalBytes` (`56 << 10`), plus re-exported `tablet` framing constants (`PageHeaderSize`, `PageTrailerSize`, `PageRefSize`, `PhysicalPageQuantum`, `MaxPhysicalPageSize`, `CommonPrimaryLeafNarrowBytes`, `CommonPrimaryLeafMaxExtentBytes`, `CommonPrimaryLeafMaxKeyBytes`, `PrimaryFirstDynamicLogicalID`, `PagePrimaryLeaf`, `PageOverflow`)
+- Errors: `ErrInvalidWrite`, `ErrCommonPrimaryLeafCorrupt`, `ErrCommonPrimaryLeafFull`
+- Types: `PageHeader`, `PageRef`, `PageKind`, `BucketID` (re-exported from `tablet`), `CommonPrimaryLeafBounds`, `CommonPrimaryLeafHeader`, `ColumnarPrimaryLeafBuilder` (`Size`, `ResetScratch`), `ColumnarPrimaryLeafView` (`Header`, `Len`, `NumCols`, `IsWide`, `HasStripeOverflow`, `HasKeysOverflow`, `StripeOverflowHead`, `StripeTotalBytes`, `KeyOverflowHead`, `KeyBlockTotalBytes`, `ExtLastKey`, `InlineStripe`, `FirstKey`, `FindKey`, `AppendKey`, `DecodeKeysInto`, `DecodeProjectedInto`, `DecodeRowProjectedInto`, `DecodeInto`, `MatchesSchema`, `EncodeAppended`), `ColumnarWideLeafBuilder` (`Reset`), `ColumnarWideLeafView` (`Leaf`, `Rows`, `Cols`, `SkipMeta`, `LastKey`), `WideBlockSkipView` (`Raw`, `Valid`, `ColCount`, `Int64Bounds`, `CanSkipInt64Range`, `CanSkipFloat64Range`, `CanSkipBoolEq`, `CanSkipBytesRange`, `CanSkipBytesEq`, `CanSkipLike`, `CanSkipTokens`, `HasVTT1`)
+- Functions: `CommonPrimaryLeafLogicalID`, `InitPage`, `SealPage`, `OpenPage`, `IsColumnarPrimaryLeafPage`, `ColumnarPrimaryLeafExtentClass`, `BuildColumnarPrimaryLeafPayload`, `EncodeBestColumnarPrimaryLeaf`, `OpenColumnarPrimaryLeaf`, `ValidateColumnarPrimaryLeafLoaded`, `AdmittedCachedColumnarPrimaryLeaf`, `DecodeKeyBlockInto`, `RestampColumnarPrimaryLeafPage`, `EncodeColumnarKeyBlockInto`, `BuildColumnarWideLeafInline`, `BuildColumnarWideLeafExternal`, `OpenColumnarWideLeafView`, `AdmittedCachedColumnarWideLeaf`, `BuildColumnarWideSkipMetaInto`, `StripColumnarWideSkipVTT1Into`, `OpenWideBlockSkipView`
+
+---
+
+## Package `topk`
+
+Import path: `github.com/thesyncim/vibecodec/topk`
+
+- Errors: `ErrTopKInvalidZoneMap`, `ErrTopKUnsupportedKind`, `ErrTopKInvalidPayload`
+- Types: `OrderSpec` (`Desc`, `NullsLast`, `TieBreakAsc`), `BlockZoneMap`, `ZoneMapIndex`, `TopKStats` (`SkipRate`), `TopKResultRow`, `DynamicTopKScanner` (`Scan`, `ScanInt64`, `ScanFloat64`, `ScanDictText`, `ScanAndMaterialize`)
+- Functions: `DefaultRecencyOrder`, `BuildZoneMapIndex`, `BuildZoneMapIndexInto`
