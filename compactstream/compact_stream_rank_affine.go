@@ -273,34 +273,20 @@ func rankAffineShapeSpelling(v RankLayout, stream compactStreamView, shape int, 
 // rank prefix or suffix. Binary search avoids signed division corner cases;
 // shape rank checkpoints intersect it with this stream's actual shape.
 func rankAffineShapeOrdered(v RankLayout, stream compactStreamView, shape int, needle int64, op UnifiedIntegerOrder) (int, bool) {
-	if !stream.rankAffineIsNumber() || !validUnifiedIntegerOrder(op) {
+	lo, hi, ok := stream.RankAffineOrderedRange(v.Rows(), needle, op)
+	if !ok {
 		return 0, false
 	}
-	firstVal := int64(binary.LittleEndian.Uint64(stream.data[2:]))
-	step := int64(binary.LittleEndian.Uint64(stream.data[10:]))
-	first := prefixIntegerOrderedMatch(firstVal, step, 0, needle, op)
-	last := prefixIntegerOrderedMatch(firstVal, step, v.Rows()-1, needle, op)
-	total := countShapeBefore(v, shape, v.Rows())
-	if first == last {
-		if first {
-			return total, true
-		}
+	if lo >= hi {
 		return 0, true
 	}
-	lo, hi := 0, v.Rows()
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if prefixIntegerOrderedMatch(firstVal, step, mid, needle, op) == first {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+	if lo == 0 && hi == v.Rows() {
+		return countShapeBefore(v, shape, v.Rows()), true
 	}
-	prefix := countShapeBefore(v, shape, lo)
-	if first {
-		return prefix, true
+	if lo == 0 {
+		return countShapeBefore(v, shape, hi), true
 	}
-	return total - prefix, true
+	return countShapeBefore(v, shape, v.Rows()) - countShapeBefore(v, shape, lo), true
 }
 
 func rankAffineShapeInterval(v RankLayout, stream compactStreamView, shape int, interval UnifiedIntegerInterval) (int, bool) {

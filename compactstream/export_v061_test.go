@@ -2,6 +2,7 @@ package compactstream_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/compactstream"
@@ -287,6 +288,9 @@ func TestExportV061ScratchAndSeqState(t *testing.T) {
 		if cnt := compactstream.RankAffineShapeSpelling(layout, raView, 0, []byte(`"r2"`)); cnt != 1 {
 			t.Fatalf("RankAffineShapeSpelling = %d, want 1", cnt)
 		}
+		if r, ok := raView.RankAffineFindSpelling([]byte(`"r2"`)); !ok || r != 2 {
+			t.Fatalf("RankAffineFindSpelling = (%d,%v), want (2,true)", r, ok)
+		}
 	}
 
 	// TryEncodeStructural on repeated UUID-like strings.
@@ -296,6 +300,82 @@ func TestExportV061ScratchAndSeqState(t *testing.T) {
 	}
 	if stEnc, ok := sc.TryEncodeStructural(uuids, 1024); ok && stEnc.Kind() != compactstream.KindStructural {
 		t.Fatalf("TryEncodeStructural returned kind %d", stEnc.Kind())
+	}
+}
+
+func TestRankAffineNoEscapeHelpers(t *testing.T) {
+	// Ascending bare numeric rank-affine stream: 100, 110, 120, 130, 140, 150.
+	var data [18]byte
+	data[0] = 2 // bare canonical integer
+	data[1] = 0
+	binary.LittleEndian.PutUint64(data[2:], 100)
+	binary.LittleEndian.PutUint64(data[10:], 10)
+	raView := compactstream.NewView(
+		compactstream.KindRankAffine, 0, 6, 2,
+		[]byte{0, 0, 0, 0}, nil, data[:], 0, nil,
+	)
+
+	first, step, ok := raView.RankAffineParams()
+	if !ok || first != 100 || step != 10 {
+		t.Fatalf("RankAffineParams = (%d,%d,%v), want (100,10,true)", first, step, ok)
+	}
+	if r, found := raView.RankAffineFindInteger(130); !found || r != 3 {
+		t.Fatalf("RankAffineFindInteger(130) = (%d,%v), want (3,true)", r, found)
+	}
+	if _, found := raView.RankAffineFindInteger(125); found {
+		t.Fatalf("RankAffineFindInteger(125) unexpectedly found")
+	}
+
+	cases := []struct {
+		needle int64
+		op     compactstream.UnifiedIntegerOrder
+		wantLo int
+		wantHi int
+	}{
+		{100, compactstream.UnifiedIntegerLess, 0, 0},
+		{120, compactstream.UnifiedIntegerLess, 0, 2},
+		{120, compactstream.UnifiedIntegerLessEqual, 0, 3},
+		{120, compactstream.UnifiedIntegerGreater, 3, 6},
+		{120, compactstream.UnifiedIntegerGreaterEqual, 2, 6},
+		{200, compactstream.UnifiedIntegerLess, 0, 6},
+		{50, compactstream.UnifiedIntegerGreaterEqual, 0, 6},
+	}
+	for _, tc := range cases {
+		lo, hi, ok := raView.RankAffineOrderedRange(6, tc.needle, tc.op)
+		if !ok || lo != tc.wantLo || hi != tc.wantHi {
+			t.Fatalf("OrderedRange(%d,%v) = (%d,%d,%v), want (%d,%d,true)",
+				tc.needle, tc.op, lo, hi, ok, tc.wantLo, tc.wantHi)
+		}
+	}
+
+	// Descending bare numeric rank-affine stream: 150, 140, 130, 120, 110, 100.
+	descData := data
+	binary.LittleEndian.PutUint64(descData[2:], 150)
+	binary.LittleEndian.PutUint64(descData[10:], ^uint64(9)) // -10
+	descView := compactstream.NewView(
+		compactstream.KindRankAffine, 0, 6, 2,
+		[]byte{0, 0, 0, 0}, nil, descData[:], 0, nil,
+	)
+	if lo, hi, ok := descView.RankAffineOrderedRange(6, 130, compactstream.UnifiedIntegerGreaterEqual); !ok || lo != 0 || hi != 3 {
+		t.Fatalf("desc OrderedRange(>=130) = (%d,%d,%v), want (0,3,true)", lo, hi, ok)
+	}
+	if lo, hi, ok := descView.RankAffineOrderedRange(6, 130, compactstream.UnifiedIntegerLess); !ok || lo != 3 || hi != 6 {
+		t.Fatalf("desc OrderedRange(<130) = (%d,%d,%v), want (3,6,true)", lo, hi, ok)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		lo, hi, ok := raView.RankAffineOrderedRange(6, 120, compactstream.UnifiedIntegerGreaterEqual)
+		if !ok || lo != 2 || hi != 6 {
+			t.Fatal("unexpected range")
+		}
+		if r, found := raView.RankAffineFindInteger(130); !found || r != 3 {
+			t.Fatal("unexpected rank")
+		}
+		if _, _, ok := raView.RankAffineParams(); !ok {
+			t.Fatal("unexpected params")
+		}
+	}); allocs != 0 {
+		t.Fatalf("RankAffine no-escape warm allocs = %v, want 0", allocs)
 	}
 }
 

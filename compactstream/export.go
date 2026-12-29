@@ -11,6 +11,8 @@
 package compactstream
 
 import (
+	"encoding/binary"
+
 	"github.com/thesyncim/vibecodec/tabledict"
 )
 
@@ -368,6 +370,65 @@ func AppendStreamHoleVCC1(
 // RankAffine helpers for shape-level compressed queries over RankLayout.
 func (v View) RankAffineIsNumber() bool                 { return v.rankAffineIsNumber() }
 func (v View) RankAffineInteger(rank int) (int64, bool) { return v.rankAffineInteger(rank) }
+
+// RankAffineFindInteger returns the physical rank for value in a rank-affine
+// stream without boxing a RankLayout interface.
+func (v View) RankAffineFindInteger(value int64) (rank int, found bool) {
+	return v.rankAffineFindInteger(value)
+}
+
+// RankAffineFindSpelling returns the physical rank for needle in a rank-affine
+// stream without boxing a RankLayout interface.
+func (v View) RankAffineFindSpelling(needle []byte) (rank int, found bool) {
+	return v.rankAffineFindSpelling(needle)
+}
+
+// RankAffineParams returns the (first, step) arithmetic parameters of a bare
+// numeric rank-affine stream without boxing a RankLayout interface.
+func (v View) RankAffineParams() (first, step int64, ok bool) {
+	if !v.rankAffineIsNumber() {
+		return 0, 0, false
+	}
+	return int64(binary.LittleEndian.Uint64(v.data[2:])),
+		int64(binary.LittleEndian.Uint64(v.data[10:])),
+		true
+}
+
+// RankAffineOrderedRange returns the contiguous physical rank range [lo, hi)
+// within [0, rows) satisfying op(val, needle) for a bare numeric rank-affine
+// stream, without boxing a RankLayout interface.
+func (v View) RankAffineOrderedRange(rows int, needle int64, op UnifiedIntegerOrder) (lo, hi int, ok bool) {
+	if !v.rankAffineIsNumber() || !validUnifiedIntegerOrder(op) || rows < 0 {
+		return 0, 0, false
+	}
+	if rows == 0 {
+		return 0, 0, true
+	}
+	firstVal := int64(binary.LittleEndian.Uint64(v.data[2:]))
+	step := int64(binary.LittleEndian.Uint64(v.data[10:]))
+	first := prefixIntegerOrderedMatch(firstVal, step, 0, needle, op)
+	last := prefixIntegerOrderedMatch(firstVal, step, rows-1, needle, op)
+	if first == last {
+		if first {
+			return 0, rows, true
+		}
+		return 0, 0, true
+	}
+	l, r := 0, rows
+	for l < r {
+		mid := int(uint(l+r) >> 1)
+		if prefixIntegerOrderedMatch(firstVal, step, mid, needle, op) == first {
+			l = mid + 1
+		} else {
+			r = mid
+		}
+	}
+	if first {
+		return 0, l, true
+	}
+	return l, rows, true
+}
+
 func (v View) RankAffineShapeEqual(layout RankLayout, shape int, value int64) int {
 	return rankAffineShapeEqual(layout, v, shape, value)
 }
