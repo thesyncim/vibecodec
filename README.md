@@ -14,7 +14,7 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 
 | Package | Purpose |
 | :--- | :--- |
-| [`columnbatch`](columnbatch/) | GC-invisible vectorized batches (`MaxBatchRows = 4096`, `WideBatch` up to `65536`), `VCSB` stripe codec with 11 encodings, direct compressed-domain filters/aggregates/joins/text matching, SIMD/SWAR kernels, FOR/Delta bit-packing, and `vibemem.TieredSlab` stripe leasing |
+| [`columnbatch`](columnbatch/) | GC-invisible vectorized batches (`MaxBatchRows = 4096`, `WideBatch` up to `65536`), `VCSB` stripe/leaf header and restart-anchor front-coded key-block codec, `WSK1`/`VTT1` inline skip metadata, 11 encodings, direct compressed-domain filters/aggregates/joins/text matching, SIMD/SWAR kernels, FOR/Delta bit-packing, and `vibemem.TieredSlab` stripe leasing |
 | [`colview`](colview/) | Pure-stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) and 32-bit-safe null bitmap helpers |
 | [`pipe`](pipe/) | Pointer-free compressed-domain execution operators (FOR-delta blocks, RLE aggregates/grouping, dict-code filters/joins/grouping, functional-dependency filters) and 256-way radix-partitioned SWAR hash joins and group-by aggregations |
 | [`backupimage`](backupimage/) | Authenticated `BKI1` streaming backup image codec (`pierrec/lz4/v4` + Castagnoli CRC-32C), framed `Delta` LZ4 block packer/appender/inflater, and `VSP1` split-archive window/ack/chain verification codecs |
