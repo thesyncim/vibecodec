@@ -143,6 +143,11 @@ type PointValue struct {
 	Raw     []byte
 }
 
+// ParsePointScalar parses a raw JSON scalar token into a PointValue.
+func ParsePointScalar(raw []byte, keepRaw bool) (PointValue, bool) {
+	return parseCompactPointScalar(raw, keepRaw)
+}
+
 func parseCompactPointScalar(raw []byte, keepRaw bool) (PointValue, bool) {
 	v, ok := parseCompactPointRaw(raw)
 	if !ok && keepRaw && len(raw) != 0 {

@@ -111,6 +111,11 @@ func (s *SeqState) AppendRankAffine(dst []byte, v *View, row int) ([]byte, bool)
 // Seek primes sequential cursor state at an arbitrary row ordinal.
 func (s *SeqState) Seek(v *View, row int) { s.seek(v, row) }
 
+// AppendValue appends the value at row using sequential cursor state s.
+func (s *SeqState) AppendValue(dst []byte, v *View, row int) ([]byte, bool) {
+	return s.appendValue(dst, v, row)
+}
+
 // --- Scratch encoders & dictionary planners ---
 
 // EncodeAlphabet attempts to encode values with an alphabet stream under limit bytes.
