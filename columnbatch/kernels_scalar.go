@@ -16,6 +16,25 @@ func addInt64Checked(a, b int64) (int64, bool) {
 
 type scalarNum interface{ int64 | float64 }
 
+func evalCompareOp[T scalarNum](op CompareOp, a, b T) bool {
+	switch op {
+	case OpEQ:
+		return a == b
+	case OpNE:
+		return a != b
+	case OpLT:
+		return a < b
+	case OpLE:
+		return a <= b
+	case OpGT:
+		return a > b
+	case OpGE:
+		return a >= b
+	default:
+		return false
+	}
+}
+
 type scalarCmp[T scalarNum] interface {
 	match(a, b T) bool
 }

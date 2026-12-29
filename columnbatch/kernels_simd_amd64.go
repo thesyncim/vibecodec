@@ -10,141 +10,77 @@ import (
 
 var avxSeq07 = [8]uint16{0, 1, 2, 3, 4, 5, 6, 7}
 
-type avxI64Cmp interface {
-	mask(v, tgt archsimd.Int64x4) uint8
-	match(a, b int64) bool
+func avxEmitMask8U16(dst []uint16, pos int, baseVec, eightVec archsimd.Uint16x8, mask uint8, hasNulls bool, nulls []uint64, i int) (int, archsimd.Uint16x8) {
+	if hasNulls {
+		mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
+	}
+	if mask != 0 {
+		archsimd.LoadUint16x8Array(&compressOffsets8[mask]).Add(baseVec).Store(dst[pos : pos+8])
+		pos += int(compressCount8[mask])
+	}
+	return pos, baseVec.Add(eightVec)
 }
-
-type (
-	avxI64EQ struct{}
-	avxI64NE struct{}
-	avxI64GT struct{}
-	avxI64LT struct{}
-	avxI64GE struct{}
-	avxI64LE struct{}
-)
 
 // Use ONLY AVX2 VPCMPEQQ (Equal) and VPCMPGTQ (Greater) — zero EVEX/AVX-512.
-func (avxI64EQ) mask(v, t archsimd.Int64x4) uint8 { return v.Equal(t).ToBits() }
-func (avxI64EQ) match(a, b int64) bool            { return a == b }
-func (avxI64NE) mask(v, t archsimd.Int64x4) uint8 { return ^v.Equal(t).ToBits() & 0x0f }
-func (avxI64NE) match(a, b int64) bool            { return a != b }
-func (avxI64GT) mask(v, t archsimd.Int64x4) uint8 { return v.Greater(t).ToBits() }
-func (avxI64GT) match(a, b int64) bool            { return a > b }
-func (avxI64LT) mask(v, t archsimd.Int64x4) uint8 { return t.Greater(v).ToBits() }
-func (avxI64LT) match(a, b int64) bool            { return a < b }
-func (avxI64GE) mask(v, t archsimd.Int64x4) uint8 { return ^t.Greater(v).ToBits() & 0x0f }
-func (avxI64GE) match(a, b int64) bool            { return a >= b }
-func (avxI64LE) mask(v, t archsimd.Int64x4) uint8 { return ^v.Greater(t).ToBits() & 0x0f }
-func (avxI64LE) match(a, b int64) bool            { return a <= b }
-
-func filterInt64DenseAVX2[C avxI64Cmp](vals []int64, target int64, hasNulls bool, nulls []uint64, selOut []uint16) []uint16 {
-	var c C
-	n := len(vals)
-	dst := growScratch(selOut, n)
-	pos := 0
-	tgt := archsimd.BroadcastInt64x4(target)
-	baseVec := archsimd.BroadcastUint16x8(0)
-	eightVec := archsimd.BroadcastUint16x8(8)
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		w := vals[i : i+8 : i+8]
-		mask := c.mask(archsimd.LoadInt64x4(w[0:4]), tgt) | (c.mask(archsimd.LoadInt64x4(w[4:8]), tgt) << 4)
-		if hasNulls {
-			mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
-		}
-		if mask != 0 {
-			archsimd.LoadUint16x8Array(&compressOffsets8[mask]).Add(baseVec).Store(dst[pos : pos+8])
-			pos += int(compressCount8[mask])
-		}
-		baseVec = baseVec.Add(eightVec)
-	}
-	for ; i < n; i++ {
-		if (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) && c.match(vals[i], target) {
-			dst[pos] = uint16(i)
-			pos++
-		}
-	}
-	archsimd.ClearAVXUpperBits()
-	return dst[:pos]
-}
-
 func (col *Column) filterInt64Dense(op CompareOp, target int64, selOut []uint16) []uint16 {
 	if !archsimd.X86.AVX2() {
 		return col.filterInt64DenseScalar(op, target, selOut)
 	}
 	vals := col.I64[:col.Rows]
-	if len(vals) == 0 {
-		return selOut[:0]
-	}
-	switch op {
-	case OpEQ:
-		return filterInt64DenseAVX2[avxI64EQ](vals, target, col.hasNulls, col.Nulls, selOut)
-	case OpNE:
-		return filterInt64DenseAVX2[avxI64NE](vals, target, col.hasNulls, col.Nulls, selOut)
-	case OpGT:
-		return filterInt64DenseAVX2[avxI64GT](vals, target, col.hasNulls, col.Nulls, selOut)
-	case OpLT:
-		return filterInt64DenseAVX2[avxI64LT](vals, target, col.hasNulls, col.Nulls, selOut)
-	case OpGE:
-		return filterInt64DenseAVX2[avxI64GE](vals, target, col.hasNulls, col.Nulls, selOut)
-	case OpLE:
-		return filterInt64DenseAVX2[avxI64LE](vals, target, col.hasNulls, col.Nulls, selOut)
-	default:
-		return selOut[:0]
-	}
-}
-
-type avxF64Cmp interface {
-	mask(v, tgt archsimd.Float64x4) uint8
-	match(a, b float64) bool
-}
-
-type (
-	avxF64EQ struct{}
-	avxF64NE struct{}
-	avxF64LT struct{}
-	avxF64LE struct{}
-	avxF64GT struct{}
-	avxF64GE struct{}
-)
-
-func (avxF64EQ) mask(v, t archsimd.Float64x4) uint8 { return v.Equal(t).ToBits() }
-func (avxF64EQ) match(a, b float64) bool            { return a == b }
-func (avxF64NE) mask(v, t archsimd.Float64x4) uint8 { return v.NotEqual(t).ToBits() }
-func (avxF64NE) match(a, b float64) bool            { return a != b }
-func (avxF64LT) mask(v, t archsimd.Float64x4) uint8 { return v.Less(t).ToBits() }
-func (avxF64LT) match(a, b float64) bool            { return a < b }
-func (avxF64LE) mask(v, t archsimd.Float64x4) uint8 { return v.LessEqual(t).ToBits() }
-func (avxF64LE) match(a, b float64) bool            { return a <= b }
-func (avxF64GT) mask(v, t archsimd.Float64x4) uint8 { return v.Greater(t).ToBits() }
-func (avxF64GT) match(a, b float64) bool            { return a > b }
-func (avxF64GE) mask(v, t archsimd.Float64x4) uint8 { return v.GreaterEqual(t).ToBits() }
-func (avxF64GE) match(a, b float64) bool            { return a >= b }
-
-func filterFloat64DenseAVX2[C avxF64Cmp](vals []float64, target float64, hasNulls bool, nulls []uint64, selOut []uint16) []uint16 {
-	var c C
 	n := len(vals)
+	if n == 0 {
+		return selOut[:0]
+	}
 	dst := growScratch(selOut, n)
 	pos := 0
-	tgt := archsimd.BroadcastFloat64x4(target)
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
+	tgt := archsimd.BroadcastInt64x4(target)
 	baseVec := archsimd.BroadcastUint16x8(0)
 	eightVec := archsimd.BroadcastUint16x8(8)
 	i := 0
-	for ; i+8 <= n; i += 8 {
-		w := vals[i : i+8 : i+8]
-		mask := c.mask(archsimd.LoadFloat64x4(w[0:4]), tgt) | (c.mask(archsimd.LoadFloat64x4(w[4:8]), tgt) << 4)
-		if hasNulls {
-			mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
+	switch op {
+	case OpEQ:
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadInt64x4(w[0:4]).Equal(tgt).ToBits() | (archsimd.LoadInt64x4(w[4:8]).Equal(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
 		}
-		if mask != 0 {
-			archsimd.LoadUint16x8Array(&compressOffsets8[mask]).Add(baseVec).Store(dst[pos : pos+8])
-			pos += int(compressCount8[mask])
+	case OpNE:
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := ^(archsimd.LoadInt64x4(w[0:4]).Equal(tgt).ToBits() | (archsimd.LoadInt64x4(w[4:8]).Equal(tgt).ToBits() << 4))
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
 		}
-		baseVec = baseVec.Add(eightVec)
+	case OpGT:
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadInt64x4(w[0:4]).Greater(tgt).ToBits() | (archsimd.LoadInt64x4(w[4:8]).Greater(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
+	case OpLT:
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := tgt.Greater(archsimd.LoadInt64x4(w[0:4])).ToBits() | (tgt.Greater(archsimd.LoadInt64x4(w[4:8])).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
+	case OpGE:
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := ^(tgt.Greater(archsimd.LoadInt64x4(w[0:4])).ToBits() | (tgt.Greater(archsimd.LoadInt64x4(w[4:8])).ToBits() << 4))
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
+	case OpLE:
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := ^(archsimd.LoadInt64x4(w[0:4]).Greater(tgt).ToBits() | (archsimd.LoadInt64x4(w[4:8]).Greater(tgt).ToBits() << 4))
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
+	default:
+		return selOut[:0]
 	}
 	for ; i < n; i++ {
-		if (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) && c.match(vals[i], target) {
+		if (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) && evalCompareOp(op, vals[i], target) {
 			dst[pos] = uint16(i)
 			pos++
 		}
@@ -158,25 +94,66 @@ func (col *Column) filterFloat64Dense(op CompareOp, target float64, selOut []uin
 		return col.filterFloat64DenseScalar(op, target, selOut)
 	}
 	vals := col.F64[:col.Rows]
-	if len(vals) == 0 {
+	n := len(vals)
+	if n == 0 {
 		return selOut[:0]
 	}
+	dst := growScratch(selOut, n)
+	pos := 0
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
+	tgt := archsimd.BroadcastFloat64x4(target)
+	baseVec := archsimd.BroadcastUint16x8(0)
+	eightVec := archsimd.BroadcastUint16x8(8)
+	i := 0
 	switch op {
 	case OpEQ:
-		return filterFloat64DenseAVX2[avxF64EQ](vals, target, col.hasNulls, col.Nulls, selOut)
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadFloat64x4(w[0:4]).Equal(tgt).ToBits() | (archsimd.LoadFloat64x4(w[4:8]).Equal(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
 	case OpNE:
-		return filterFloat64DenseAVX2[avxF64NE](vals, target, col.hasNulls, col.Nulls, selOut)
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadFloat64x4(w[0:4]).NotEqual(tgt).ToBits() | (archsimd.LoadFloat64x4(w[4:8]).NotEqual(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
 	case OpLT:
-		return filterFloat64DenseAVX2[avxF64LT](vals, target, col.hasNulls, col.Nulls, selOut)
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadFloat64x4(w[0:4]).Less(tgt).ToBits() | (archsimd.LoadFloat64x4(w[4:8]).Less(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
 	case OpLE:
-		return filterFloat64DenseAVX2[avxF64LE](vals, target, col.hasNulls, col.Nulls, selOut)
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadFloat64x4(w[0:4]).LessEqual(tgt).ToBits() | (archsimd.LoadFloat64x4(w[4:8]).LessEqual(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
 	case OpGT:
-		return filterFloat64DenseAVX2[avxF64GT](vals, target, col.hasNulls, col.Nulls, selOut)
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadFloat64x4(w[0:4]).Greater(tgt).ToBits() | (archsimd.LoadFloat64x4(w[4:8]).Greater(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
 	case OpGE:
-		return filterFloat64DenseAVX2[avxF64GE](vals, target, col.hasNulls, col.Nulls, selOut)
+		for ; i+8 <= n; i += 8 {
+			w := vals[i : i+8 : i+8]
+			mask := archsimd.LoadFloat64x4(w[0:4]).GreaterEqual(tgt).ToBits() | (archsimd.LoadFloat64x4(w[4:8]).GreaterEqual(tgt).ToBits() << 4)
+			pos, baseVec = avxEmitMask8U16(dst, pos, baseVec, eightVec, mask, hasNulls, nulls, i)
+		}
 	default:
 		return selOut[:0]
 	}
+	for ; i < n; i++ {
+		if (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) && evalCompareOp(op, vals[i], target) {
+			dst[pos] = uint16(i)
+			pos++
+		}
+	}
+	archsimd.ClearAVXUpperBits()
+	return dst[:pos]
 }
 
 func fillSeqUint16(n int, selOut []uint16) []uint16 {
