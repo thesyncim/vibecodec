@@ -347,7 +347,38 @@ Import path: `github.com/thesyncim/vibecodec/termposting`
 - Constants: `TileChunks` (`64`), `TileRows` (`4096`), `InlineBytes` (`24`), `DenseBytes` (`512`), `MaxPayloadBytes` (`512`), `InlineHeaderBytes` (`8`), `ManifestEntryBytes` (`28`)
 - Errors: `ErrInvalidPosting`, `ErrCorrupt`
 - Types: `Codec` (`Empty`, `AllLive`, `Dense`, `Runs`, `SparseMasks`, `SparseRows`, `String`), `Placement` (`Inline`, `Manifest`), `ComponentID` (`[16]byte`), `Posting`, `Mask`, `View` (`Iterator`, `MasksInto`), `Iterator` (`Next`)
-- Functions: `Build`, `Open`
+- Functions: `Build`, `Open`, `NewTrustedIterator`
+
+---
+
+## Package `vxp1`
+
+Import path: `github.com/thesyncim/vibecodec/vxp1`
+
+- Constants: `PageHeaderSize` (`64`), `PageTrailerSize` (`8`), `EnvelopeBytes` (`72`), `MaxDecodedBytes` (`65536`), `HeaderBytes` (`32`), `MemberBytes` (`8`), `MaxPayloadBytes` (`65464`), `MaxMembers` (`7270`), `Magic` (`"VXP1"`), `Version` (`1`), `CodecRaw` (`0`), `CodecLZ4` (`1`)
+- Errors: `ErrBounds`, `ErrCorrupt`, `ErrIndex`
+- Types: `Member`, `Encoder` (`Prepare`, `Reset`, `Append`, `Encode`, `EncodeRaw`), `Decoder` (`Prepare`, `Reset`, `Open`, `MemberCount`, `MemberIndexID`, `Member`, `Codec`)
+- Functions: `Checksum`, `HasRoom`, `RoundUp`, `ValidFraming`
+
+---
+
+## Package `fielddelta`
+
+Import path: `github.com/thesyncim/vibecodec/fielddelta`
+
+- Constants: `OpAddInt64` (`0`), `OpSetInt64` (`1`), `BitsShift` (`1`)
+- Functions: `OpWithin`, `FieldNameFromKeyToken`, `ApplyInt64`, `SkipJSONWS`, `ScanJSONString`, `SkipJSONValue`, `FindCanonicalJSONIntFieldSpan`, `ParseCanonicalJSONIntFieldValue`, `SpliceCanonicalJSONIntField`, `ParseStrictInt64ASCII`
+
+---
+
+## Package `storeframe`
+
+Import path: `github.com/thesyncim/vibecodec/storeframe`
+
+- Common page & ref framing (`SJPAGE00`): `PageHeaderSize` (`64`), `PageTrailerSize` (`8`), `PageRefSize` (`32`), `DevelopmentFormatVersion` (`0`), `PhysicalPageQuantum` (`4096`), `MaxPhysicalPageSize` (`64 MiB`), `MaxFileOffset`, `PageKind`, `PageRef` (`FitsIn`), `PageHeader` (`MatchesRef`, `Matches`), `ErrPageCorrupt`, `ErrInvalidWrite`, `PageChecksum`, `ValidPhysicalPageSize`, `AllZero`, `EncodePageRef`, `DecodePageRef`, `PageRefReservedZero`, `InitPage`, `SealPage`, `OpenPage`
+- Inline superblock framing (`SJINL000`): `SuperblockCopies` (`2`), `InlineSuperblockSize` (`4096`), `InlineSuperblockMagic`, `InlineSuperblockStateOffset` (`96`), `InlineSuperblockStateSize` (`512`), `InlineSuperblockChecksumFrom` (`4088`), `InlineFreeDeltaRecordSize` (`32`), `InlineFreeDeltaCapacity`, `ErrSuperblockCorrupt`, `SuperblockHeader`, `InlineFreeDeltaRecord`, `SuperblockSlotOffset`, `EncodeInlineEnvelope`, `DecodeInlineEnvelope`, `EncodeInlineFreeDeltaRecord`, `DecodeInlineFreeDeltaRecord`
+- Packed posting page framing (`PageIndexPosting`): `PostingPagePayloadHeaderSize` (`32`), `PostingSegmentHeaderSize` (`48`), `PostingPageVersion` (`0`), `PostingSegmentCollision`, `ErrPostingPageCorrupt`, `PostingEntry`, `PostingLink`, `PostingSegment`, `PostingPageHeader`, `PostingSegmentHeader`, `PostingPageView` (`Header`, `Len`, `SegmentAt`, `Lookup`), `PostingSegmentView` (`Header`, `Len`, `Certificate`, `Iterator`), `PostingIterator` (`Next`), `EncodePostingPage`, `OpenPostingPage`, `OpenPostingPayload`, `PostingEntriesEncodedSize`, `PostingPagePrefix`, `PostingEntryEncodedSize`, `DecodePostingEntry`
+- Canonical page catalog & segment chain (`SJCATC00`): `PageCatalogMax*`, `PageCatalogDigestSize` (`16`), `PageCatalogCanonicalHeaderSize` (`64`), `PageCatalogSegmentPageSize` (`4096`), `PageCatalogSegmentPayloadHeaderSize` (`64`), `PageCatalogSegmentDataCapacity`, `PageCatalogSchema*`, `ErrPageCatalogDefinition`, `ErrPageCatalogCorrupt`, `PageCatalogIndex`, `PageCatalogSchemaField`, `PageCatalogSchema`, `PageCatalogTinIndex`, `PageCatalogDefinition`, `CanonicalPageCatalog` (`CanonicalSize`, `Digest`, `AppendCanonical`, `Equal`, `Definition`, `PhysicalIndexCount`, `PhysicalIndexes`, `SegmentCount`, `SegmentCountFor`), `BuildCanonicalPageCatalog`, `OpenCanonicalPageCatalog`, `PageCatalogBounds`, `PageCatalogSegmentHeader`, `PageCatalogSegmentView`, `PageCatalogChainPage`, `EncodePageCatalogSegment`, `OpenPageCatalogSegment`, `OpenPageCatalogChainAt`, `OpenPageCatalogChain`
 
 ---
 

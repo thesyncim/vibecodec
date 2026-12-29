@@ -221,8 +221,15 @@ func Open(
 
 // Iterator returns an independent zero-allocation cursor.
 func (v View) Iterator() Iterator {
+	return NewTrustedIterator(v.posting, v.component, v.live)
+}
+
+// NewTrustedIterator constructs a zero-allocation cursor over a posting that
+// was already validated by Open (for example, an admitted leaf posting).
+// Callers must never pass untrusted bytes; use Open for validation.
+func NewTrustedIterator(posting Posting, component []byte, live *[TileChunks]uint64) Iterator {
 	return Iterator{
-		posting: v.posting, component: v.component, live: v.live,
+		posting: posting, component: component, live: live,
 		chunk: -1, previousRow: -1, pendingRow: -1,
 	}
 }
