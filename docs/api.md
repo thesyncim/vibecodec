@@ -78,3 +78,49 @@ Import path: `github.com/thesyncim/vibecodec/colview`
 - `TableReader`: read-only interface implemented by `TableView`
 - `ColView`: non-owning single-column view (`Name`, `Kind`, `RowCount`, `Ints`, `Floats`, `Bools`, `DictCodes`, `Dict`, `Nulls`; methods `Len`, `NullBitmap`, `IsNull`, `Int64`, `Float64`, `Bool`, `DictBytes`, `Validate`)
 - `TableView`: non-owning multi-column view (`NewTableView`, `Len`, `NumCols`, `Kind`, `Col`, `ColName`, `FindCol`, `NullBitmap`, `IsNull`, `Int64`, `Float64`, `Bool`, `DictBytes`, `Int64Slice`, `Float64Slice`, `BoolSlice`, `Validate`)
+
+---
+
+## Package `pipe`
+
+Import path: `github.com/thesyncim/vibecodec/pipe`
+
+### Constants & Sentinel Errors
+
+- `FDNullCode uint32 = math.MaxUint32`
+- Errors: `ErrInvalidFORBlock`, `ErrInvalidFDMapping`
+
+### Core Types & Scratch Buffers
+
+- `GroupAgg` (`Key`, `Count`, `Sum`, `Min`, `Max`), `JoinPair` (`BuildRow`, `ProbeRow`)
+- `RLEValRun`, `RLEGroupRun`, `RLEAggResult`, `RLEGroupScratch`
+- `FORDeltaBlock`, `FORDeltaResult`, `FORRangeResult`
+- `DictColumn` (`BuildDictColumn`, `Card`, `Entry`), `DictBitset` (`Reset`), `DictGroupScratch`, `DictJoinScratch`
+- `FDMapping`, `FDFilterScratch`
+- `RadixGroupScratch`, `RadixJoinScratch`, `FastRadixScratch`, `FastRadixPartScratch`
+
+### Compressed-Domain & Radix Operators
+
+- RLE: `EvalRLEAgg`, `EvalRLEFilterSum`, `RLESumCountMinMaxInto`, `RLEGroupSumCountMinMaxInto`
+- FOR-delta: `PackFORDeltaBlock`, `UnpackFORDeltaBlocks`, `EvalFORDeltaRangeSumInto`, `FORRangeSumCountU16Into`, `FORRangeSumCountU32Into`
+- Dictionary & FD: `EvalDictEqFilter`, `EvalDictInFilter`, `EvalDictPrefixFilter`, `EvalDictGroupSumInto`, `DictDomainEquiJoinInto`, `DictDomainEquiJoinCountInto`, `EvalFDFilterInto`
+- Radix SWAR: `RadixGroupSumInto`, `HashJoinInto`, `HashJoinCountInto`, `FastRadixGroupSumInto`
+
+---
+
+## Package `backupimage`
+
+Import path: `github.com/thesyncim/vibecodec/backupimage`
+
+### Constants & Sentinel Errors
+
+- `DefaultChunkBytes` (64 KiB), `MinChunkBytes` (4 KiB), `MaxChunkBytes` (4 MiB)
+- Errors: `ErrCorrupt`, `ErrTruncated`, `ErrInvalidConfig`, `ErrTooLarge`
+
+### Types & Methods
+
+- `Options` (`ChunkBytes`, `DisableCompression`)
+- `StreamStats` (`Chunks`, `CompressedChunks`, `RawBytes`, `StoredBytes`, `Ratio() float64`)
+- `Codec`: `NewCodec`, `ChunkSize`, `EncodeChunkInto`, `DecodeChunkInto`, `EncodeAllInto`, `DecodeAllInto`
+- `StreamWriter`: `NewStreamWriter`, `Write`, `Close`, `Reset`, `Stats`
+- `StreamReader`: `NewStreamReader`, `Read`, `Reset`, `Stats`

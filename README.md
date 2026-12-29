@@ -1,13 +1,13 @@
 # vibecodec
 
-Pure-Go, zero-CGO SIMD columnar batch execution and compression codecs (`columnbatch`, `colview`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
+Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs, compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
 
 ## Guarantees
 
-- **Go 1.27+, zero CGO**: builds cleanly across `linux/amd64` (`GOEXPERIMENT=simd`), `linux/arm64`, `linux/386`, `windows/amd64`, and `windows/386`.
-- **Zero `unsafe` in repository source**: all batch storage, SWAR bitset filters, FSST symbol tables, and `VCSB` stripe codecs are bounds-safe pure Go.
+- **Go 1.27+, zero CGO**: builds cleanly across `linux/amd64` (`GOEXPERIMENT=simd`), `linux/arm64`, `linux/386`, `windows/amd64`, `windows/arm64`, `windows/386`, and `darwin/arm64`.
+- **Zero `unsafe` in repository source**: all batch storage, SWAR bitset filters, radix hash joins/aggregations, FSST symbol tables, `VCSB` stripe codecs, and `BKI1` backup streams are bounds-safe pure Go.
 - **GC-invisible layout**: flat scalar slices (`[]int64`, `[]float64`, `[]uint64`, `[]uint8`, `[]uint32`, `[]byte`) with packed `Arena` refs (`(off << 24) | len`) — zero Go pointers per row or cell.
-- **Zero steady-state allocations**: pooled `Batch`/`StripeEncoder` instances (poison-aware via `vibekit/bufpoison`), shared Castagnoli CRC-32C (`vibekit/crc32c`), and tiered off-heap slab stripe buffers (`vibemem.TieredSlab`).
+- **Zero steady-state allocations**: pooled `Batch`/`StripeEncoder` instances (poison-aware via `vibekit/bufpoison`), shared Castagnoli CRC-32C (`vibekit/crc32c`), reusable `pipe` scratch structs, reusable `backupimage.Codec`/stream buffers, and tiered off-heap slab stripe buffers (`vibemem.TieredSlab`).
 - **Hardware SIMD with bit-identical scalar fallbacks**: optional Go 1.27 `GOEXPERIMENT=simd` (`simd/archsimd`) kernels on `arm64` (NEON) and `amd64` (AVX2 runtime-gated).
 
 ## Packages
@@ -16,6 +16,8 @@ Pure-Go, zero-CGO SIMD columnar batch execution and compression codecs (`columnb
 | :--- | :--- |
 | [`columnbatch`](columnbatch/) | GC-invisible vectorized batches (`MaxBatchRows = 4096`, `WideBatch` up to `65536`), `VCSB` stripe codec with 11 encodings, direct compressed-domain filters/aggregates/joins/text matching, SIMD/SWAR kernels, FOR/Delta bit-packing, and `vibemem.TieredSlab` stripe leasing |
 | [`colview`](colview/) | Pure-stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) and 32-bit-safe null bitmap helpers |
+| [`pipe`](pipe/) | Pointer-free compressed-domain execution operators (FOR-delta blocks, RLE aggregates/grouping, dict-code filters/joins/grouping, functional-dependency filters) and 256-way radix-partitioned SWAR hash joins and group-by aggregations |
+| [`backupimage`](backupimage/) | Authenticated `BKI1` streaming backup image codec with chunked LZ4 compression (`pierrec/lz4/v4`), per-header/chunk/EOF Castagnoli CRC-32C verification (`vibekit/crc32c`), and O(chunkSize) reusable `Codec`/`StreamWriter`/`StreamReader` buffers |
 
 Internal support package:
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.

@@ -15,15 +15,18 @@ Runnable `Example*` doc tests live in:
 
 - `columnbatch/example_test.go` — `ExampleEncodeBatch`, `ExampleEncodeBatchSlab`
 - `colview/example_test.go` — `ExampleTableView`
+- `pipe/example_test.go` — `ExampleBuildDictColumn`, `ExampleEvalFORDeltaRangeSumInto`, `ExampleHashJoinCountInto`
+- `backupimage/example_test.go` — `ExampleCodec_EncodeAllInto`, `ExampleStreamWriter`
 
 ## Fuzzing
 
 - `columnbatch/fuzz_test.go` — `FuzzValidateAndDecodeStripe` validates and decodes arbitrary byte streams into a pooled `Batch`, asserting no panics and that every successfully decoded non-empty batch round-trips through `EncodeBatch`.
+- `backupimage/stream_test.go` — `FuzzBackupImageStream` validates that arbitrary byte streams decode identically through `Codec.DecodeAllInto` and `StreamReader`.
 
 ## Benchmarks
 
 ```bash
-GOEXPERIMENT=simd go test -bench=. -benchmem -benchtime=500ms ./columnbatch ./colview
+GOEXPERIMENT=simd go test -bench=. -benchmem -benchtime=500ms ./columnbatch ./colview ./pipe ./backupimage
 ```
 
 Key benchmark suites include:
@@ -34,6 +37,8 @@ Key benchmark suites include:
 - `columnbatch/compressed_ops_test.go` — `BenchmarkNewCodecsVsLZ4`, `BenchmarkMatchEncodedTextLikeLongPattern`
 - `columnbatch/codec_turbo_test.go` — `BenchmarkCodecTurbo`
 - `colview/view_test.go` — `BenchmarkColViewInt64Scan`
+- `pipe/compressed_domain_exec_test.go`, `pipe/compressed_exec_test.go`, `pipe/radix_hash_test.go`, `pipe/radix_hash_fast_test.go` — compressed-domain and radix SWAR benchmarks
+- `backupimage/stream_test.go` — `BenchmarkBackupImage1MiB`
 
 ## CI Matrix (`.github/workflows/ci.yml`)
 

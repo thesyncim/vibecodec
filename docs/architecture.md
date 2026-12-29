@@ -1,11 +1,13 @@
 # Architecture
 
-`vibecodec` is a pure-Go, zero-CGO, zero-`unsafe` (in its own packages) columnar batch execution and compression codec library built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
+`vibecodec` is a pure-Go, zero-CGO, zero-`unsafe` (in its own packages) columnar batch execution, compression codec, compressed-domain operator, and authenticated backup streaming library built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
 
 ## Package Layout
 
 - `columnbatch` — GC-invisible vectorized batches (`Batch`, `WideBatch`, `Column`), the `VCSB` typed columnar stripe codec, 11 physical encodings, direct compressed-domain filter/aggregate/join/text operators, Go 1.27 `GOEXPERIMENT=simd` kernels (`arm64` NEON, `amd64` AVX2 runtime-gated) with bit-identical scalar fallbacks, and tiered off-heap slab stripe buffers (`vibemem.TieredSlab`).
 - `colview` — pure stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) for non-owning columnar inspection with bounds checks and 32-bit-safe null bitmap helpers.
+- `pipe` — pointer-free compressed-domain operators over FOR-delta blocks, RLE runs, flat string dictionaries, and functional-dependency mappings, plus 256-way cacheline write-combining radix-partitioned SWAR hash joins and group-by aggregations. Uses `github.com/thesyncim/vibekit/bytemap` for zero-alloc byte-slice lookups.
+- `backupimage` — authenticated `BKI1` streaming backup image codec with chunked LZ4 compression (`github.com/pierrec/lz4/v4`) and Castagnoli CRC-32C integrity verification (`github.com/thesyncim/vibekit/crc32c`).
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper (`Pool[T]`) and slice reuse helpers (`ReuseCap`, `ReuseBytes`) backed by `github.com/thesyncim/vibekit/bufpoison`.
 
 ## GC-Invisible Columnar Memory Model
@@ -80,9 +82,27 @@ SIMD kernels are gated on Go 1.27 `GOEXPERIMENT=simd` (`go1.27 && !go1.28 && goe
   - Tier 1: 8 slots × 256 KiB (2 MiB)
   - Larger requests spill through `vibemem`'s anonymous `mmap` fallback or the Go heap when unavailable.
 
+## Compressed-Domain Operators & Radix SWAR Execution (`pipe`)
+
+Package `pipe` provides standalone, GC-invisible execution kernels that operate directly on compressed representations or cache-resident radix partitions with warm 0 B/op, 0 allocs/op scratch reuse:
+
+- **FOR-delta blocks**: `PackFORDeltaBlock`, `UnpackFORDeltaBlocks`, `EvalFORDeltaRangeSumInto`, `FORRangeSumCountU16Into`, and `FORRangeSumCountU32Into` evaluate range predicates and 128-bit overflow-exact sums directly in shifted code space with O(1) disjoint-block skips.
+- **RLE runs**: `EvalRLEAgg`, `EvalRLEFilterSum`, `RLESumCountMinMaxInto`, and `RLEGroupSumCountMinMaxInto` aggregate directly in O(runs) time with exact 128-bit signed accumulation where needed.
+- **Dictionary & FD execution**: `BuildDictColumn`, `EvalDictEqFilter`, `EvalDictInFilter`, `EvalDictPrefixFilter`, `EvalDictGroupSumInto`, `DictDomainEquiJoinInto`, `DictDomainEquiJoinCountInto`, and `EvalFDFilterInto` execute in `uint32` code space using `vibekit/bytemap` (zero `string()` casts and zero Go maps).
+- **256-way radix SWAR joins & group-by**: `RadixGroupSumInto`, `HashJoinInto`, `HashJoinCountInto`, and `FastRadixGroupSumInto` partition keys via 8-bit L1-friendly write-combining buffers (`256 × 8 × 8 B` cacheline bursts) into L2-resident 7-bit Swiss-tag SWAR tables. `FastRadixScratch` also exposes disjoint per-partition execution with caller-owned `FastRadixPartScratch` instances.
+
+## BKI1 Backup Stream Wire Format (`backupimage`)
+
+`backupimage` frames arbitrary byte streams into self-verifying `BKI1` v1 streams using O(chunkSize) memory and Castagnoli CRC-32C (`github.com/thesyncim/vibekit/crc32c`):
+
+- **Stream header (24 bytes)**: magic `BKI1`, version `1`, reserved byte `0`, little-endian `uint16` chunk shift (`12..22`, corresponding to `MinChunkBytes = 4 KiB` through `MaxChunkBytes = 4 MiB`, default `64 KiB`), `uint64` optional total raw bytes, reserved `uint32(0)`, and CRC-32C over bytes `0..19`.
+- **Chunk frame**: 12-byte header (`rawLen`, `storedLen`, `flags` with bit 0 = LZ4, 3 zero pad bytes), payload (raw or LZ4 block when strictly smaller), and 4-byte CRC-32C over header + payload. `MaxChunkBytes` caps decompression sizes to prevent decompression bombs.
+- **EOF trailer (36 bytes)**: 12-byte zero sentinel chunk header followed by `chunkCount` (`uint64`), `totalRawBytes` (`uint64`), `totalRawCRC` (`uint32`), and trailer CRC-32C (`uint32`).
+
 ## Concurrency Rules
 
 - `StripeEncoder`, `Batch`, `WideBatch`, `Column`, `CompressedOpScratch`, and `StripeBufLease` are **not** safe for concurrent use by multiple goroutines. Acquire one per goroutine or protect externally.
+- All `pipe` scratch types (`RLEGroupScratch`, `DictGroupScratch`, `DictJoinScratch`, `FDFilterScratch`, `DictBitset`, `RadixGroupScratch`, `RadixJoinScratch`, `FastRadixScratch`, `FastRadixPartScratch`) and `backupimage` instances (`Codec`, `StreamWriter`, `StreamReader`) are **not** safe for concurrent use; give each goroutine its own instance or synchronize externally.
 - Package-level pools (`GetBatch`/`PutBatch`, `stripeEncoderPool`, `tplDecodeScratchPool`, `sharedStripeSlab`) are safe for concurrent use.
 - `colview.ColView` and `colview.TableView` are immutable value wrappers and safe for concurrent reads as long as callers do not mutate backing slices.
 - `vibecodec` spawns zero background goroutines.
