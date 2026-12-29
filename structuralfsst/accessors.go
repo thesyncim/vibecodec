@@ -85,6 +85,75 @@ func DecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) []by
 	return fsstDecodeWithTables(dst, src, syms, lens)
 }
 
+// DecodedLenWithTables returns the exact decoded byte length of one compressed
+// FSST row using lens without allocating.
+func DecodedLenWithTables(src []byte, lens *[256]uint8) int {
+	n := 0
+	for p := 0; p < len(src); {
+		code := src[p]
+		if code == fsstEscapeCode {
+			if p+1 >= len(src) {
+				return n
+			}
+			n++
+			p += 2
+			continue
+		}
+		n += int(lens[code])
+		p++
+	}
+	return n
+}
+
+// ValidateOffsets verifies the offset directory and ensures every FSST code and
+// escape byte sequence is valid within its row bounds. When symCnt == MaxSymbols
+// it uses the SIMD escape scanner directly.
+func ValidateOffsets(idx OffsetIndex, data []byte, symCnt int) error {
+	if err := idx.validate(len(data)); err != nil {
+		return err
+	}
+	if symCnt == MaxSymbols {
+		for row := range idx.rows {
+			s, e, err := idx.rowSpan(row, len(data))
+			if err != nil {
+				return err
+			}
+			for p := s; p < e; {
+				esc := p + NextEscape(data[p:e])
+				if esc >= e {
+					break
+				}
+				if esc+1 >= e {
+					return ErrStructuralCorrupt
+				}
+				p = esc + 2
+			}
+		}
+		return nil
+	}
+	for row := range idx.rows {
+		s, e, err := idx.rowSpan(row, len(data))
+		if err != nil {
+			return err
+		}
+		for p := s; p < e; {
+			code := data[p]
+			if code == EscapeCode {
+				if p+1 >= e {
+					return ErrStructuralCorrupt
+				}
+				p += 2
+				continue
+			}
+			if int(code) >= symCnt {
+				return ErrStructuralCorrupt
+			}
+			p++
+		}
+	}
+	return nil
+}
+
 // BuildSampleInto builds a bounded <=16 KiB training sample from rows into dst.
 func BuildSampleInto(dst, rows [][]byte) [][]byte {
 	return buildFSSTSampleInto(dst, rows)
@@ -118,6 +187,11 @@ func EncodeOffsetsFromLens(dst []byte, lens []int) []byte {
 // returning the index and the remaining payload bytes.
 func ParseOffsets(src []byte, rows int) (OffsetIndex, []byte, error) {
 	return parseRawOffsets(src, rows)
+}
+
+// NewOffsetIndex wraps raw checkpointed offset metadata into an OffsetIndex.
+func NewOffsetIndex(lenWidth uint8, rows int, bases, lens []byte) OffsetIndex {
+	return rawOffsetIndex{lenWidth: lenWidth, rows: rows, bases: bases, lens: lens}
 }
 
 // LenWidth returns the byte width (1, 2, or 4) used per row length entry.

@@ -251,4 +251,45 @@ func TestScratchTrainingHintsAndCachedDecoderAccessors(t *testing.T) {
 	if idx2.RowLen(0) != 1 || idx2.RowLen(1) != 300 {
 		t.Fatalf("2B RowLen mismatch: %d, %d", idx2.RowLen(0), idx2.RowLen(1))
 	}
+
+	// DecodedLenWithTables + Decoder.DecodedLen + ValidateOffsets.
+	var dec Decoder
+	if err := dec.ParseMode(frame[HeaderLen:], len(rows), true); err != nil {
+		t.Fatalf("ParseMode: %v", err)
+	}
+	for i, want := range rows {
+		s, e, err := dec.Offsets().RowSpan(i, len(dec.Data()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := dec.DecodedLen(dec.Data()[s:e]); got != len(want) {
+			t.Fatalf("row %d DecodedLen = %d, want %d", i, got, len(want))
+		}
+		if got := DecodedLenWithTables(dec.Data()[s:e], dec.Lens()); got != len(want) {
+			t.Fatalf("row %d DecodedLenWithTables = %d, want %d", i, got, len(want))
+		}
+	}
+	if err := ValidateOffsets(dec.Offsets(), dec.Data(), dec.SymCount()); err != nil {
+		t.Fatalf("ValidateOffsets valid: %v", err)
+	}
+	// Truncated escape sequence must fail closed for both MaxSymbols and <MaxSymbols.
+	badData := []byte{EscapeCode}
+	badIdx, _, err := ParseOffsets(EncodeOffsetsFromLens(nil, []int{1}), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateOffsets(badIdx, badData, MaxSymbols); err != ErrStructuralCorrupt {
+		t.Fatalf("ValidateOffsets(MaxSymbols) truncated escape = %v", err)
+	}
+	if err := ValidateOffsets(badIdx, badData, 4); err != ErrStructuralCorrupt {
+		t.Fatalf("ValidateOffsets(<MaxSymbols) truncated escape = %v", err)
+	}
+}
+
+func ExampleDecodedLenWithTables() {
+	var lens [256]uint8
+	lens[0] = 5
+	fmt.Println(DecodedLenWithTables([]byte{0, EscapeCode, '!'}, &lens))
+	// Output:
+	// 6
 }

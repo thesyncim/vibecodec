@@ -1,12 +1,47 @@
 package structural
 
 import (
+	"net/netip"
+
 	"github.com/thesyncim/vibecodec/alp"
 	"github.com/thesyncim/vibecodec/structuralfsst"
 )
 
-// HeaderLen is the fixed byte length of a structural VS v1 header.
-const HeaderLen = structuralHdrLen
+const (
+	// Magic0 is the first byte of the structural VS v1 frame header.
+	Magic0 = structuralMagic0
+	// Magic1 is the second byte of the structural VS v1 frame header.
+	Magic1 = structuralMagic1
+	// Version is the supported structural VS frame format version.
+	Version = structuralVersion
+	// HeaderLen is the fixed byte length of a structural VS v1 header.
+	HeaderLen = structuralHdrLen
+	// MaxRows is the safety bound on rows in a structural VS v1 column.
+	MaxRows = structuralMaxRows
+)
+
+// HasHeader reports whether src starts with a valid structural VS v1 header.
+func HasHeader(src []byte) bool {
+	return hasStructuralHeader(src)
+}
+
+// AppendHeader appends an 8-byte structural VS v1 header for kind and rows.
+func AppendHeader(dst []byte, kind StructuralKind, rows int) []byte {
+	return appendStructuralHeader(dst, kind, rows)
+}
+
+// EncodeBestInto encodes rows into dst[:0] only when a non-raw representation
+// is strictly smaller than limit bytes; otherwise it returns (dst, StructuralRaw).
+func EncodeBestInto(dst []byte, rows [][]byte, limit int, scratch *StructuralScratch) ([]byte, StructuralKind) {
+	if len(rows) == 0 || limit <= structuralHdrLen {
+		return dst, StructuralRaw
+	}
+	enc, kind := EncodeStructuralStringsInto(dst[:0], rows, scratch)
+	if kind == StructuralRaw || len(enc) >= limit {
+		return dst, StructuralRaw
+	}
+	return enc, kind
+}
 
 // DecodeStructuralColumnAdmittedInto parses an already-validated structural
 // column into dst without re-walking FSST symbol/code tables. Callers must
@@ -50,9 +85,40 @@ func ParseUUIDStrict(dst, src []byte) (upper bool, ok bool) {
 	return parseUUIDStrict(dst, src)
 }
 
+// FormatUUID appends the canonical 36-byte UUID string for the 16 raw bytes in src.
+func FormatUUID(dst, src []byte, upper bool) []byte {
+	return formatUUID(dst, src, upper)
+}
+
 // ParseIPv4Strict parses a canonical dotted-quad IPv4 address.
 func ParseIPv4Strict(b []byte) ([4]byte, bool) {
 	return parseIPv4Strict(b)
+}
+
+// ParseIPStrict parses a canonical IPv4 or IPv6 address (excluding zones and
+// IPv4-mapped IPv6 forms).
+func ParseIPStrict(b []byte) (netip.Addr, bool) {
+	return parseIPStrict(b)
+}
+
+// TimestampUnitScale returns the nanosecond scale factor for frac fractional digits.
+func TimestampUnitScale(frac uint8) int64 {
+	return timestampUnitScale(frac)
+}
+
+// IsLeapYear reports whether y is a Gregorian leap year.
+func IsLeapYear(y int) bool {
+	return isLeapYear(y)
+}
+
+// DaysInMonth returns the number of days in month m (1..12) of year y.
+func DaysInMonth(y, m int) int {
+	return daysInMonth(y, m)
+}
+
+// DaysFromCivil returns days since the Unix epoch (1970-01-01) for civil date (y, m, d).
+func DaysFromCivil(y, m, d int) int64 {
+	return daysFromCivil(y, m, d)
 }
 
 // UnpackBitsAt reads the packed width-bit unsigned integer for row from data.
@@ -66,11 +132,31 @@ func (s *StructuralScratch) CandBuf() []byte { return s.candBuf }
 // SetCandBuf stores buf back into s for zero-allocation reuse.
 func (s *StructuralScratch) SetCandBuf(buf []byte) { s.candBuf = buf }
 
+// RawBuf returns the reusable raw scratch buffer inside s.
+func (s *StructuralScratch) RawBuf() []byte { return s.rawBuf }
+
+// SetRawBuf stores buf back into s for zero-allocation reuse.
+func (s *StructuralScratch) SetRawBuf(buf []byte) { s.rawBuf = buf }
+
 // FSST returns the embedded structuralfsst scratch workspace.
 func (s *StructuralScratch) FSST() *structuralfsst.Scratch { return &s.fsst }
 
 // ALP returns the embedded ALP scratch workspace.
 func (s *StructuralScratch) ALP() *alp.ALPScratch { return &s.alp }
+
+// RowLen returns the exact decoded byte length of row without allocating.
+func (c *StructuralColumn) RowLen(row int) (int, bool) {
+	return c.rowLen(row)
+}
+
+// RawOffsets returns the block-checkpointed offset directory for StructuralRaw columns.
+func (c *StructuralColumn) RawOffsets() RawOffsetIndex { return c.rawOff }
+
+// RawData returns the raw payload slice for StructuralRaw columns.
+func (c *StructuralColumn) RawData() []byte { return c.rawData }
+
+// FSST returns the embedded structuralfsst decoder when Kind() == StructuralFSST.
+func (c *StructuralColumn) FSST() *structuralfsst.Decoder { return &c.fsst }
 
 // ALP returns the embedded ALP1 view when Kind() == StructuralALP.
 func (c *StructuralColumn) ALP() *alp.ALPView { return &c.alp }
@@ -86,6 +172,12 @@ func (c *StructuralColumn) TimestampWidth() uint8 { return c.tsWidth }
 
 // TimestampData returns the packed timestamp delta byte slice.
 func (c *StructuralColumn) TimestampData() []byte { return c.tsData }
+
+// TimestampMinDelta returns the minimum stored timestamp delta.
+func (c *StructuralColumn) TimestampMinDelta() uint64 { return c.tsMinDelta }
+
+// TimestampMaxDelta returns the maximum stored timestamp delta.
+func (c *StructuralColumn) TimestampMaxDelta() uint64 { return c.tsMaxDelta }
 
 // TimestampSep returns the timestamp separator byte ('T' or ' ').
 func (c *StructuralColumn) TimestampSep() byte { return c.tsSep }

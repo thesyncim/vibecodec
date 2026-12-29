@@ -12,6 +12,13 @@ import (
 )
 
 const (
+	// FSSTColMagic identifies a non-canonical TableDict FSST column ("VFD1").
+	FSSTColMagic = tableDictFSSTColMagic
+	// FSSTColCanonicalMagic identifies a canonical greedy TableDict FSST column ("VFC1").
+	FSSTColCanonicalMagic = tableDictFSSTColCanonicalMagic
+	// FSSTColHeaderBytes is the fixed header size of a VFD1/VFC1 column.
+	FSSTColHeaderBytes = tableDictFSSTColHeaderBytes
+
 	fsstEscapeCode      = structuralfsst.EscapeCode
 	fsstMaxSymbols      = structuralfsst.MaxSymbols
 	fsstMaxSymLen       = structuralfsst.MaxSymLen
@@ -48,19 +55,14 @@ func (d *FSSTDecoder) Decode(dst, src []byte) []byte {
 	return structuralfsst.DecodeWithTables(dst, src, &d.syms, &d.lens)
 }
 
+// DecodedLen returns the exact decoded byte length of src using d's length
+// table without allocating.
+func (d *FSSTDecoder) DecodedLen(src []byte) int {
+	return structuralfsst.DecodedLenWithTables(src, &d.lens)
+}
+
 func (d *FSSTDecoder) decodedLen(src []byte) int {
-	n := 0
-	for p := 0; p < len(src); {
-		code := src[p]
-		if code == fsstEscapeCode {
-			n++
-			p += 2
-			continue
-		}
-		n += int(d.lens[code])
-		p++
-	}
-	return n
+	return d.DecodedLen(src)
 }
 
 type fsstDecoder = FSSTDecoder
@@ -129,28 +131,9 @@ func readCompactUvarint(src []byte) (uint64, int, bool) {
 }
 
 func validateFSSTOffsets(idx rawOffsetIndex, data []byte, symCnt int) error {
-	if err := idx.Validate(len(data)); err != nil {
-		return err
-	}
-	for row := range idx.Rows() {
-		s, e, err := idx.RowSpan(row, len(data))
-		if err != nil {
-			return err
-		}
-		for p := s; p < e; {
-			code := data[p]
-			if code == structuralfsst.EscapeCode {
-				if p+1 >= e {
-					return ErrTableDictCorrupt
-				}
-				p += 2
-				continue
-			}
-			if int(code) >= symCnt {
-				return ErrTableDictCorrupt
-			}
-			p++
-		}
+	fidx := structuralfsst.NewOffsetIndex(idx.LenWidth(), idx.Rows(), idx.Bases(), idx.Lens())
+	if err := structuralfsst.ValidateOffsets(fidx, data, symCnt); err != nil {
+		return ErrTableDictCorrupt
 	}
 	return nil
 }
