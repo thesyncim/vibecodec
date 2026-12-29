@@ -234,3 +234,78 @@ Import path: `github.com/thesyncim/vibecodec/codec`
 - `GSH1`: `ShredEncodeScratch`, `ShredFrame`, `MarshalShredInto`, `MarshalShredWithScratchInto`, `OpenShredFrame`
 - `CTR1`: `TreeColKind`, `TreeColStats`, `TreeColumn`, `TreeDecodeScratch`, `TreeEncodeScratch`, `TreeFrame`, `TreeStats`, `TreeStrategy`, `EncodeTreeInto`, `EncodeTreeWithScratchInto`, `OpenTree`
 - `UCT1`: `UnifiedBackend`, `UnifiedColKind`, `UnifiedColumn`, `UnifiedDecoded`, `UnifiedTableScratch`, `UnifiedTableStats`, `EncodeUnifiedTableInto`, `DecodeUnifiedTableInto`
+
+---
+
+## Package `paxblock`
+
+Import path: `github.com/thesyncim/vibecodec/paxblock`
+
+- Hybrid hot/sealed columnar PAX block engine with `BinaryFuse8` PK filters (`github.com/thesyncim/vibedb-corpus/index`), `UCT1`/`CTR1`/`XCR1` sealing, CRC-32C snapshot framing, and reusable zero-alloc query scratch.
+
+---
+
+## Package `structural`
+
+Import path: `github.com/thesyncim/vibecodec/structural`
+
+- Types: `StructuralKind` (`StructuralRaw`, `StructuralTimestamp`, `StructuralUUID`, `StructuralIP`, `StructuralFSST`, `StructuralALP`, `StructuralVRT1`), `StructuralColumn`, `StructuralScratch`, `RawOffsetIndex`
+- Constants & errors: `OffsetBlockRows`, `ErrStructuralCorrupt`, `ErrStructuralRowOutOfRange`, `ErrStructuralWrongKind`
+- Functions: `EncodeStructuralStrings`, `EncodeStructuralStringsInto`, `DecodeStructuralColumn`, `DecodeStructuralColumnInto`, `TryEncodeVRT1`, `EncodeRawOffsetsFromLens`, `ParseRawOffsets`
+
+---
+
+## Package `tabledict`
+
+Import path: `github.com/thesyncim/vibecodec/tabledict`
+
+- Types: `TableDict`, `TableDictBuilder`, `TableDictScratch`, `TableDictFSSTColumn`, `FSSTDecoder`, `FSSTFilterScratch`
+- Constants & errors: `ShapeDictTpl`, `ShapeUnionDictTpl`, `UnionFlagHasKV`, `OffsetBlockRows`, `ErrTableDictCorrupt`, `ErrTableDictFull`, `ErrTableDictID`
+- Functions: `DecodeTableDict`, `PageChecksum`
+
+---
+
+## Package `vcs1`
+
+Import path: `github.com/thesyncim/vibecodec/vcs1`
+
+- Types: `VCS1Kind`, `VCS1Bucket`, `VCS1MCV`, `VCS1CorrEntry`, `VCS1StatsView`, `VCS1ColumnView`, `VCS1HLL`, `VCS1ColSpec`, `VCS1Builder`
+- Errors: `ErrVCS1Corrupt`
+- Functions: `OpenVCS1Into`, `VCS1OrderKeyInt64`, `VCS1OrderKeyFloat64`, `VCS1OrderKeyBool`, `VCS1OrderKeyString`, `VCS1PrefixBounds`, `VCS1HashString`
+
+---
+
+## Package `vli1`
+
+Import path: `github.com/thesyncim/vibecodec/vli1`
+
+- Types: `Model`
+- Functions: `ParseASCIIDecimal`, `ParseASCIIDecimal8SWAR`, `SearchFloor`
+
+---
+
+## Package `vli2`
+
+Import path: `github.com/thesyncim/vibecodec/vli2`
+
+- Types: `VLI2View`
+- Functions: `OpenVLI2View`, `OpenVLI2ViewInto`, `BuildVLI2Uint64Into`, `BuildVLI2Int64Into`
+
+---
+
+## Package `vkl1`
+
+Import path: `github.com/thesyncim/vibecodec/vkl1`
+
+- Constants: `CompactStreamRestart`, `CommonPrimaryLeafMaxExtentBytes`
+- Ephemeral 3-point leaf block locator for front-coded and alphabet-packed key streams with restart-block galloping verification.
+
+---
+
+## Package `vjw1`
+
+Import path: `github.com/thesyncim/vibecodec/vjw1`
+
+- Constants & errors: `BatchMagic`, `BatchHeaderSize`, `DefaultMaxBytes`, `MinCompressBytes`, `ErrCorrupt`, `ErrNotSmaller`
+- Types: `Entry`, `Scratch`
+- Functions: `EncodeBatchBodyInto`, `DecodeBatchBodyInto`, `DrainCompressorCache`, `Checksum`, `PageChecksum`, `CommonPrefix`, `AppendVarint`, `ReadVarint`

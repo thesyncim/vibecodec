@@ -27,6 +27,14 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 | [`bloom`](bloom/) | Zero-allocation L1 cache-line `SplitBlockBloom64` (including 64-hash batch mask probing), exact `DenseDomainFilter` (`<= 65,536` keys / 8 KiB), and pushdown `JoinKeyFilter` |
 | [`swar`](swar/) | Branchless SWAR packed-lane scanners for 7/8/10/16-bit widths (`CountEqual*`, `CountLess*`, `CountBetween*`) plus arbitrary 0..64-bit little-endian reservoir scanners and `GuardSIMD` / `CountTail` helpers |
 | [`codec`](codec/) | Multi-frame columnar codecs: `AFM1` (ALP+Markov float64), `XCR1` (cross-column FD quotient), `FRL1` (formula synthesis), `HXP1` (hex-pack), `GSH1` (grammar/prefix shred), `CTR1` (tree), `UCT1` (unified table), and conditional MDL coding |
+| [`paxblock`](paxblock/) | Hybrid hot/sealed columnar PAX block engine with `BinaryFuse8` PK filters (`vibedb-corpus/index`), `UCT1`/`CTR1`/`XCR1` sealing, CRC-32C snapshot framing, and zero-alloc query scratch |
+| [`structural`](structural/) | Structural `VS` v1 columnar string codec supporting `Raw`, `Timestamp` (strict RFC3339/SQL + delta bitpack + SIMD/SWAR range scans), `UUID`, `IP`, `ALP` decimal, `FSST`, and `VRT1` byte-plane tuple codecs |
+| [`tabledict`](tabledict/) | Append-only, content-deduplicated `VTD1` table dictionary (templates + canonical `VFC1` FSST symbol tables), SIMD block-length mask predicate scanners (`NEON`/`AVX2`), and top-level JSON key Bloom filters |
+| [`vcs1`](vcs1/) | `VST1` columnar statistics block codec (equi-depth histograms, MCVs, HyperLogLog NDV, cross-column correlation metadata) with Castagnoli CRC-32C framing |
+| [`vli1`](vli1/) | Lightweight linear piece model and SWAR ASCII-decimal parser (`ParseASCIIDecimal8SWAR`) with branchless/SIMD upper-bound search |
+| [`vli2`](vli2/) | `VLI2` multi-level Piecewise Geometric Model (PGM) learned index builder and zero-copy CRC-32C validated read view |
+| [`vkl1`](vkl1/) | Ephemeral 3-point leaf block locator for front-coded and alphabet-packed key streams with restart-block galloping verification |
+| [`vjw1`](vjw1/) | Pure `VJW1` front-coded + LZ4 batch body wire codec with bounded pooled `*lz4.Compressor` cache and canonical key-order validation |
 
 Internal support package:
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.

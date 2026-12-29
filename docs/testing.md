@@ -42,6 +42,7 @@ Key benchmark suites include:
 - `rans/rans_column_codec_test.go`, `alp/alp_test.go`, `alp/accessors_test.go`, `bwv1/bwv1_byteslice_test.go`, `structuralfsst/structural_fsst_cache_test.go`, `structuralfsst/structural_fsst_noscan_test.go`, `structuralfsst/accessors_test.go` — entropy, ALP float/decimal, BWV1 ByteSlice, and structural FSST unit/race/zero-alloc/fuzz/benchmark suites
 - `vcd1/vcd1_test.go`, `vdf1/vdf1_test.go`, `bloom/bloom_test.go`, `swar/swar_test.go` — cross-column delta (`VCD1`), functional-dependency folding (`VDF1`), split-block Bloom / dense domain / join key filters, and branchless SWAR packed-lane scanner unit/SIMD-parity/corruption/zero-alloc/fuzz/benchmark suites
 - `codec/*_test.go` — `AFM1`, `XCR1`, `FRL1`, `GSH1`, `CTR1`, `UCT1`, and conditional MDL round-trip, corruption, zero-alloc, and comparative benchmarks
+- `paxblock/paxblock_test.go`, `structural/structural_test.go`, `tabledict/table_dict_test.go`, `vcs1/vcs1_stats_test.go`, `vli1/vli1_router_test.go`, `vli2/vli2_pgm_index_test.go`, `vkl1/vkl1_leaf_locator_test.go`, `vjw1/vjw1_test.go` — unit, round-trip, SIMD/scalar parity, corruption fail-closed, fuzz-smoke, and warm `0 allocs/run` suites for all v0.4.0 wire codecs
 
 ## CI Matrix (`.github/workflows/ci.yml`)
 
