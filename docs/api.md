@@ -115,7 +115,9 @@ Import path: `github.com/thesyncim/vibecodec/backupimage`
 ### Constants & Sentinel Errors
 
 - `DefaultChunkBytes` (64 KiB), `MinChunkBytes` (4 KiB), `MaxChunkBytes` (4 MiB)
-- Errors: `ErrCorrupt`, `ErrTruncated`, `ErrInvalidConfig`, `ErrTooLarge`
+- Delta framing: `EntryHeaderLen` (`21`), `MaxNameLen` (`255`), `PackedOffsetBit` (`1<<63`), `BlockSize` (64 KiB)
+- VSP1 archive framing: `ArchiveMagic` (`"VSP1"`), `ArchiveHeaderLen` (`120`), `ArchiveWindowBytes` (`48`), `ArchiveTrailerLen` (`32`), `SplitAckOffsetBits` (`22`)
+- Errors: `ErrCorrupt`, `ErrTruncated`, `ErrInvalidConfig`, `ErrTooLarge`, `ErrGap`, `ErrOverflow`
 
 ### Types & Methods
 
@@ -124,6 +126,13 @@ Import path: `github.com/thesyncim/vibecodec/backupimage`
 - `Codec`: `NewCodec`, `ChunkSize`, `EncodeChunkInto`, `DecodeChunkInto`, `EncodeAllInto`, `DecodeAllInto`
 - `StreamWriter`: `NewStreamWriter`, `Write`, `Close`, `Reset`, `Stats`
 - `StreamReader`: `NewStreamReader`, `Read`, `Reset`, `Stats`
+- `Delta`: `EncodeEntryHeader`, `Reserve`, `Take`, `Finish`, `Compact`
+- `BlockPacker`: `BorrowBlockPacker`, `Release`, `CompressBlock`, `PackInPlace`
+- `SplitOutput`: `Emit`
+- `PackedAppender`: `Begin`, `Release`, `Encoded`, `Write`, `WriteTo`, `Finish`, `StartEntry`, `FlushRecords`, `StreamRecord`
+- `Inflater`: `Take`, `Apply`
+- `SplitWindow` (`BaseSequence`, `NewSplitWindow`), `SplitAck` (`MakeSplitAck`, `Position`), `ArchiveIdentity`
+- VSP1 archive helpers: `AppendArchiveHeader`, `AppendArchiveWindows`, `AppendArchivePrefix`, `AppendArchiveSeal`, `AppendSplitArchive`, `DecodeArchiveWindow`, `ParseArchiveHeader`, `MatchesArchiveIdentity`, `ArchiveBaseAt`, `SingleArchiveBase`, `ScanArchiveChain`, `ExtendCRC32C`
 
 ---
 

@@ -55,3 +55,19 @@ func ExampleStreamWriter() {
 	// Output:
 	// equal=true raw=1792 chunks=1
 }
+
+func ExampleDelta() {
+	var d backupimage.Delta
+	buf, err := d.Reserve("table.vjr", 4096, 0, 5, 1024, "txn.vtm")
+	if err != nil {
+		panic(err)
+	}
+	copy(buf, "hello")
+	name, off, _, data, err := d.Take()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("name=%s off=%d data=%s\n", name, off, data)
+	// Output:
+	// name=table.vjr off=4096 data=hello
+}
