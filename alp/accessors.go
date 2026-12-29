@@ -113,3 +113,9 @@ func FormatCanonicalDecimal(dst []byte, mant int64, scale uint8) []byte {
 func CountRangeInt64(src []int64, loU, span uint64) int {
 	return alpCountRangeInt64SIMD(src, loU, span)
 }
+
+// DecimalSpellingInRange reports whether the JSON decimal spelling raw lies in
+// the interval defined by (lo, hi, loIncl, hiIncl).
+func DecimalSpellingInRange(raw []byte, lo, hi ALPDecimal, loIncl, hiIncl bool) bool {
+	return decimalSpellingInRange(raw, lo, hi, loIncl, hiIncl)
+}

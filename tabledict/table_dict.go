@@ -266,6 +266,12 @@ func (d *TableDict) OpenFSSTColumn(encoded []byte, out *TableDictFSSTColumn) err
 	return d.openFSSTColumn(encoded, out, true)
 }
 
+// OpenFSSTColumnAdmitted opens an already-validated column against d without
+// re-walking its symbol/code tables.
+func (d *TableDict) OpenFSSTColumnAdmitted(encoded []byte, out *TableDictFSSTColumn) error {
+	return d.openFSSTColumn(encoded, out, false)
+}
+
 func (d *TableDict) openFSSTColumn(encoded []byte, out *TableDictFSSTColumn, validate bool) error {
 	if d == nil || out == nil || len(encoded) < tableDictFSSTColHeaderBytes {
 		return ErrTableDictCorrupt

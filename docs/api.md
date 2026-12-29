@@ -349,3 +349,33 @@ Import path: `github.com/thesyncim/vibecodec/bp128`
 Import path: `github.com/thesyncim/vibecodec/crc32cpatch`
 
 - Functions: `PatchBytes`
+
+---
+
+## Package `compactstream`
+
+Import path: `github.com/thesyncim/vibecodec/compactstream`
+
+- Constants: `MaxStripeRows` (`4096`), `RestartRows` (`64`), `HeaderBytes` (`12`), `KindDictionary`, `KindFront`, `KindFOR`, `KindDelta`, `KindDate`, `KindPrefixInt`, `KindDeltaPack`, `KindAlphabet`, `KindRankAffine`, `KindStructural`, `KindDictFSST`, `KindCrossDelta`, `KindCrossFD`, `KindLimit`, `VCCCrossDeltaHeaderBytes`, `VCCCrossDeltaExcBytes`, `VCCStreamFlagDate`, `VCCCrossFDHeaderBytes`, `VCCMaxRefHoles`, `VCCMinShapeRows`, `UnifiedIntegerLess`, `UnifiedIntegerLessEqual`, `UnifiedIntegerGreater`, `UnifiedIntegerGreaterEqual`
+- Errors: `ErrCorrupt`, `ErrFull`, `ErrInvalidEncoding`
+- Types: `Encoding`, `Scratch`, `View`, `SeqState`, `VCCShapeScratch`, `RankLayout`, `UnifiedIntegerOrder`, `UnifiedIntegerInterval`, `PointValue`, `PointValueKind`
+- Functions: `Bounds`, `EncodedLen`, `Open`, `OpenWithDict`, `Admitted`, `AdmittedWithDict`, `Encode`, `AppendStreamHoleVCC1`, `CanonicalIntValue`, `AppendCanonicalInt`, `VCCAppendCanonicalInt`, `VCCCanonicalIntLen`, `AppendCompactDate`, `DaysBeforeYear`, `DateOrdinal`, `ReadBits`, `ReadUvarint`, `ReadCrossFDMapID`, `IsVCCIntBaseKind`, `VCCPackedBytes`
+
+---
+
+## Package `compactleaf`
+
+Import path: `github.com/thesyncim/vibecodec/compactleaf`
+
+- Types: `StripeView` (`ExecuteLateMat`, `ExecuteLateMatAgg`, `ExecuteLateMatGroupBy`, `ExecuteLateMatGroupByWithJoinFilter`, `LeafMayHaveKey`, `WithTableDict`), `TemplateView`, `ShapeView`, `UnionView`, `LeafPredicateOp`, `LeafPredicate`, `LeafQuery`, `LateMatScratch`, `LeafAggOp`, `LeafAggSpec`, `LeafAggAcc`, `LeafGroupKey`, `LeafGroupRow`, `GroupByScratch`, `SplitBlockBloom64`, `DenseDomainFilter`, `JoinKeyFilter`
+
+---
+
+## Package `vsb1`
+
+Import path: `github.com/thesyncim/vibecodec/vsb1`
+
+- Constants: `HeaderLen` (`128`), `TrailerLen` (`4`)
+- Errors: `ErrCorrupt`
+- Types: `PageRef`, `Identity`, `Sections`, `View` (`OpenVCS1Stats`), `MmapFile` (`Close`)
+- Functions: `AppendInto`, `OpenInto`, `WriteFileAtomic`, `WriteFileAtomicVSB1`, `OpenMmap`

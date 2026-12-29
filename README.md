@@ -1,6 +1,6 @@
 # vibecodec
 
-Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `alp`, `bwv1`, `structuralfsst`, `vcd1`, `vdf1`, `codec`, `vrs1`, `termposting`, `bp128`), filters and packed-lane scanners (`bloom`, `swar`, `crc32cpatch`), compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
+Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `alp`, `bwv1`, `structuralfsst`, `vcd1`, `vdf1`, `codec`, `vrs1`, `termposting`, `bp128`, `compactstream`), filters and packed-lane scanners (`bloom`, `swar`, `crc32cpatch`, `compactleaf`), sidecar bundle framing (`vsb1`), compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
 
 ## Guarantees
 
@@ -39,6 +39,9 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 | [`termposting`](termposting/) | Pure-stdlib canonical 4,096-row tile posting-list codec (`Empty`, `AllLive`, `Dense`, `Runs`, `SparseMasks`, `SparseRows`) with deterministic SHA-256 `ComponentID` verification and zero-alloc streaming iteration |
 | [`bp128`](bp128/) | Pure-stdlib LSB-first bit-packed `uint32` codec with canonical padding validation, 3-bit/4-bit fast paths, and Go 1.27 SIMD (`arm64` NEON / `amd64` AVX2) 8-/16-/32-bit unpack kernels |
 | [`crc32cpatch`](crc32cpatch/) | GF(2)-linear Castagnoli CRC-32C span patching in `O(len(diff) + log(tail))` with a 4 KiB L1-resident shift matrix and 0 B/op, 0 allocs/op |
+| [`compactstream`](compactstream/) | Schema-free, self-delimiting columnar stream codec (`Dictionary`, `Front`, `FOR`, `Delta`, `Date`, `PrefixInt`, `DeltaPack`, `Alphabet`, `RankAffine`, `Structural`, `DictFSST`, `CrossDelta`, `CrossFD`) with bounded 64-row restart points and Go 1.27 SIMD (`arm64` NEON / `amd64` AVX2) equality, interval, extrema, and prefix scanners |
+| [`compactleaf`](compactleaf/) | Storage-independent compressed-domain predicate evaluation, late-materialization projection (`ExecuteLateMat`), streaming aggregations (`ExecuteLateMatAgg`), zero-alloc flat-array group-by (`ExecuteLateMatGroupBy`), and VCC1 cross-column execution over `StripeView` |
+| [`vsb1`](vsb1/) | Snapshot-pinned, Castagnoli CRC-32C-verified `VSB1` v2 sidecar bundle wire codec (`VZM1`, `TBI1`, `TDI1`, `TVC1`, `VST1`) with atomic write and read-only mmap loader (`vibemem/memlife` tracked) |
 
 Internal support package:
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.
@@ -135,6 +138,12 @@ Measured on **Apple M4 Max**, `go1.27.0 darwin/arm64`, `GOEXPERIMENT=simd`, `GOM
 | `bp128` | `Unpack8_128` | 17.40 ns/op | 29,424.46 MB/s | 0 B/op, 0 allocs/op |
 | `bp128` | `Unpack16_128` | 33.08 ns/op | 15,475.37 MB/s | 0 B/op, 0 allocs/op |
 | `crc32cpatch` | `PatchBytes_8B_Tail64KiB` | 30.49 ns/op | — | 0 B/op, 0 allocs/op |
+| `vsb1` | `OpenInto_4KiB` | 1,680 ns/op | 2,516.23 MB/s | 0 B/op, 0 allocs/op |
+| `compactstream` | `Encode_4096_Ints` | 338,753 ns/op | — | 129 B/op, 0 allocs/op |
+| `compactstream` | `IntegerEqual_4096` | 13,071 ns/op | — | 0 B/op, 0 allocs/op |
+| `compactstream` | `DecodeAll_4096_Ints` | 77,293 ns/op | — | 0 B/op, 0 allocs/op |
+| `compactleaf` | `LateMatAgg_4096` | 121,695 ns/op | — | 0 B/op, 0 allocs/op |
+| `compactleaf` | `LateMatGroupBy_4096` | 95,947 ns/op | — | 7 B/op, 0 allocs/op |
 
 ## Documentation
 

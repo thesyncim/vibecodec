@@ -44,6 +44,7 @@ Key benchmark suites include:
 - `codec/*_test.go` — `AFM1`, `XCR1`, `FRL1`, `GSH1`, `CTR1`, `UCT1`, and conditional MDL round-trip, corruption, zero-alloc, and comparative benchmarks
 - `paxblock/paxblock_test.go`, `structural/structural_test.go`, `structural/exports_test.go`, `structuralfsst/next_escape_test.go`, `tabledict/table_dict_test.go`, `vcs1/vcs1_stats_test.go`, `vli1/vli1_router_test.go`, `vli2/vli2_pgm_index_test.go`, `vkl1/vkl1_leaf_locator_test.go`, `vjw1/vjw1_test.go` — unit, round-trip, SIMD/scalar parity, corruption fail-closed, fuzz-smoke, `Example*`, and warm `0 allocs/run` suites
 - `vrs1/vrs1_test.go`, `termposting/termposting_test.go`, `bp128/bp128_test.go`, `crc32cpatch/crc32cpatch_test.go` — unit, round-trip, corruption/padding rejection, SIMD/scalar parity, `Example*`, fuzz smoke (`FuzzOpenStripe`, `FuzzOpen`, `FuzzUnpackRoundTrip`, `FuzzPatchBytes`), zero-alloc warm checks, and benchmarks for all v0.5.0 packages
+- `compactstream/compactstream_test.go`, `compactstream/example_test.go`, `compactleaf/compactleaf_test.go`, `vsb1/vsb1_test.go`, `vsb1/example_test.go` — unit, round-trip, VCC1 cross-delta/cross-FD, late-materialization filter/agg/group-by, atomic write + mmap + `memlife` leak checks, fail-closed corruption checks, `Example*`, fuzz smoke (`FuzzOpenStream`, `FuzzOpenUnionKV`, `FuzzOpen`), warm `0 allocs/run` checks, and benchmarks for all v0.6.0 packages
 
 ## CI Matrix (`.github/workflows/ci.yml`)
 
