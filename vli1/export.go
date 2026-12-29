@@ -41,3 +41,22 @@ func (m *Model) Bounds(count int, window uint64) (lo, hi int) {
 func SearchFloor(keys []uint64, m *Model, window uint64) (int, bool) {
 	return vli1SearchFloor(keys, m, window)
 }
+
+// Active reports whether the fitted linear model is active for prediction.
+func (m *Model) Active() bool { return m.active != 0 }
+
+// IsASCIIDecimal reports whether the model indexes fixed-width ASCII-decimal suffixes.
+func (m *Model) IsASCIIDecimal() bool { return m.mode == vli1ModeASCIIDecimal }
+
+// DigitLen returns the fixed ASCII-decimal suffix length when IsASCIIDecimal is true.
+func (m *Model) DigitLen() uint8 { return m.digitLen }
+
+// IsExactUnitStep reports whether keys[start:] form a gapless unit-step sequence
+// (maxErr == 0 && slope == 0).
+func (m *Model) IsExactUnitStep() bool { return m.maxErr == 0 && m.slope == 0 }
+
+// Base returns the model's lower-bound key value.
+func (m *Model) Base() uint64 { return m.base }
+
+// Start returns the index of the first modeled key.
+func (m *Model) Start() uint8 { return m.start }
