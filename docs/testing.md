@@ -40,6 +40,7 @@ Key benchmark suites include:
 - `pipe/compressed_domain_exec_test.go`, `pipe/compressed_exec_test.go`, `pipe/radix_hash_test.go`, `pipe/radix_hash_fast_test.go` — compressed-domain and radix SWAR benchmarks
 - `backupimage/stream_test.go` — `BenchmarkBackupImage1MiB`
 - `rans/rans_column_codec_test.go`, `alp/alp_test.go`, `alp/accessors_test.go`, `bwv1/bwv1_byteslice_test.go`, `structuralfsst/structural_fsst_cache_test.go`, `structuralfsst/structural_fsst_noscan_test.go`, `structuralfsst/accessors_test.go` — entropy, ALP float/decimal, BWV1 ByteSlice, and structural FSST unit/race/zero-alloc/fuzz/benchmark suites
+- `vcd1/vcd1_test.go`, `vdf1/vdf1_test.go`, `bloom/bloom_test.go`, `swar/swar_test.go` — cross-column delta (`VCD1`), functional-dependency folding (`VDF1`), split-block Bloom / dense domain / join key filters, and branchless SWAR packed-lane scanner unit/SIMD-parity/corruption/zero-alloc/fuzz/benchmark suites
 - `codec/*_test.go` — `AFM1`, `XCR1`, `FRL1`, `GSH1`, `CTR1`, `UCT1`, and conditional MDL round-trip, corruption, zero-alloc, and comparative benchmarks
 
 ## CI Matrix (`.github/workflows/ci.yml`)

@@ -175,6 +175,51 @@ Import path: `github.com/thesyncim/vibecodec/structuralfsst`
 
 ---
 
+## Package `vcd1`
+
+Import path: `github.com/thesyncim/vibecodec/vcd1`
+
+- Constants: `Version` (`1`), `HeaderLen` (`32`), `TrailerLen` (`4`), `FlagHasNullB` (`1 << 0`), `MaxCols` (`64`), `EncIntConst`, `EncIntFOR`, `EncIntAffine`, `EncStrRaw`, `EncStrDict`, `EncStrFDFromDict`
+- Errors: `ErrCorrupt`, `ErrNoBenefit`, `ErrLengthMismatch`, `ErrNullPayloadRequired`
+- Types: `Scratch` (`RetainedBytes`), `View` (`Rows`, `BitWidth`, `MinDelta`, `ExceptionCount`, `Bytes`, `HasNulls`, `NullBytes`, `ExceptionAt`, `DecodeInto`)
+- Functions: `CollectNullIDs`, `BuildInto`, `OpenInto`, `AddConst`, `AddDelta`
+
+---
+
+## Package `vdf1`
+
+Import path: `github.com/thesyncim/vibecodec/vdf1`
+
+- Constants: `Version` (`1`), `HeaderLen` (`28`), `TrailerLen` (`4`), `NullCode` (`0xFFFFFFFF`), `DefaultMaxExcPct` (`5`)
+- Errors: `ErrCorrupt`, `ErrNoBenefit`
+- Types: `View` (`Rows`, `CardA`, `CardB`, `ExceptionCount`, `Bytes`, `MappedCode`, `EntryB`, `ExceptionAt`, `LookupB`, `LookupRowCode`, `DecodeCodesInto`)
+- Functions: `BuildInto`, `OpenInto`
+
+---
+
+## Package `bloom`
+
+Import path: `github.com/thesyncim/vibecodec/bloom`
+
+- Constants: `DenseDomainFilterMax` (`1 << 16`)
+- Functions: `SplitBlockHashUint64`, `SplitBlockHashBytes`
+- Types & methods:
+  - `SplitBlockBloom64Block` (`[8]uint64`)
+  - `SplitBlockBloom64`: `Reset`, `ResetWithMaxBytes`, `Disable`, `Active`, `LenBlocks`, `ByteSize`, `InsertHash`, `InsertUint64`, `InsertBytes`, `MayContainHash`, `MayContainHashesMask`, `MayContainUint64`, `MayContainBytes`
+  - `DenseDomainFilter`: `Reset`, `Disable`, `Active`, `InsertInt64`, `MayContainInt64`, `MayContainUint64`, `OverlapsRange`
+  - `JoinKeyFilter`: `Reset`, `Active`, `BuildInt64`, `BeginBytes`, `AddBytes`, `BuildBytes`, `BuildJSONStrings`, `MayContainInt64`, `MayContainBytes`, `MayOverlapInt64Range`
+
+---
+
+## Package `swar`
+
+Import path: `github.com/thesyncim/vibecodec/swar`
+
+- Types: `CmpOp` (`CmpEqual`, `CmpLess`, `CmpBetween`), `Spec` (`Spec7`, `Spec8`, `Spec10`, `Spec16`)
+- Functions: `ReadBits`, `CountEqual`, `CountLess`, `CountBetween`, `CountEqual7`/`8`/`10`/`16`, `CountLess7`/`8`/`10`/`16`, `CountBetween7`/`8`/`10`/`16`, `CountTail`, `GuardSIMD`
+
+---
+
 ## Package `codec`
 
 Import path: `github.com/thesyncim/vibecodec/codec`

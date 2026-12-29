@@ -1,6 +1,6 @@
 # vibecodec
 
-Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `alp`, `bwv1`, `structuralfsst`, `codec`), compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
+Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `alp`, `bwv1`, `structuralfsst`, `vcd1`, `vdf1`, `codec`), filters and packed-lane scanners (`bloom`, `swar`), compressed-domain operators, and authenticated backup streaming (`columnbatch`, `colview`, `pipe`, `backupimage`) built on [`github.com/thesyncim/vibekit`](https://github.com/thesyncim/vibekit) and [`github.com/thesyncim/vibemem`](https://github.com/thesyncim/vibemem).
 
 ## Guarantees
 
@@ -22,6 +22,10 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 | [`alp`](alp/) | `ALP1` Adaptive Lossless Floating-Point and exact JSON decimal spelling codec with SIMD (`arm64` NEON / `amd64` AVX-512) decode, compressed-domain range filtering/counting, and zero-alloc view/scratch accessors |
 | [`bwv1`](bwv1/) | `BWV1` MSB-first ByteSlice / BitWeaving-V columnar view with leading constant bank elision and SIMD (`arm64` NEON / `amd64` AVX2) predicate scans |
 | [`structuralfsst`](structuralfsst/) | Standalone structural `VS` v1 FSST string-column codec with 16-row offset checkpoints, O(1) random access, SIMD escape scanning, reusable encoder `Table`/`OffsetIndex`/`Decoder` APIs, and a 2-hit lock-free `CachedDecoder` |
+| [`vcd1`](vcd1/) | `VCD1` cross-column integer/timestamp delta + PFOR wire codec with Castagnoli CRC-32C framing, optional opaque null-bitmap payload, and SIMD (`arm64` NEON / `amd64` AVX2) fused decode |
+| [`vdf1`](vdf1/) | `VDF1` functional-dependency dictionary folding wire codec with Castagnoli CRC-32C framing, sorted dependent dictionary binary search, and sparse sorted exception patching |
+| [`bloom`](bloom/) | Zero-allocation L1 cache-line `SplitBlockBloom64` (including 64-hash batch mask probing), exact `DenseDomainFilter` (`<= 65,536` keys / 8 KiB), and pushdown `JoinKeyFilter` |
+| [`swar`](swar/) | Branchless SWAR packed-lane scanners for 7/8/10/16-bit widths (`CountEqual*`, `CountLess*`, `CountBetween*`) plus arbitrary 0..64-bit little-endian reservoir scanners and `GuardSIMD` / `CountTail` helpers |
 | [`codec`](codec/) | Multi-frame columnar codecs: `AFM1` (ALP+Markov float64), `XCR1` (cross-column FD quotient), `FRL1` (formula synthesis), `HXP1` (hex-pack), `GSH1` (grammar/prefix shred), `CTR1` (tree), `UCT1` (unified table), and conditional MDL coding |
 
 Internal support package:
