@@ -76,6 +76,50 @@ func TestTableDictRoundTripAndFilterParity(t *testing.T) {
 	if !d.TemplateMayHaveKey(tpl1, []byte("region")) {
 		t.Fatalf("expected region key hit")
 	}
+
+	// Parity exports: constants, Decoder/Offsets/Data/DecodedLen, OpenFSSTColumnAdmitted.
+	if FSSTColMagic != "VFD1" || FSSTColCanonicalMagic != "VFC1" || FSSTColHeaderBytes != 10 {
+		t.Fatalf("unexpected FSSTCol constants: %q %q %d", FSSTColMagic, FSSTColCanonicalMagic, FSSTColHeaderBytes)
+	}
+	var adm TableDictFSSTColumn
+	if err := d.OpenFSSTColumnAdmitted(colBytes, &adm); err != nil {
+		t.Fatalf("OpenFSSTColumnAdmitted: %v", err)
+	}
+	if adm.Decoder() == nil || adm.Offsets().Rows() != len(rows) || len(adm.Data()) == 0 {
+		t.Fatal("TableDictFSSTColumn accessor mismatch")
+	}
+	for i, want := range rows {
+		gotLen, ok := adm.DecodedLen(i)
+		if !ok || gotLen != len(want) {
+			t.Fatalf("row %d DecodedLen = (%d, %v), want (%d, true)", i, gotLen, ok, len(want))
+		}
+	}
+	s, e, err := adm.Offsets().RowSpan(0, len(adm.Data()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := adm.Decoder().DecodedLen(adm.Data()[s:e]); got != len(rows[0]) {
+		t.Fatalf("FSSTDecoder.DecodedLen = %d, want %d", got, len(rows[0]))
+	}
+}
+
+func ExampleTableDictFSSTColumn_DecodedLen() {
+	var b TableDictBuilder
+	b.Reset(1)
+	var sc TableDictScratch
+	rows := make([][]byte, 64)
+	for i := range rows {
+		rows[i] = []byte(fmt.Sprintf("https://cdn.example.com/item-%03d", i))
+	}
+	id, _ := b.TrainAndAddFSST(rows, &sc)
+	d, _ := DecodeTableDict(b.AppendEncoded(nil), true)
+	raw, _ := d.EncodeFSSTColumnInto(nil, id, rows, &sc)
+	var col TableDictFSSTColumn
+	_ = d.OpenFSSTColumn(raw, &col)
+	n, _ := col.DecodedLen(0)
+	fmt.Println(n == len(rows[0]))
+	// Output:
+	// true
 }
 
 func TestTableDictFailClosed(t *testing.T) {

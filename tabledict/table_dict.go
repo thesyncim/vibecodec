@@ -134,6 +134,35 @@ func (c *TableDictFSSTColumn) DictID() uint16 { return c.dictID }
 // Rows returns the number of rows in the encoded column.
 func (c *TableDictFSSTColumn) Rows() int { return c.rows }
 
+// Decoder returns the shared FSST symbol decoder referenced by c.
+func (c *TableDictFSSTColumn) Decoder() *FSSTDecoder {
+	if c == nil {
+		return nil
+	}
+	return c.dec
+}
+
+// Offsets returns the block-checkpointed offset directory for c's compressed rows.
+func (c *TableDictFSSTColumn) Offsets() rawOffsetIndex {
+	if c == nil {
+		return rawOffsetIndex{}
+	}
+	return c.idx
+}
+
+// Data returns the raw compressed payload slice backing c.
+func (c *TableDictFSSTColumn) Data() []byte {
+	if c == nil {
+		return nil
+	}
+	return c.data
+}
+
+// DecodedLen returns the exact decoded byte length of row without allocating.
+func (c *TableDictFSSTColumn) DecodedLen(row int) (int, bool) {
+	return c.decodedLen(row)
+}
+
 // LookupTemplate finds raw in d's template table in O(1) with zero
 // allocations. Requires d to have been built by TableDictBuilder.Build or
 // decoded with buildEncoders=true.

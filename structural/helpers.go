@@ -124,19 +124,7 @@ func (s *StructuralScratch) RetainedBytes() int {
 }
 
 func decodedFSSTLen(dec *structuralfsst.Decoder, src []byte) int {
-	lens := dec.Lens()
-	n := 0
-	for p := 0; p < len(src); {
-		code := src[p]
-		if code == structuralfsst.EscapeCode {
-			n++
-			p += 2
-			continue
-		}
-		n += int(lens[code])
-		p++
-	}
-	return n
+	return dec.DecodedLen(src)
 }
 
 func (c *StructuralColumn) parseFSSTMode(body []byte, validate bool) error {
