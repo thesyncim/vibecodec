@@ -1,7 +1,6 @@
 package vjw1
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"sync/atomic"
@@ -180,6 +179,10 @@ func EncodeBatchBodyInto(entries []Entry, maxBytes uint64, sc *Scratch) (payload
 	return comp[:BatchHeaderSize+n], true
 }
 
+func uncompressVJWBlock(src, dst []byte) (int, error) {
+	return lz4.UncompressBlock(src, dst)
+}
+
 // DecodeBatchBodyInto validates and decodes a VJW1 batch body into dst, reusing
 // sc buffers. When requireCanonicalOrder is true, decoded keys must be strictly
 // ascending. Returned Key/Value slices alias sc.Raw / sc.Arena until the next call.
@@ -191,105 +194,5 @@ func DecodeBatchBodyInto(
 	dst []Entry,
 	sc *Scratch,
 ) ([]Entry, error) {
-	if entryCount == 0 || len(body) <= BatchHeaderSize {
-		return nil, ErrCorrupt
-	}
-	if maxBytes == 0 {
-		maxBytes = DefaultMaxBytes
-	}
-	if binary.LittleEndian.Uint32(body[0:4]) != vjwBatchMagic ||
-		binary.LittleEndian.Uint32(body[12:16]) != 0 {
-		return nil, ErrCorrupt
-	}
-	rawLen := uint64(binary.LittleEndian.Uint32(body[4:8]))
-	arenaLen := uint64(binary.LittleEndian.Uint32(body[8:12]))
-	compData := body[BatchHeaderSize:]
-	if rawLen == 0 || rawLen > maxBytes || arenaLen > maxBytes || uint64(len(compData)) >= rawLen {
-		return nil, ErrCorrupt
-	}
-	if uint64(entryCount) > rawLen/5 {
-		return nil, ErrCorrupt
-	}
-	if sc == nil {
-		sc = &Scratch{}
-	}
-	if uint64(cap(sc.Raw)) < rawLen {
-		sc.Raw = make([]byte, int(rawLen))
-	}
-	rawBuf := sc.Raw[:int(rawLen)]
-	var arenaBuf []byte
-	if arenaLen > 0 {
-		if uint64(cap(sc.Arena)) < arenaLen {
-			sc.Arena = make([]byte, int(arenaLen))
-		}
-		arenaBuf = sc.Arena[:0]
-	}
-	decompressed, err := lz4.UncompressBlock(compData, rawBuf)
-	if err != nil || uint64(decompressed) != rawLen {
-		return nil, ErrCorrupt
-	}
-	entries := dst[:0]
-	if uint64(cap(entries)) < uint64(entryCount) {
-		entries = make([]Entry, 0, entryCount)
-	}
-	cursor := 0
-	var prevKey []byte
-	for i := uint32(0); i < entryCount; i++ {
-		if cursor >= len(rawBuf) {
-			return nil, ErrCorrupt
-		}
-		kind := uint16(rawBuf[cursor])
-		cursor++
-		sharedU, n := readVJWVarint(rawBuf[cursor:])
-		if n <= 0 {
-			return nil, ErrCorrupt
-		}
-		cursor += n
-		suffixU, n := readVJWVarint(rawBuf[cursor:])
-		if n <= 0 {
-			return nil, ErrCorrupt
-		}
-		cursor += n
-		valU, n := readVJWVarint(rawBuf[cursor:])
-		if n <= 0 {
-			return nil, ErrCorrupt
-		}
-		cursor += n
-		if (i == 0 && sharedU != 0) || sharedU > uint64(len(prevKey)) {
-			return nil, ErrCorrupt
-		}
-		keyLenU := sharedU + suffixU
-		if keyLenU == 0 || keyLenU < sharedU || keyLenU > uint64(^uint32(0)) || valU > uint64(^uint32(0)) {
-			return nil, ErrCorrupt
-		}
-		rem := uint64(len(rawBuf) - cursor)
-		if suffixU > rem || valU > rem-suffixU {
-			return nil, ErrCorrupt
-		}
-		suffix := rawBuf[cursor : cursor+int(suffixU)]
-		cursor += int(suffixU)
-		val := rawBuf[cursor : cursor+int(valU)]
-		cursor += int(valU)
-		var key []byte
-		if sharedU == 0 {
-			key = suffix
-		} else {
-			if uint64(len(arenaBuf))+keyLenU > arenaLen {
-				return nil, ErrCorrupt
-			}
-			start := len(arenaBuf)
-			arenaBuf = append(arenaBuf, prevKey[:int(sharedU)]...)
-			arenaBuf = append(arenaBuf, suffix...)
-			key = arenaBuf[start:]
-		}
-		if requireCanonicalOrder && i > 0 && bytes.Compare(prevKey, key) >= 0 {
-			return nil, ErrCorrupt
-		}
-		prevKey = key
-		entries = append(entries, Entry{Kind: kind, Key: key, Value: val})
-	}
-	if cursor != len(rawBuf) || uint64(len(arenaBuf)) != arenaLen {
-		return nil, ErrCorrupt
-	}
-	return entries, nil
+	return decodeBatchBody(body, entryCount, maxBytes, requireCanonicalOrder, dst, sc, false, 0)
 }
