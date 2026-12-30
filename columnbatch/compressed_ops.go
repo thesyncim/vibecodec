@@ -129,12 +129,8 @@ func (ci *stripeColInfo) nullWord(blockIdx, blockRows int) uint64 {
 	return word
 }
 
-// parseStripeColEntry parses and validates one column frame starting at pos.
-func parseStripeColEntry(src []byte, pos, rows int) (stripeColInfo, int, error) {
-	sp, next, err := parseStripeColSpan(src, pos)
-	if err != nil {
-		return stripeColInfo{}, 0, err
-	}
+// colInfoFromSpan builds validated stripeColInfo from a parsed column span.
+func colInfoFromSpan(src []byte, sp *stripeColSpan, rows int) (stripeColInfo, error) {
 	payload := src[sp.payloadStart:sp.payloadEnd]
 	ci := stripeColInfo{
 		rows:     rows,
@@ -152,12 +148,25 @@ func parseStripeColEntry(src []byte, pos, rows int) (stripeColInfo, int, error) 
 		case 0:
 			nb := NullWords(rows) * 8
 			if len(payload) < nb {
-				return ci, 0, ErrCorruptStream
+				return ci, ErrCorruptStream
 			}
 			ci.hasNulls = true
 			ci.nullData = payload[:nb]
 			ci.data = payload[nb:]
 		}
+	}
+	return ci, nil
+}
+
+// parseStripeColEntry parses and validates one column frame starting at pos.
+func parseStripeColEntry(src []byte, pos, rows int) (stripeColInfo, int, error) {
+	sp, next, err := parseStripeColSpan(src, pos)
+	if err != nil {
+		return stripeColInfo{}, 0, err
+	}
+	ci, err := colInfoFromSpan(src, &sp, rows)
+	if err != nil {
+		return ci, 0, err
 	}
 	return ci, next, nil
 }
@@ -251,29 +260,9 @@ func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
 		if err != nil {
 			return err
 		}
-		payload := src[sp.payloadStart:sp.payloadEnd]
-		ci := stripeColInfo{
-			rows:     rows,
-			colType:  sp.colType,
-			enc:      sp.enc,
-			colFlags: sp.colFlags,
-			scale:    sp.scale,
-			data:     payload,
-		}
-		if rows > 0 {
-			switch sp.colFlags {
-			case colFlagAllNull:
-				ci.hasNulls = true
-				ci.allNull = true
-			case 0:
-				nb := NullWords(rows) * 8
-				if len(payload) < nb {
-					return ErrCorruptStream
-				}
-				ci.hasNulls = true
-				ci.nullData = payload[:nb]
-				ci.data = payload[nb:]
-			}
+		ci, err := colInfoFromSpan(src, &sp, rows)
+		if err != nil {
+			return err
 		}
 		dst.spans[i] = sp
 		dst.cols[i] = ci
