@@ -187,6 +187,13 @@ func (dst *Batch) decodeWideChunk(src []byte, rowStart, rowCount int, cols []int
 		if rowCount == 0 {
 			continue
 		}
+		if handled, derr := decodeColumnRange(col, sp.colType, sp.enc, sp.colFlags, rows, rowStart, rowCount, src[sp.payloadStart:sp.payloadEnd]); handled {
+			if derr != nil {
+				dst.Reset()
+				return derr
+			}
+			continue
+		}
 		full.Reset()
 		full.Type, full.Scale, full.Rows = sp.colType, sp.scale, rows
 		if err := batch.decodeColumn(full, sp.enc, sp.colFlags, rows, src[sp.payloadStart:sp.payloadEnd]); err != nil {
@@ -199,6 +206,187 @@ func (dst *Batch) decodeWideChunk(src []byte, rowStart, rowCount int, cols []int
 		}
 	}
 	return nil
+}
+
+// extractNullRange copies null bits [rowStart, rowStart+rowCount) from a raw
+// little-endian null bitmap into dst, returning whether any bit in the range is set.
+func extractNullRange(dst []uint64, nullData []byte, rowStart, rowCount int) (hasNulls bool) {
+	nw := NullWords(rowCount)
+	if (rowStart & 63) == 0 {
+		wOff := rowStart >> 6
+		for i := range nw {
+			w := binary.LittleEndian.Uint64(nullData[(wOff+i)*8 : (wOff+i+1)*8])
+			if i == nw-1 && (rowCount&63) != 0 {
+				w &= (uint64(1) << uint(rowCount&63)) - 1
+			}
+			dst[i] = w
+			if w != 0 {
+				hasNulls = true
+			}
+		}
+		return hasNulls
+	}
+	bitShift := uint(rowStart & 63)
+	wOff := rowStart >> 6
+	totalWords := len(nullData) >> 3
+	for i := range nw {
+		lo := binary.LittleEndian.Uint64(nullData[(wOff+i)*8 : (wOff+i+1)*8])
+		w := lo >> bitShift
+		if wOff+i+1 < totalWords {
+			hi := binary.LittleEndian.Uint64(nullData[(wOff+i+1)*8 : (wOff+i+2)*8])
+			w |= hi << (64 - bitShift)
+		}
+		if i == nw-1 && (rowCount&63) != 0 {
+			w &= (uint64(1) << uint(rowCount&63)) - 1
+		}
+		dst[i] = w
+		if w != 0 {
+			hasNulls = true
+		}
+	}
+	return hasNulls
+}
+
+// decodeColumnRange decodes [rowStart, rowStart+rowCount) directly without
+// materializing the full stripe column for supported random-access encodings.
+func decodeColumnRange(
+	col *Column,
+	colType ColType,
+	enc Encoding,
+	colFlags uint8,
+	totalRows, rowStart, rowCount int,
+	payload []byte,
+) (handled bool, err error) {
+	switch enc {
+	case EncAllNull, EncConst, EncRaw, EncDeltaFOR, EncDoD:
+	default:
+		return false, nil
+	}
+	if colType != TypeInt64 && colType != TypeFloat64 && enc != EncAllNull {
+		return false, nil
+	}
+	if enc == EncDoD && colType != TypeInt64 {
+		return false, nil
+	}
+	if enc == EncDeltaFOR && colType != TypeInt64 {
+		return false, nil
+	}
+
+	var nullData []byte
+	hasColNulls := false
+	switch colFlags {
+	case colFlagAllValid:
+	case colFlagAllNull:
+		hasColNulls = true
+	case 0:
+		nwTotal := NullWords(totalRows)
+		nullBytes := nwTotal * 8
+		if len(payload) < nullBytes {
+			return true, ErrCorruptStream
+		}
+		if (totalRows & 63) != 0 {
+			last := binary.LittleEndian.Uint64(payload[nullBytes-8 : nullBytes])
+			mask := (uint64(1) << uint(totalRows&63)) - 1
+			if last&^mask != 0 {
+				return true, ErrCorruptStream
+			}
+		}
+		nullData = payload[:nullBytes]
+		payload = payload[nullBytes:]
+		hasColNulls = true
+	default:
+		return false, nil
+	}
+
+	if enc == EncDeltaFOR {
+		if len(payload) < 10 || payload[0] != 0 || (rowStart&7) != 0 {
+			return false, nil // DeltaFOR mode 1 or unaligned start uses fallback
+		}
+	}
+
+	col.Rows = rowCount
+	col.resizeNulls(rowCount)
+	switch colFlags {
+	case colFlagAllValid:
+		col.hasNulls = false
+	case colFlagAllNull:
+		fillRowBits(col.Nulls, rowCount)
+		col.hasNulls = true
+	case 0:
+		col.hasNulls = extractNullRange(col.Nulls, nullData, rowStart, rowCount)
+	}
+
+	switch enc {
+	case EncAllNull:
+		if len(payload) != 0 {
+			return true, ErrCorruptStream
+		}
+		if totalRows > 0 && colFlags != colFlagAllNull {
+			return true, ErrInvalidEncoding
+		}
+		return true, nil
+	case EncConst:
+		if len(payload) != 8 {
+			return true, ErrCorruptStream
+		}
+		raw := binary.LittleEndian.Uint64(payload)
+		if colType == TypeInt64 {
+			col.resizeI64(rowCount)
+			v := int64(raw)
+			for i := range rowCount {
+				col.I64[i] = v
+			}
+		} else {
+			col.resizeF64(rowCount)
+			v := math.Float64frombits(raw)
+			for i := range rowCount {
+				col.F64[i] = v
+			}
+		}
+		return true, nil
+	case EncRaw:
+		if len(payload) != totalRows*8 {
+			return true, ErrCorruptStream
+		}
+		sub := payload[rowStart*8 : (rowStart+rowCount)*8]
+		if colType == TypeInt64 {
+			col.resizeI64(rowCount)
+			for i := range rowCount {
+				col.I64[i] = int64(binary.LittleEndian.Uint64(sub[i*8 : i*8+8]))
+			}
+		} else {
+			col.resizeF64(rowCount)
+			for i := range rowCount {
+				col.F64[i] = math.Float64frombits(binary.LittleEndian.Uint64(sub[i*8 : i*8+8]))
+			}
+		}
+		return true, nil
+	case EncDeltaFOR:
+		bw := int(payload[1])
+		if bw > 64 {
+			return true, ErrCorruptStream
+		}
+		base := int64(binary.LittleEndian.Uint64(payload[2:10]))
+		packed := payload[10:]
+		if len(packed) != packedByteLen(totalRows, bw) {
+			return true, ErrCorruptStream
+		}
+		byteOff := (rowStart * bw) >> 3
+		subLen := packedByteLen(rowCount, bw)
+		col.resizeI64(rowCount)
+		unpackFORInt64(col.I64[:rowCount], packed[byteOff:byteOff+subLen], base, bw)
+		return true, nil
+	case EncDoD:
+		if colFlags == colFlagAllNull {
+			col.resizeI64(rowCount)
+			clear(col.I64[:rowCount])
+			return true, nil
+		}
+		col.resizeI64(rowCount)
+		return true, decodeDoDRange(totalRows, rowStart, rowCount, nullData, hasColNulls && colFlags == 0, payload, col.I64[:rowCount])
+	default:
+		return false, nil
+	}
 }
 
 func (batch *Batch) decompressColumn(data []byte) ([]byte, error) {

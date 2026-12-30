@@ -176,3 +176,176 @@ func TestVerifiedStripeRawALPView(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifiedStripeRawDoDViewAndRangeDecode(t *testing.T) {
+	const rows = 10_000
+	col := Column{Name: "k", Type: TypeInt64, Rows: rows, I64: make([]int64, rows), Nulls: make([]uint64, NullWords(rows))}
+	for i := range rows {
+		// Mini-block 2 (rows 128..191) is all NULL.
+		if (i >= 128 && i < 192) || i%41 == 0 {
+			col.Nulls[i>>6] |= 1 << uint(i&63)
+			col.hasNulls = true
+			continue
+		}
+		if i%100 == 0 {
+			col.I64[i] = int64((i % 1024) * 100)
+		} else {
+			col.I64[i] = 409_600 + int64(i)*100 + 1
+		}
+	}
+	var enc StripeEncoder
+	stripe, err := enc.EncodeWideStripe(nil, &WideBatch{Cols: []Column{col}, Rows: rows})
+	if err != nil {
+		t.Fatalf("EncodeWideStripe: %v", err)
+	}
+	var vs VerifiedStripe
+	if err := OpenVerifiedStripe(stripe, &vs); err != nil {
+		t.Fatalf("OpenVerifiedStripe: %v", err)
+	}
+	dv, ok := vs.RawDoDCol(0)
+	if !ok {
+		t.Fatalf("expected RawDoDCol ok, got enc=%v", vs.ColEncoding(0))
+	}
+	if dv.NumBlocks != (rows+63)>>6 || !dv.HasNulls {
+		t.Fatalf("unexpected RawDoDView metadata: %+v", dv)
+	}
+	var blk [64]int64
+	for b := range dv.NumBlocks {
+		rs, br, minV, maxV, allNull, err := dv.BlockHeader(b)
+		if err != nil {
+			t.Fatalf("BlockHeader(%d): %v", b, err)
+		}
+		if b == 2 && !allNull {
+			t.Fatal("expected mini-block 2 allNull=true")
+		}
+		if allNull {
+			continue
+		}
+		if err := dv.DecodeBlockInto(b, blk[:br]); err != nil {
+			t.Fatalf("DecodeBlockInto(%d): %v", b, err)
+		}
+		nw := dv.BlockNullWord(b)
+		for k := range br {
+			if (nw>>uint(k))&1 != 0 {
+				continue
+			}
+			v := blk[k]
+			if v != col.I64[rs+k] {
+				t.Fatalf("block %d row %d: got %d want %d", b, rs+k, v, col.I64[rs+k])
+			}
+			if v < minV || v > maxV {
+				t.Fatalf("block %d row %d val %d outside [%d,%d]", b, rs+k, v, minV, maxV)
+			}
+		}
+	}
+
+	// Verify DecodeInt64RangeInto + DecodeWideStripeChunkWithScratchInto parity & 0 allocs warm.
+	var sc CompressedOpScratch
+	vals := make([]int64, MaxBatchRows)
+	nulls := make([]uint64, NullWords(MaxBatchRows))
+	dst := GetBatch()
+	defer PutBatch(dst)
+	for _, r := range [][2]int{{0, 4096}, {4096, 4096}, {8192, rows - 8192}, {13, 300}, {64, 128}} {
+		gotV, gotN, hasN, err := vs.DecodeInt64RangeInto(0, r[0], r[1], vals, nulls, &sc)
+		if err != nil {
+			t.Fatalf("DecodeInt64RangeInto(%d,%d): %v", r[0], r[1], err)
+		}
+		if err := DecodeWideStripeChunkWithScratchInto(dst, stripe, r[0], r[1], []int{0}, &sc); err != nil {
+			t.Fatalf("DecodeWideStripeChunkWithScratchInto(%d,%d): %v", r[0], r[1], err)
+		}
+		for i := range r[1] {
+			wantNull := (col.Nulls[(r[0]+i)>>6] >> uint((r[0]+i)&63)) & 1
+			gNull := uint64(0)
+			if hasN {
+				gNull = (gotN[i>>6] >> uint(i&63)) & 1
+			}
+			cNull := uint64(0)
+			if dst.Cols[0].hasNulls {
+				cNull = (dst.Cols[0].Nulls[i>>6] >> uint(i&63)) & 1
+			}
+			if gNull != wantNull || cNull != wantNull {
+				t.Fatalf("range(%d,%d) i=%d null got=%d chunk=%d want=%d", r[0], r[1], i, gNull, cNull, wantNull)
+			}
+			if wantNull == 0 && (gotV[i] != col.I64[r[0]+i] || dst.Cols[0].I64[i] != col.I64[r[0]+i]) {
+				t.Fatalf("range(%d,%d) i=%d val got=%d chunk=%d want=%d", r[0], r[1], i, gotV[i], dst.Cols[0].I64[i], col.I64[r[0]+i])
+			}
+		}
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, _, _, err := vs.DecodeInt64RangeInto(0, 0, 4096, vals, nulls, &sc); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("DecodeInt64RangeInto warm allocs=%.2f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if err := DecodeWideStripeChunkWithScratchInto(dst, stripe, 0, 4096, []int{0}, &sc); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("DecodeWideStripeChunkWithScratchInto warm allocs=%.2f, want 0", allocs)
+	}
+}
+
+func TestDecodeInt64RangeAllEncodings(t *testing.T) {
+	const rows = 513
+	cases := []struct {
+		name  string
+		build func(i int) (int64, bool)
+	}{
+		{"Const", func(i int) (int64, bool) { return 777, false }},
+		{"AllNull", func(i int) (int64, bool) { return 0, true }},
+		{"FOR_Nullable", func(i int) (int64, bool) { return 1000 + int64((i*7)%15), i%19 == 0 }},
+		{"DeltaFOR_Or_RLE", func(i int) (int64, bool) { return int64((i / 64) * 50), false }},
+		{"Dict", func(i int) (int64, bool) { return int64([]int64{10, 100000000, -500000, 999}[i%4]), i%11 == 0 }},
+		{"RawOrLZ4", func(i int) (int64, bool) {
+			h := uint64(i)*6364136223846793005 + 1442695040888963407
+			return int64(h), false
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			col := Column{Name: "x", Type: TypeInt64, Rows: rows, I64: make([]int64, rows), Nulls: make([]uint64, NullWords(rows))}
+			for i := range rows {
+				v, isNull := tc.build(i)
+				if isNull {
+					col.Nulls[i>>6] |= 1 << uint(i&63)
+					col.hasNulls = true
+				} else {
+					col.I64[i] = v
+				}
+			}
+			var enc StripeEncoder
+			stripe, err := enc.EncodeWideStripe(nil, &WideBatch{Cols: []Column{col}, Rows: rows})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var vs VerifiedStripe
+			if err := OpenVerifiedStripe(stripe, &vs); err != nil {
+				t.Fatal(err)
+			}
+			var sc CompressedOpScratch
+			vals := make([]int64, rows)
+			nulls := make([]uint64, NullWords(rows))
+			for _, r := range [][2]int{{0, rows}, {8, 128}, {13, 199}, {400, rows - 400}} {
+				gotV, gotN, hasN, err := vs.DecodeInt64RangeInto(0, r[0], r[1], vals, nulls, &sc)
+				if err != nil {
+					t.Fatalf("enc=%v range(%d,%d): %v", vs.ColEncoding(0), r[0], r[1], err)
+				}
+				for i := range r[1] {
+					wantNull := (col.Nulls[(r[0]+i)>>6] >> uint((r[0]+i)&63)) & 1
+					gNull := uint64(0)
+					if hasN {
+						gNull = (gotN[i>>6] >> uint(i&63)) & 1
+					}
+					if gNull != wantNull {
+						t.Fatalf("enc=%v range(%d,%d) i=%d null=%d want=%d", vs.ColEncoding(0), r[0], r[1], i, gNull, wantNull)
+					}
+					if wantNull == 0 && gotV[i] != col.I64[r[0]+i] {
+						t.Fatalf("enc=%v range(%d,%d) i=%d val=%d want=%d", vs.ColEncoding(0), r[0], r[1], i, gotV[i], col.I64[r[0]+i])
+					}
+				}
+			}
+		})
+	}
+}

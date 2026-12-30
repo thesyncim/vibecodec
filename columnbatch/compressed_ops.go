@@ -372,6 +372,211 @@ func DecodeNullWordsInto(dst []uint64, nullData []byte, rows int) []uint64 {
 	return dst
 }
 
+// RawDoDView borrows the validated payload of an EncDoD TypeInt64 column inside
+// a VerifiedStripe for O(1) mini-block min/max pruning and direct 64-row
+// mini-block decoding without re-running CRC32C.
+type RawDoDView struct {
+	Rows        int
+	NumBlocks   int
+	HasNulls    bool
+	blocksStart int
+	data        []byte
+	nullData    []byte
+}
+
+// RawDoDCol returns a zero-copy RawDoDView for column colIdx when it is a
+// non-all-null TypeInt64 column encoded with EncDoD.
+func (vs *VerifiedStripe) RawDoDCol(colIdx int) (RawDoDView, bool) {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return RawDoDView{}, false
+	}
+	ci := &vs.cols[colIdx]
+	if ci.colType != TypeInt64 || ci.enc != EncDoD || ci.allNull {
+		return RawDoDView{}, false
+	}
+	numBlocks, blocksStart, err := validateDoDHeader(ci.data, ci.rows)
+	if err != nil {
+		return RawDoDView{}, false
+	}
+	if ci.hasNulls && len(ci.nullData) < NullWords(ci.rows)*8 {
+		return RawDoDView{}, false
+	}
+	return RawDoDView{
+		Rows:        ci.rows,
+		NumBlocks:   numBlocks,
+		HasNulls:    ci.hasNulls,
+		blocksStart: blocksStart,
+		data:        ci.data,
+		nullData:    ci.nullData,
+	}, true
+}
+
+// BlockNullWord returns the 64-bit NULL mask for mini-block b (1 = NULL).
+func (v *RawDoDView) BlockNullWord(b int) uint64 {
+	if !v.HasNulls || b < 0 || b >= v.NumBlocks {
+		return 0
+	}
+	nw := binary.LittleEndian.Uint64(v.nullData[b*8 : b*8+8])
+	bRows := min(v.Rows-(b<<6), dodMiniBlockRows)
+	if bRows < 64 {
+		nw &= (uint64(1) << uint(bRows)) - 1
+	}
+	return nw
+}
+
+// BlockHeader reads mini-block b's row span, exact non-null min/max, and
+// all-null status in O(1) without decoding its bitstream.
+func (v *RawDoDView) BlockHeader(b int) (rowStart, blockRows int, minVal, maxVal int64, allNull bool, err error) {
+	if b < 0 || b >= v.NumBlocks {
+		return 0, 0, 0, 0, false, ErrBoundsExceeded
+	}
+	blockData, err := dodBlockSlice(v.data, v.NumBlocks, v.blocksStart, b)
+	if err != nil {
+		return 0, 0, 0, 0, false, err
+	}
+	rowStart = b << 6
+	blockRows = min(v.Rows-rowStart, dodMiniBlockRows)
+	validMask := ^uint64(0)
+	if blockRows < 64 {
+		validMask = (uint64(1) << uint(blockRows)) - 1
+	}
+	validMask &^= v.BlockNullWord(b)
+	if validMask == 0 {
+		return rowStart, blockRows, 0, 0, true, nil
+	}
+	minVal = int64(binary.LittleEndian.Uint64(blockData[16:24]))
+	maxVal = int64(binary.LittleEndian.Uint64(blockData[24:32]))
+	if minVal > maxVal {
+		return 0, 0, 0, 0, false, ErrCorruptStream
+	}
+	return rowStart, blockRows, minVal, maxVal, false, nil
+}
+
+// DecodeBlockInto decodes mini-block b into dst[:blockRows].
+func (v *RawDoDView) DecodeBlockInto(b int, dst []int64) error {
+	if b < 0 || b >= v.NumBlocks {
+		return ErrBoundsExceeded
+	}
+	blockData, err := dodBlockSlice(v.data, v.NumBlocks, v.blocksStart, b)
+	if err != nil {
+		return err
+	}
+	blockRows := min(v.Rows-(b<<6), dodMiniBlockRows)
+	_, _, err = decodeDoDBlock(blockData, blockRows, v.BlockNullWord(b), dst)
+	return err
+}
+
+// DecodeInt64RangeInto decodes rows [rowStart, rowStart+rowCount) of an
+// already-verified TypeInt64 column without re-running CRC32C. Reuses dstI64,
+// dstNulls, and (for non-range encodings) sc so warm calls allocate 0 B/op.
+func (vs *VerifiedStripe) DecodeInt64RangeInto(
+	colIdx, rowStart, rowCount int,
+	dstI64 []int64,
+	dstNulls []uint64,
+	sc *CompressedOpScratch,
+) (vals []int64, nulls []uint64, hasNulls bool, err error) {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return nil, nil, false, ErrBoundsExceeded
+	}
+	ci := &vs.cols[colIdx]
+	if ci.colType != TypeInt64 {
+		return nil, nil, false, ErrInvalidColumn
+	}
+	if rowStart < 0 || rowCount < 0 || rowStart > ci.rows || rowCount > ci.rows-rowStart {
+		return nil, nil, false, ErrBoundsExceeded
+	}
+	if rowCount == 0 {
+		return dstI64[:0], dstNulls[:0], false, nil
+	}
+	vals = growScratch(dstI64, rowCount)
+	nw := NullWords(rowCount)
+	nulls = growScratch(dstNulls, nw)
+	clear(nulls)
+	switch {
+	case ci.allNull:
+		fillRowBits(nulls, rowCount)
+		hasNulls = true
+	case ci.hasNulls:
+		if len(ci.nullData) < NullWords(ci.rows)*8 {
+			return nil, nil, false, ErrCorruptStream
+		}
+		hasNulls = extractNullRange(nulls, ci.nullData, rowStart, rowCount)
+	}
+	switch ci.enc {
+	case EncAllNull:
+		if len(ci.data) != 0 || !ci.allNull {
+			return nil, nil, false, ErrCorruptStream
+		}
+		clear(vals)
+		return vals, nulls, hasNulls, nil
+	case EncConst:
+		if len(ci.data) != 8 {
+			return nil, nil, false, ErrCorruptStream
+		}
+		v := int64(binary.LittleEndian.Uint64(ci.data))
+		for i := range rowCount {
+			vals[i] = v
+		}
+		return vals, nulls, hasNulls, nil
+	case EncRaw:
+		if len(ci.data) != ci.rows*8 {
+			return nil, nil, false, ErrCorruptStream
+		}
+		sub := ci.data[rowStart*8 : (rowStart+rowCount)*8]
+		for i := range rowCount {
+			vals[i] = int64(binary.LittleEndian.Uint64(sub[i*8 : i*8+8]))
+		}
+		return vals, nulls, hasNulls, nil
+	case EncDoD:
+		if ci.allNull {
+			clear(vals)
+			return vals, nulls, hasNulls, nil
+		}
+		if err := decodeDoDRange(ci.rows, rowStart, rowCount, ci.nullData, ci.hasNulls, ci.data, vals); err != nil {
+			return nil, nil, false, err
+		}
+		return vals, nulls, hasNulls, nil
+	case EncDeltaFOR:
+		if len(ci.data) >= 10 && ci.data[0] == 0 && (rowStart&7) == 0 {
+			bw := int(ci.data[1])
+			if bw > 64 {
+				return nil, nil, false, ErrCorruptStream
+			}
+			base := int64(binary.LittleEndian.Uint64(ci.data[2:10]))
+			packed := ci.data[10:]
+			if len(packed) != packedByteLen(ci.rows, bw) {
+				return nil, nil, false, ErrCorruptStream
+			}
+			byteOff := (rowStart * bw) >> 3
+			subLen := packedByteLen(rowCount, bw)
+			unpackFORInt64(vals, packed[byteOff:byteOff+subLen], base, bw)
+			return vals, nulls, hasNulls, nil
+		}
+	}
+	// Fallback for EncDict, EncRLE, EncLZ4, DeltaFOR mode 1, or unaligned FOR start.
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	data := ci.data
+	enc := ci.enc
+	if enc == EncLZ4 {
+		var derr error
+		data, derr = sc.wideBatch.decompressColumn(data)
+		if derr != nil {
+			return nil, nil, false, derr
+		}
+		enc = EncRaw
+	}
+	full := &sc.wideCol
+	full.Reset()
+	full.Type, full.Rows = TypeInt64, ci.rows
+	if err := sc.wideBatch.decodeInt64Column(full, enc, ci.rows, data); err != nil {
+		return nil, nil, false, err
+	}
+	copy(vals, full.I64[rowStart:rowStart+rowCount])
+	return vals, nulls, hasNulls, nil
+}
+
 // NumCols returns the number of columns in the verified stripe.
 func (vs *VerifiedStripe) NumCols() int { return len(vs.cols) }
 
