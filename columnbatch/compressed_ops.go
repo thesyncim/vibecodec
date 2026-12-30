@@ -257,6 +257,121 @@ func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
 	return nil
 }
 
+// Rows returns the row count of the verified stripe.
+func (vs *VerifiedStripe) Rows() int { return vs.rows }
+
+// ColType returns the ColType of column colIdx (or 0 if out of range).
+func (vs *VerifiedStripe) ColType(colIdx int) ColType {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return 0
+	}
+	return vs.cols[colIdx].colType
+}
+
+// RawFORView borrows the validated, zero-copy payload of a Frame-of-Reference
+// (EncDeltaFOR sub-mode 0) TypeInt64 column inside a VerifiedStripe.
+type RawFORView struct {
+	Rows     int
+	Base     int64
+	BitWidth uint8
+	Packed   []byte
+	HasNulls bool
+	AllNull  bool
+	NullData []byte
+}
+
+// RawALPView borrows the validated, zero-copy payload of a Frame-of-Reference
+// Adaptive Lossless Floating-Point (EncALP mode 0) TypeFloat64 column inside a
+// VerifiedStripe.
+type RawALPView struct {
+	Rows     int
+	Exp      uint8
+	Fac      uint8
+	Scale    float64
+	Base     int64
+	BitWidth uint8
+	Packed   []byte
+	ExcCount int
+	HasNulls bool
+	AllNull  bool
+	NullData []byte
+}
+
+// RawFORCol returns a zero-copy RawFORView for column colIdx when it is a
+// non-all-null TypeInt64 column encoded with EncDeltaFOR sub-mode 0 (pure FOR).
+func (vs *VerifiedStripe) RawFORCol(colIdx int) (RawFORView, bool) {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return RawFORView{}, false
+	}
+	ci := &vs.cols[colIdx]
+	if ci.colType != TypeInt64 || ci.enc != EncDeltaFOR || ci.allNull || len(ci.data) < 10 {
+		return RawFORView{}, false
+	}
+	if ci.data[0] != 0 { // mode 0 = FOR (mode 1 = DeltaFOR)
+		return RawFORView{}, false
+	}
+	bw := ci.data[1]
+	if bw > 64 {
+		return RawFORView{}, false
+	}
+	packed := ci.data[10:]
+	if len(packed) != packedByteLen(ci.rows, int(bw)) {
+		return RawFORView{}, false
+	}
+	return RawFORView{
+		Rows:     ci.rows,
+		Base:     int64(binary.LittleEndian.Uint64(ci.data[2:10])),
+		BitWidth: bw,
+		Packed:   packed,
+		HasNulls: ci.hasNulls,
+		AllNull:  ci.allNull,
+		NullData: ci.nullData,
+	}, true
+}
+
+// RawALPCol returns a zero-copy RawALPView for column colIdx when it is a
+// non-all-null TypeFloat64 column encoded with EncALP mode 0 (FOR mantissas).
+func (vs *VerifiedStripe) RawALPCol(colIdx int) (RawALPView, bool) {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return RawALPView{}, false
+	}
+	ci := &vs.cols[colIdx]
+	if ci.colType != TypeFloat64 || ci.enc != EncALP || ci.allNull {
+		return RawALPView{}, false
+	}
+	m, err := parseALPMeta(ci.data, ci.rows)
+	if err != nil || m.mode != 0 || m.bw > 64 {
+		return RawALPView{}, false
+	}
+	return RawALPView{
+		Rows:     ci.rows,
+		Exp:      m.exp,
+		Fac:      m.fac,
+		Scale:    alpPow10[m.fac] / alpPow10[m.exp],
+		Base:     m.minM,
+		BitWidth: uint8(m.bw),
+		Packed:   m.packed,
+		ExcCount: m.excCount,
+		HasNulls: ci.hasNulls,
+		AllNull:  ci.allNull,
+		NullData: ci.nullData,
+	}, true
+}
+
+// DecodeNullWordsInto decodes little-endian 64-bit NULL bitmap words from
+// nullData into dst (reusing capacity for 0 allocs warm) and returns the slice.
+func DecodeNullWordsInto(dst []uint64, nullData []byte, rows int) []uint64 {
+	words := NullWords(rows)
+	if words == 0 || len(nullData) < words*8 {
+		return dst[:0]
+	}
+	dst = growScratch(dst, words)
+	for i := range words {
+		dst[i] = binary.LittleEndian.Uint64(nullData[i*8 : i*8+8])
+	}
+	return dst
+}
+
 // NumCols returns the number of columns in the verified stripe.
 func (vs *VerifiedStripe) NumCols() int { return len(vs.cols) }
 
