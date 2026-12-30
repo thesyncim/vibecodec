@@ -538,9 +538,11 @@ func (sc *XCR1Scratch) tryBestFDIntResidual(ci, rows int, vals []int64, yNulls [
 		modal, flag := sc.modalRawBuf, byte(0)
 		// trialBuf holds the residuals until both streams are appended.
 		if len(modal) > 32 {
-			if mc, _, err := rans.EncodeRANSInto(sc.codeBuf[:0], modal, &sc.rans); err == nil && len(mc) < len(modal) {
+			if mc, _, err := rans.EncodeRANSInto(sc.codeBuf[:0], modal, &sc.rans); err == nil {
 				sc.codeBuf = mc
-				modal, flag = mc, xcrStreamRANS
+				if len(mc) < len(modal) {
+					modal, flag = mc, xcrStreamRANS
+				}
 			}
 		}
 		sc.resBuf = appendXCR1Block(append(sc.resBuf[:0], flag), modal)
