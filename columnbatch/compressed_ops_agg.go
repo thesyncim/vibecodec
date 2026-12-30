@@ -2,8 +2,304 @@ package columnbatch
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 )
+
+// checkedAddInt64 returns (a+b, true) when the signed sum fits in int64.
+func checkedAddInt64(a, b int64) (int64, bool) {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		return 0, false
+	}
+	return sum, true
+}
+
+// checkedMulAddInt64 computes sum + val*weight with exact signed 128-bit
+// intermediate arithmetic and returns (result, true) iff it fits in int64.
+func checkedMulAddInt64(sum, val int64, weight uint64) (int64, bool) {
+	if weight == 0 || val == 0 {
+		return sum, true
+	}
+	if val > 0 {
+		hi, lo := bits.Mul64(uint64(val), weight)
+		if hi != 0 || lo > math.MaxInt64 {
+			if hi == 0 && sum < 0 {
+				// Negative sum might pull a slightly > MaxInt64 product back in range.
+				rem := lo - uint64(-sum)
+				if rem <= math.MaxInt64 {
+					return int64(rem), true
+				}
+			}
+			return 0, false
+		}
+		return checkedAddInt64(sum, int64(lo))
+	}
+	// val < 0; absVal fits in uint64 even for math.MinInt64.
+	absVal := uint64(-val)
+	hi, lo := bits.Mul64(absVal, weight)
+	if hi != 0 {
+		return 0, false
+	}
+	const minAbs = uint64(1) << 63
+	if lo > minAbs {
+		if sum > 0 {
+			diff := lo - uint64(sum)
+			if diff <= minAbs {
+				return -int64(diff), true
+			}
+		}
+		return 0, false
+	}
+	if lo == minAbs {
+		if sum < 0 {
+			return 0, false
+		}
+		if sum == 0 {
+			return math.MinInt64, true
+		}
+		return int64(uint64(sum) - lo), true
+	}
+	return checkedAddInt64(sum, -int64(lo))
+}
+
+func checkedAddFloat64(a, b float64) (float64, bool) {
+	sum := a + b
+	if math.IsInf(sum, 0) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
+		return 0, false
+	}
+	return sum, true
+}
+
+// EncodedInt64AggResult holds exact single-stripe COUNT/SUM/MIN/MAX computed
+// directly over an encoded TypeInt64 or TypeDecimal column.
+type EncodedInt64AggResult struct {
+	Count    uint64
+	Sum      int64
+	Min      int64
+	Max      int64
+	HasValue bool
+	Overflow bool
+	Unpacked uint64 // numeric values unpacked (1 for Const, runs for RLE, touched dict entries for Dict, rows for FOR)
+}
+
+func (r *EncodedInt64AggResult) addVal(v int64, cnt uint64, wantSum bool) {
+	if cnt == 0 {
+		return
+	}
+	if !r.HasValue {
+		r.Min, r.Max, r.HasValue = v, v, true
+	} else {
+		if v < r.Min {
+			r.Min = v
+		}
+		if v > r.Max {
+			r.Max = v
+		}
+	}
+	r.Count += cnt
+	if wantSum && !r.Overflow {
+		next, ok := checkedMulAddInt64(r.Sum, v, cnt)
+		if !ok {
+			r.Overflow = true
+		} else {
+			r.Sum = next
+		}
+	}
+}
+
+// AggEncodedInt64 computes COUNT, MIN, MAX, and (when wantSum) checked SUM
+// directly on EncConst (O(1)), EncRLE (O(runs)), EncDict (O(touched dict
+// entries)), or EncFOR (sparse gather or SIMD UnpackFORInt64) inside an
+// already-verified stripe with zero heap allocations warm.
+//
+// Returns (res, false, nil) for encodings that require fallback decoding.
+func (vs *VerifiedStripe) AggEncodedInt64(
+	colIdx int,
+	sel []uint32,
+	hasSel bool,
+	wantSum bool,
+	sc *CompressedOpScratch,
+) (res EncodedInt64AggResult, ok bool, err error) {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return res, false, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	ci := &vs.cols[colIdx]
+	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
+		return res, false, nil
+	}
+	if ci.rows == 0 || ci.allNull || (hasSel && len(sel) == 0) {
+		return res, true, nil
+	}
+	switch ci.enc {
+	case EncConst:
+		if len(ci.data) != 8 {
+			return res, false, ErrCorruptStream
+		}
+		v := int64(binary.LittleEndian.Uint64(ci.data))
+		var cnt uint64
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= ci.rows {
+					return res, false, ErrBoundsExceeded
+				}
+				if !ci.isNull(pr) {
+					cnt++
+				}
+			}
+		} else {
+			cnt = ci.nonNullInRange(0, ci.rows)
+		}
+		if cnt > 0 {
+			res.addVal(v, cnt, wantSum)
+			res.Unpacked = 1
+		}
+		return res, true, nil
+
+	case EncRLE:
+		runs := numericRunCount(ci.data, ci.rows)
+		if runs == 0 {
+			return res, false, ErrCorruptStream
+		}
+		row, off, si := 0, 4, 0
+		for range runs {
+			runLen := int(binary.LittleEndian.Uint16(ci.data[off : off+2]))
+			v := int64(binary.LittleEndian.Uint64(ci.data[off+2 : off+10]))
+			off += 10
+			if runLen == 0 || row+runLen > ci.rows {
+				return res, false, ErrCorruptStream
+			}
+			runEnd := row + runLen
+			var cnt uint64
+			if hasSel {
+				for si < len(sel) && int(sel[si]) < runEnd {
+					if !ci.isNull(int(sel[si])) {
+						cnt++
+					}
+					si++
+				}
+			} else {
+				cnt = ci.nonNullInRange(row, runEnd)
+			}
+			res.addVal(v, cnt, wantSum)
+			row = runEnd
+		}
+		if row != ci.rows {
+			return res, false, ErrCorruptStream
+		}
+		if hasSel && si < len(sel) {
+			return res, false, ErrBoundsExceeded
+		}
+		res.Unpacked = uint64(runs)
+		return res, true, nil
+
+	case EncDict:
+		fv := DictFreqView{
+			Counts:  sc.grpCounts,
+			Touched: sc.joinCursor[:0],
+		}
+		okD, errD := vs.AccumulateDictCodeFreq(colIdx, sel, hasSel, &fv, sc)
+		sc.grpCounts = fv.Counts
+		sc.joinCursor = fv.Touched
+		if errD != nil || !okD {
+			return res, false, errD
+		}
+		for _, code := range fv.Touched {
+			res.addVal(fv.Int64At(code), fv.Counts[code], wantSum)
+		}
+		res.Unpacked = uint64(len(fv.Touched))
+		return res, true, nil
+
+	case EncDeltaFOR:
+		fv, fok := vs.RawFORCol(colIdx)
+		if !fok {
+			return res, false, nil
+		}
+		if hasSel && len(sel)*4 <= ci.rows {
+			var unpacked uint64
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= ci.rows {
+					return res, false, ErrBoundsExceeded
+				}
+				if ci.isNull(pr) {
+					continue
+				}
+				v := fv.Base + int64(unpackBitWidthAt(fv.Packed, pr, int(fv.BitWidth)))
+				unpacked++
+				res.addVal(v, 1, wantSum)
+			}
+			res.Unpacked = unpacked
+			return res, true, nil
+		}
+		vals := sc.ensureI64(ci.rows)
+		UnpackFORInt64(vals, fv.Packed, fv.Base, int(fv.BitWidth))
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= ci.rows {
+					return res, false, ErrBoundsExceeded
+				}
+				if !ci.isNull(pr) {
+					res.addVal(vals[pr], 1, wantSum)
+				}
+			}
+		} else if !ci.hasNulls {
+			mn, mx := vals[0], vals[0]
+			var sum int64
+			overflow := false
+			for _, v := range vals {
+				if v < mn {
+					mn = v
+				}
+				if v > mx {
+					mx = v
+				}
+				if wantSum && !overflow {
+					next, okAdd := checkedAddInt64(sum, v)
+					if !okAdd {
+						overflow = true
+					} else {
+						sum = next
+					}
+				}
+			}
+			res = EncodedInt64AggResult{
+				Count:    uint64(ci.rows),
+				Sum:      sum,
+				Min:      mn,
+				Max:      mx,
+				HasValue: true,
+				Overflow: overflow,
+			}
+		} else {
+			pos := 0
+			for pos < ci.rows {
+				w := pos >> 6
+				take := min(ci.rows-pos, 64)
+				valid := ^binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
+				if take < 64 {
+					valid &= (uint64(1) << uint(take)) - 1
+				}
+				for valid != 0 {
+					bit := bits.TrailingZeros64(valid)
+					res.addVal(vals[pos+bit], 1, wantSum)
+					valid &= valid - 1
+				}
+				pos += take
+			}
+		}
+		res.Unpacked = uint64(ci.rows)
+		return res, true, nil
+
+	default:
+		return res, false, nil
+	}
+}
 
 // TimeBucketCount holds an aggregated count for a floor-divided time bucket.
 type TimeBucketCount struct {
@@ -282,6 +578,349 @@ type DictGroupAgg struct {
 	FloatVal float64
 }
 
+func rawFORFromColInfo(ci *stripeColInfo) (RawFORView, bool) {
+	if ci.colType != TypeInt64 || ci.enc != EncDeltaFOR || ci.allNull || len(ci.data) < 10 || ci.data[0] != 0 {
+		return RawFORView{}, false
+	}
+	bw := ci.data[1]
+	if bw > 64 {
+		return RawFORView{}, false
+	}
+	packed := ci.data[10:]
+	if len(packed) != packedByteLen(ci.rows, int(bw)) {
+		return RawFORView{}, false
+	}
+	return RawFORView{
+		Rows:     ci.rows,
+		Base:     int64(binary.LittleEndian.Uint64(ci.data[2:10])),
+		BitWidth: bw,
+		Packed:   packed,
+		HasNulls: ci.hasNulls,
+		AllNull:  ci.allNull,
+		NullData: ci.nullData,
+	}, true
+}
+
+func aggEncodedInt64Col(
+	ci *stripeColInfo,
+	sel []uint32,
+	hasSel bool,
+	wantSum bool,
+	sc *CompressedOpScratch,
+) (res EncodedInt64AggResult, ok bool, err error) {
+	var single [1]stripeColInfo
+	single[0] = *ci
+	vs := VerifiedStripe{cols: single[:]}
+	return vs.AggEncodedInt64(0, sel, hasSel, wantSum, sc)
+}
+
+func groupByEncodedDictCols(
+	gci *stripeColInfo,
+	aci *stripeColInfo,
+	aggOp DictAggOp,
+	sel []uint32,
+	hasSel bool,
+	dst []DictGroupAgg,
+	sc *CompressedOpScratch,
+) (out []DictGroupAgg, groupView DictLikeView, nullGroup DictGroupAgg, hasNullGroup, overflow, ok bool, err error) {
+	dst = dst[:0]
+	if aggOp > DictAggMaxFloat64 {
+		return dst, groupView, nullGroup, false, false, false, ErrInvalidBatch
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	if gci.colType != TypeBytes && gci.colType != TypeInt64 && gci.colType != TypeDecimal {
+		return dst, groupView, nullGroup, false, false, false, nil
+	}
+	if gci.enc != EncDict && gci.enc != EncConst && !(gci.enc == EncRLE && gci.colType == TypeBytes) {
+		return dst, groupView, nullGroup, false, false, false, nil
+	}
+	if gci.rows == 0 || (hasSel && len(sel) == 0) {
+		return dst, groupView, nullGroup, false, false, true, nil
+	}
+	if aci != nil {
+		switch aggOp {
+		case DictAggSumInt64, DictAggMinInt64, DictAggMaxInt64:
+			if aci.colType != TypeInt64 && aci.colType != TypeDecimal {
+				return dst, groupView, nullGroup, false, false, false, nil
+			}
+		case DictAggSumFloat64, DictAggMinFloat64, DictAggMaxFloat64:
+			if aci.colType != TypeFloat64 {
+				return dst, groupView, nullGroup, false, false, false, nil
+			}
+		}
+		if aci.allNull {
+			return dst, groupView, nullGroup, false, false, true, nil
+		}
+	}
+
+	// Special case: all-null group key — every surviving non-null measure row goes into nullGroup.
+	if gci.allNull {
+		if aggOp == DictAggCount {
+			var cnt uint64
+			if hasSel {
+				for _, prU32 := range sel {
+					pr := int(prU32)
+					if pr >= gci.rows {
+						return dst, groupView, nullGroup, false, false, false, ErrBoundsExceeded
+					}
+					if aci == nil || !aci.isNull(pr) {
+						cnt++
+					}
+				}
+			} else if aci == nil {
+				cnt = uint64(gci.rows)
+			} else {
+				cnt = aci.nonNullInRange(0, aci.rows)
+			}
+			if cnt > 0 {
+				return dst, groupView, DictGroupAgg{Count: cnt}, true, false, true, nil
+			}
+			return dst, groupView, nullGroup, false, false, true, nil
+		}
+		if aggOp >= DictAggSumInt64 && aggOp <= DictAggMaxInt64 {
+			ar, okA, errA := aggEncodedInt64Col(aci, sel, hasSel, aggOp == DictAggSumInt64, sc)
+			if errA != nil {
+				return dst, groupView, nullGroup, false, false, false, errA
+			}
+			if okA {
+				if ar.Overflow {
+					return dst, groupView, nullGroup, false, true, false, nil
+				}
+				if ar.Count == 0 {
+					return dst, groupView, nullGroup, false, false, true, nil
+				}
+				val := ar.Sum
+				switch aggOp {
+				case DictAggMinInt64:
+					val = ar.Min
+				case DictAggMaxInt64:
+					val = ar.Max
+				}
+				return dst, groupView, DictGroupAgg{Count: ar.Count, IntVal: val}, true, false, true, nil
+			}
+		}
+	}
+
+	dictCount := 1
+	var dv dictLikeView
+	var codes []uint32
+	if gci.enc != EncConst {
+		var offs []uint32
+		var okD bool
+		dv, offs, okD, err = gci.parseDictLikeMeta(sc.dictOffs)
+		sc.dictOffs = offs
+		if err != nil || !okD {
+			return dst, groupView, nullGroup, false, false, false, err
+		}
+		dictCount = dv.dictCount
+		groupView = DictLikeView{dv: dv, ColType: gci.colType, Scale: gci.scale, Rows: gci.rows}
+		if gci.enc == EncDict {
+			bw, packed := dv.dictPacked()
+			if !hasSel || len(sel)*4 > gci.rows {
+				codes = sc.ensureU32(gci.rows)
+				unpackUint32(codes, packed, bw)
+			}
+		}
+	} else {
+		dv.enc = EncConst
+		dv.colType = gci.colType
+		dv.dictCount = 1
+		if gci.colType == TypeBytes {
+			dv.constBytes = gci.data
+		} else {
+			if len(gci.data) != 8 {
+				return dst, groupView, nullGroup, false, false, false, ErrCorruptStream
+			}
+			dv.constI64 = int64(binary.LittleEndian.Uint64(gci.data))
+		}
+		groupView = DictLikeView{dv: dv, ColType: gci.colType, Scale: gci.scale, Rows: gci.rows}
+	}
+
+	sc.grpCounts = growScratch(sc.grpCounts, dictCount)
+	clear(sc.grpCounts)
+	groups := dictGroups{key: gci, codes: codes, runs: dv.rleData, counts: sc.grpCounts}
+	constInt := aci != nil && aci.enc == EncConst && !aci.hasNulls &&
+		aggOp >= DictAggSumInt64 && aggOp <= DictAggMaxInt64
+	if aggOp == DictAggCount || constInt {
+		var constVal int64
+		if constInt {
+			if len(aci.data) != 8 {
+				return dst, groupView, nullGroup, false, false, false, ErrCorruptStream
+			}
+			constVal = int64(binary.LittleEndian.Uint64(aci.data))
+		}
+		var nullCnt uint64
+		if err = groups.countSelected(aci, &dv, hasSel, sel, &nullCnt); err != nil {
+			return dst, groupView, nullGroup, false, false, false, err
+		}
+		if nullCnt > 0 {
+			val := constVal
+			if aggOp == DictAggSumInt64 {
+				var okM bool
+				if val, okM = checkedMulAddInt64(0, constVal, nullCnt); !okM {
+					return dst, groupView, nullGroup, false, true, false, nil
+				}
+			}
+			nullGroup = DictGroupAgg{Count: nullCnt, IntVal: val}
+			hasNullGroup = true
+		}
+		for d, count := range groups.counts {
+			if count == 0 {
+				continue
+			}
+			value := constVal
+			if aggOp == DictAggSumInt64 {
+				var okM bool
+				if value, okM = checkedMulAddInt64(0, constVal, count); !okM {
+					return dst, groupView, nullGroup, false, true, false, nil
+				}
+			}
+			dst = append(dst, DictGroupAgg{Code: uint32(d), Count: count, IntVal: value})
+		}
+		return dst, groupView, nullGroup, hasNullGroup, false, true, nil
+	}
+
+	if aci.colType == TypeFloat64 {
+		vals := sc.ensureF64(aci.rows)
+		ac := Column{Type: aci.colType, Rows: aci.rows, F64: vals}
+		if err = sc.wideBatch.decodeFloat64Column(&ac, aci.enc, aci.rows, aci.data); err != nil {
+			return dst, groupView, nullGroup, false, false, false, err
+		}
+		sc.grpF64 = growScratch(sc.grpF64, dictCount)
+		acc := dictAccumulator[float64]{values: ac.F64, results: sc.grpF64, op: aggOp}
+		if err = acc.aggregateSelected(&groups, aci, &dv, hasSel, sel, &nullGroup, &hasNullGroup, &overflow); err != nil {
+			return dst, groupView, nullGroup, false, false, false, err
+		}
+		if overflow {
+			return dst, groupView, nullGroup, false, true, false, nil
+		}
+		for d, count := range groups.counts {
+			if count != 0 {
+				dst = append(dst, DictGroupAgg{Code: uint32(d), Count: count, FloatVal: sc.grpF64[d]})
+			}
+		}
+		return dst, groupView, nullGroup, hasNullGroup, false, true, nil
+	}
+
+	// Int64 / Decimal measure.
+	var vals []int64
+	var forView RawFORView
+	sparseFOR := false
+	if aci.enc == EncDeltaFOR && hasSel && len(sel)*4 <= aci.rows {
+		forView, sparseFOR = rawFORFromColInfo(aci)
+	}
+	if !sparseFOR {
+		vals = sc.ensureI64(aci.rows)
+		ac := Column{Type: aci.colType, Rows: aci.rows, I64: vals}
+		if err = sc.wideBatch.decodeInt64Column(&ac, aci.enc, aci.rows, aci.data); err != nil {
+			return dst, groupView, nullGroup, false, false, false, err
+		}
+		vals = ac.I64
+	}
+	sc.grpI64 = growScratch(sc.grpI64, dictCount)
+	if sparseFOR {
+		bw, packed := dv.dictPacked()
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= gci.rows {
+				return dst, groupView, nullGroup, false, false, false, ErrBoundsExceeded
+			}
+			if aci.isNull(pr) {
+				continue
+			}
+			v := forView.Base + int64(unpackBitWidthAt(forView.Packed, pr, int(forView.BitWidth)))
+			if gci.isNull(pr) {
+				var okC bool
+				nullGroup.IntVal, okC = combineInt64Agg(aggOp, nullGroup.IntVal, v, nullGroup.Count)
+				if !okC {
+					return dst, groupView, nullGroup, false, true, false, nil
+				}
+				nullGroup.Count++
+				hasNullGroup = true
+				continue
+			}
+			var code uint32
+			if gci.enc == EncDict {
+				if len(codes) > 0 {
+					code = codes[pr]
+				} else {
+					code = uint32(unpackBitWidthAt(packed, pr, bw))
+				}
+			} else if gci.enc == EncRLE {
+				row := 0
+				found := false
+				for off := 0; off < len(groups.runs); off += 4 {
+					end, rc, rerr := groups.runAt(off, row)
+					if rerr != nil {
+						return dst, groupView, nullGroup, false, false, false, rerr
+					}
+					if pr < end {
+						code = rc
+						found = true
+						break
+					}
+					row = end
+				}
+				if !found {
+					return dst, groupView, nullGroup, false, false, false, ErrCorruptStream
+				}
+			}
+			if code >= uint32(len(groups.counts)) {
+				return dst, groupView, nullGroup, false, false, false, ErrCorruptStream
+			}
+			var okC bool
+			sc.grpI64[code], okC = combineInt64Agg(aggOp, sc.grpI64[code], v, groups.counts[code])
+			if !okC {
+				return dst, groupView, nullGroup, false, true, false, nil
+			}
+			groups.counts[code]++
+		}
+	} else {
+		acc := dictAccumulator[int64]{values: vals, results: sc.grpI64, op: aggOp}
+		if err = acc.aggregateSelected(&groups, aci, &dv, hasSel, sel, &nullGroup, &hasNullGroup, &overflow); err != nil {
+			return dst, groupView, nullGroup, false, false, false, err
+		}
+		if overflow {
+			return dst, groupView, nullGroup, false, true, false, nil
+		}
+	}
+	for d, count := range groups.counts {
+		if count != 0 {
+			dst = append(dst, DictGroupAgg{Code: uint32(d), Count: count, IntVal: sc.grpI64[d]})
+		}
+	}
+	return dst, groupView, nullGroup, hasNullGroup, false, true, nil
+}
+
+// GroupByEncodedDict performs COUNT/SUM/MIN/MAX directly indexed by EncDict
+// integer code, EncRLE runs (O(runs) for COUNT), or EncConst (O(1)) without
+// decoding group-key strings. Returns (out, groupView, nullGroup, hasNullGroup,
+// overflow, ok, err). When hasNullGroup is true, nullGroup holds the aggregate
+// over selected rows whose group key is NULL.
+func (vs *VerifiedStripe) GroupByEncodedDict(
+	groupCol int,
+	aggCol int,
+	aggOp DictAggOp,
+	sel []uint32,
+	hasSel bool,
+	dst []DictGroupAgg,
+	sc *CompressedOpScratch,
+) (out []DictGroupAgg, groupView DictLikeView, nullGroup DictGroupAgg, hasNullGroup, overflow, ok bool, err error) {
+	if groupCol < 0 || groupCol >= len(vs.cols) {
+		return dst[:0], groupView, nullGroup, false, false, false, ErrBoundsExceeded
+	}
+	var aci *stripeColInfo
+	if aggOp != DictAggCount || aggCol >= 0 {
+		if aggCol < 0 || aggCol >= len(vs.cols) {
+			return dst[:0], groupView, nullGroup, false, false, false, ErrBoundsExceeded
+		}
+		aci = &vs.cols[aggCol]
+	}
+	return groupByEncodedDictCols(&vs.cols[groupCol], aci, aggOp, sel, hasSel, dst, sc)
+}
+
 // GroupByEncodedDict performs COUNT/SUM/MIN/MAX directly indexed by EncDict
 // integer code, EncRLE runs (O(runs) for COUNT!), or EncConst (O(1)!) without
 // decoding group-key strings.
@@ -293,132 +932,68 @@ func GroupByEncodedDict(
 	dst []DictGroupAgg,
 	sc *CompressedOpScratch,
 ) ([]DictGroupAgg, bool, error) {
-	dst = dst[:0]
 	gci, err := locateStripeCol(stripe, groupCol)
 	if err != nil {
-		return dst, false, err
+		return dst[:0], false, err
 	}
-	if gci.colType != TypeBytes && gci.colType != TypeInt64 && gci.colType != TypeDecimal {
-		return dst, false, nil
-	}
-	if gci.enc != EncDict && gci.enc != EncConst && !(gci.enc == EncRLE && gci.colType == TypeBytes) {
-		return dst, false, nil
-	}
-	if gci.rows == 0 || gci.allNull {
-		return dst, true, nil
-	}
-	if sc == nil {
-		sc = &CompressedOpScratch{}
-	}
-
-	// A constant key always maps to code zero. Other encodings share the
-	// same dictionary and run metadata as the compressed join operators.
-	groups := dictGroups{key: &gci}
-	dictCount := 1
-	if gci.enc != EncConst {
-		view, offs, ok, err := gci.parseDictLikeMeta(sc.dictOffs)
-		sc.dictOffs = offs
-		if err != nil || !ok {
-			return dst, false, err
-		}
-		dictCount = view.dictCount
-		if gci.enc == EncDict {
-			bw, packed := view.dictPacked()
-			groups.codes = sc.ensureU32(gci.rows)
-			unpackUint32(groups.codes, packed, bw)
-		} else {
-			groups.runs = view.rleData
-		}
-	}
-
-	sc.grpCounts = growScratch(sc.grpCounts, dictCount)
-	clear(sc.grpCounts)
-	groups.counts = sc.grpCounts
+	var aciPtr *stripeColInfo
 	var aci stripeColInfo
-	if aggOp > DictAggMaxFloat64 {
-		return dst, false, ErrInvalidBatch
-	}
 	if aggOp != DictAggCount || aggCol >= 0 {
 		aci, err = locateStripeCol(stripe, aggCol)
 		if err != nil {
-			return dst, false, err
+			return dst[:0], false, err
 		}
+		aciPtr = &aci
 	}
-	switch aggOp {
-	case DictAggSumInt64, DictAggMinInt64, DictAggMaxInt64:
-		if aci.colType != TypeInt64 && aci.colType != TypeDecimal {
-			return dst, false, nil
-		}
-	case DictAggSumFloat64, DictAggMinFloat64, DictAggMaxFloat64:
-		if aci.colType != TypeFloat64 {
-			return dst, false, nil
-		}
+	out, _, _, _, overflow, ok, err := groupByEncodedDictCols(&gci, aciPtr, aggOp, nil, false, dst, sc)
+	if err != nil || !ok || overflow {
+		return out[:0], false, err
 	}
-	if aci.allNull {
-		return dst, true, nil
-	}
+	return out, true, nil
+}
 
-	// For a constant integer, counts alone determine every aggregate.
-	// Keep the constant and RLE paths independent of the number of rows.
-	constInt := aci.enc == EncConst && !aci.hasNulls && gci.enc != EncDict &&
-		aggOp >= DictAggSumInt64 && aggOp <= DictAggMaxInt64
-	if aggOp == DictAggCount || constInt {
-		var v int64
-		if constInt {
-			if len(aci.data) != 8 {
-				return dst, false, ErrCorruptStream
-			}
-			v = int64(binary.LittleEndian.Uint64(aci.data))
-		}
-		if err := groups.count(&aci); err != nil {
-			return dst, false, err
-		}
-		for d, count := range groups.counts {
-			if count == 0 {
-				continue
-			}
-			value := v
-			if aggOp == DictAggSumInt64 {
-				value *= int64(count)
-			}
-			dst = append(dst, DictGroupAgg{Code: uint32(d), Count: count, IntVal: value})
-		}
-		return dst, true, nil
+func combineInt64Agg(op DictAggOp, prev, v int64, count uint64) (int64, bool) {
+	if count == 0 {
+		return v, true
 	}
+	switch op {
+	case DictAggSumInt64:
+		return checkedAddInt64(prev, v)
+	case DictAggMinInt64:
+		if v < prev {
+			return v, true
+		}
+		return prev, true
+	case DictAggMaxInt64:
+		if v > prev {
+			return v, true
+		}
+		return prev, true
+	default:
+		return prev, true
+	}
+}
 
-	ac := Column{Type: aci.colType, Rows: aci.rows}
-	if aci.colType == TypeFloat64 {
-		ac.F64 = sc.ensureF64(aci.rows)
-		if err := sc.wideBatch.decodeFloat64Column(&ac, aci.enc, aci.rows, aci.data); err != nil {
-			return dst, false, err
-		}
-		sc.grpF64 = growScratch(sc.grpF64, dictCount)
-		acc := dictAccumulator[float64]{values: ac.F64, results: sc.grpF64, op: aggOp}
-		if err := acc.aggregate(&groups, &aci); err != nil {
-			return dst, false, err
-		}
-		for d, count := range groups.counts {
-			if count != 0 {
-				dst = append(dst, DictGroupAgg{Code: uint32(d), Count: count, FloatVal: sc.grpF64[d]})
-			}
-		}
-	} else {
-		ac.I64 = sc.ensureI64(aci.rows)
-		if err := sc.wideBatch.decodeInt64Column(&ac, aci.enc, aci.rows, aci.data); err != nil {
-			return dst, false, err
-		}
-		sc.grpI64 = growScratch(sc.grpI64, dictCount)
-		acc := dictAccumulator[int64]{values: ac.I64, results: sc.grpI64, op: aggOp}
-		if err := acc.aggregate(&groups, &aci); err != nil {
-			return dst, false, err
-		}
-		for d, count := range groups.counts {
-			if count != 0 {
-				dst = append(dst, DictGroupAgg{Code: uint32(d), Count: count, IntVal: sc.grpI64[d]})
-			}
-		}
+func combineFloat64Agg(op DictAggOp, prev, v float64, count uint64) (float64, bool) {
+	if count == 0 {
+		return v, true
 	}
-	return dst, true, nil
+	switch op {
+	case DictAggSumFloat64:
+		return checkedAddFloat64(prev, v)
+	case DictAggMinFloat64:
+		if v < prev {
+			return v, true
+		}
+		return prev, true
+	case DictAggMaxFloat64:
+		if v > prev {
+			return v, true
+		}
+		return prev, true
+	default:
+		return prev, true
+	}
 }
 
 type dictGroups struct {
@@ -428,40 +1003,125 @@ type dictGroups struct {
 	counts []uint64
 }
 
-func (g *dictGroups) count(values *stripeColInfo) error {
+func (g *dictGroups) countSelected(values *stripeColInfo, dv *dictLikeView, hasSel bool, sel []uint32, nullCnt *uint64) error {
 	key := g.key
-	countRange := func(start, end int) uint64 {
-		if !values.hasNulls {
-			return key.nonNullInRange(start, end)
+	isValNull := func(row int) bool {
+		return values != nil && values.isNull(row)
+	}
+	if !hasSel {
+		countRange := func(start, end int) uint64 {
+			if values == nil || !values.hasNulls {
+				return key.nonNullInRange(start, end)
+			}
+			var n uint64
+			for i := start; i < end; i++ {
+				if !key.isNull(i) && !values.isNull(i) {
+					n++
+				}
+			}
+			return n
 		}
-		var n uint64
-		for i := start; i < end; i++ {
-			if !key.isNull(i) && !values.isNull(i) {
-				n++
+		if key.hasNulls {
+			for i := range key.rows {
+				if key.isNull(i) && !isValNull(i) {
+					*nullCnt++
+				}
 			}
 		}
-		return n
+		switch key.enc {
+		case EncConst:
+			g.counts[0] = countRange(0, key.rows)
+		case EncRLE:
+			row := 0
+			for off := 0; off < len(g.runs); off += 4 {
+				end, code, err := g.runAt(off, row)
+				if err != nil {
+					return err
+				}
+				g.counts[code] += countRange(row, end)
+				row = end
+			}
+			if row != key.rows {
+				return ErrCorruptStream
+			}
+		case EncDict:
+			for i, code := range g.codes {
+				if key.isNull(i) || isValNull(i) {
+					continue
+				}
+				if code >= uint32(len(g.counts)) {
+					return ErrCorruptStream
+				}
+				g.counts[code]++
+			}
+		}
+		return nil
 	}
+
 	switch key.enc {
 	case EncConst:
-		g.counts[0] = countRange(0, key.rows)
+		var n uint64
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= key.rows {
+				return ErrBoundsExceeded
+			}
+			if isValNull(pr) {
+				continue
+			}
+			if key.isNull(pr) {
+				*nullCnt++
+				continue
+			}
+			n++
+		}
+		g.counts[0] = n
 	case EncRLE:
-		row := 0
+		row, si := 0, 0
 		for off := 0; off < len(g.runs); off += 4 {
 			end, code, err := g.runAt(off, row)
 			if err != nil {
 				return err
 			}
-			g.counts[code] += countRange(row, end)
+			for si < len(sel) && int(sel[si]) < end {
+				pr := int(sel[si])
+				si++
+				if isValNull(pr) {
+					continue
+				}
+				if key.isNull(pr) {
+					*nullCnt++
+					continue
+				}
+				g.counts[code]++
+			}
 			row = end
 		}
 		if row != key.rows {
 			return ErrCorruptStream
 		}
+		if si < len(sel) {
+			return ErrBoundsExceeded
+		}
 	case EncDict:
-		for i, code := range g.codes {
-			if key.isNull(i) || values.isNull(i) {
+		bw, packed := dv.dictPacked()
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= key.rows {
+				return ErrBoundsExceeded
+			}
+			if isValNull(pr) {
 				continue
+			}
+			if key.isNull(pr) {
+				*nullCnt++
+				continue
+			}
+			var code uint32
+			if len(g.codes) > 0 {
+				code = g.codes[pr]
+			} else {
+				code = uint32(unpackBitWidthAt(packed, pr, bw))
 			}
 			if code >= uint32(len(g.counts)) {
 				return ErrCorruptStream
@@ -487,67 +1147,173 @@ type dictAccumulator[T int64 | float64] struct {
 	op              DictAggOp
 }
 
-// Start at the first non-null value. In particular, do not replace
-// negative zero or a leading NaN with a synthetic initial value.
-func (a *dictAccumulator[T]) combine(prev, v T, count uint64) T {
-	if count == 0 {
-		return v
-	}
+func (a *dictAccumulator[T]) combineChecked(prev, v T, count uint64) (T, bool) {
 	switch a.op {
-	case DictAggSumInt64, DictAggSumFloat64:
-		return prev + v
-	case DictAggMinInt64, DictAggMinFloat64:
-		if v < prev {
-			return v
-		}
-	case DictAggMaxInt64, DictAggMaxFloat64:
-		if v > prev {
-			return v
-		}
+	case DictAggSumInt64, DictAggMinInt64, DictAggMaxInt64:
+		r, ok := combineInt64Agg(a.op, int64(prev), int64(v), count)
+		return T(r), ok
+	default:
+		r, ok := combineFloat64Agg(a.op, float64(prev), float64(v), count)
+		return T(r), ok
 	}
-	return prev
 }
 
-func (a *dictAccumulator[T]) aggregate(g *dictGroups, values *stripeColInfo) error {
+func (a *dictAccumulator[T]) addNullGroupRow(nullGroup *DictGroupAgg, hasNull *bool, v T) bool {
+	*hasNull = true
+	if a.op >= DictAggSumInt64 && a.op <= DictAggMaxInt64 {
+		next, ok := combineInt64Agg(a.op, nullGroup.IntVal, int64(v), nullGroup.Count)
+		if !ok {
+			return false
+		}
+		nullGroup.IntVal = next
+		nullGroup.Count++
+		return true
+	}
+	next, ok := combineFloat64Agg(a.op, nullGroup.FloatVal, float64(v), nullGroup.Count)
+	if !ok {
+		return false
+	}
+	nullGroup.FloatVal = next
+	nullGroup.Count++
+	return true
+}
+
+func (a *dictAccumulator[T]) aggregateSelected(
+	g *dictGroups,
+	values *stripeColInfo,
+	dv *dictLikeView,
+	hasSel bool,
+	sel []uint32,
+	nullGroup *DictGroupAgg,
+	hasNull *bool,
+	overflow *bool,
+) error {
 	vals, results := a.values, a.results
 	key := g.key
-	// Keep the accumulator local for an entire run of identical keys.
-	addRun := func(code uint32, start, end int) {
-		count, value := g.counts[code], results[code]
-		for row := start; row < end; row++ {
-			if key.isNull(row) || values.isNull(row) {
-				continue
-			}
-			value = a.combine(value, vals[row], count)
-			count++
+	addRow := func(code uint32, row int) bool {
+		if values.isNull(row) {
+			return true
 		}
-		g.counts[code], results[code] = count, value
+		if key.isNull(row) {
+			if !a.addNullGroupRow(nullGroup, hasNull, vals[row]) {
+				*overflow = true
+				return false
+			}
+			return true
+		}
+		next, ok := a.combineChecked(results[code], vals[row], g.counts[code])
+		if !ok {
+			*overflow = true
+			return false
+		}
+		results[code] = next
+		g.counts[code]++
+		return true
 	}
+
+	if !hasSel {
+		switch key.enc {
+		case EncConst:
+			for row := 0; row < key.rows; row++ {
+				if !addRow(0, row) {
+					return nil
+				}
+			}
+		case EncRLE:
+			row := 0
+			for off := 0; off < len(g.runs); off += 4 {
+				end, code, err := g.runAt(off, row)
+				if err != nil {
+					return err
+				}
+				for r := row; r < end; r++ {
+					if !addRow(code, r) {
+						return nil
+					}
+				}
+				row = end
+			}
+			if row != key.rows {
+				return ErrCorruptStream
+			}
+		case EncDict:
+			for i, code := range g.codes {
+				if code >= uint32(len(g.counts)) && !key.isNull(i) && !values.isNull(i) {
+					return ErrCorruptStream
+				}
+				if !addRow(code, i) {
+					return nil
+				}
+			}
+		}
+		return nil
+	}
+
 	switch key.enc {
 	case EncConst:
-		addRun(0, 0, key.rows)
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= key.rows {
+				return ErrBoundsExceeded
+			}
+			if !addRow(0, pr) {
+				return nil
+			}
+		}
 	case EncRLE:
-		row := 0
+		row, si := 0, 0
 		for off := 0; off < len(g.runs); off += 4 {
 			end, code, err := g.runAt(off, row)
 			if err != nil {
 				return err
 			}
-			addRun(code, row, end)
+			for si < len(sel) && int(sel[si]) < end {
+				pr := int(sel[si])
+				si++
+				if !addRow(code, pr) {
+					return nil
+				}
+			}
 			row = end
 		}
 		if row != key.rows {
 			return ErrCorruptStream
 		}
+		if si < len(sel) {
+			return ErrBoundsExceeded
+		}
 	case EncDict:
-		for i, code := range g.codes {
-			if key.isNull(i) || values.isNull(i) {
+		bw, packed := dv.dictPacked()
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= key.rows {
+				return ErrBoundsExceeded
+			}
+			if values.isNull(pr) {
 				continue
+			}
+			if key.isNull(pr) {
+				if !a.addNullGroupRow(nullGroup, hasNull, vals[pr]) {
+					*overflow = true
+					return nil
+				}
+				continue
+			}
+			var code uint32
+			if len(g.codes) > 0 {
+				code = g.codes[pr]
+			} else {
+				code = uint32(unpackBitWidthAt(packed, pr, bw))
 			}
 			if code >= uint32(len(g.counts)) {
 				return ErrCorruptStream
 			}
-			results[code] = a.combine(results[code], vals[i], g.counts[code])
+			next, ok := a.combineChecked(results[code], vals[pr], g.counts[code])
+			if !ok {
+				*overflow = true
+				return nil
+			}
+			results[code] = next
 			g.counts[code]++
 		}
 	}
