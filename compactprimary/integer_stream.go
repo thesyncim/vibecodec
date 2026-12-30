@@ -174,7 +174,7 @@ func ExactDeltaKind(v compactstream.View, packed bool) bool {
 
 func bareIntegerSpelling(data []byte, value int64, prefix, suffix []byte) bool {
 	return len(prefix) == 0 && len(suffix) == 0 &&
-		(data[0]&1 == 0 || compactstream.CompactDecimalDigits(uint64(value)) == int(data[1]))
+		(data[0]&1 == 0 || (value >= 0 && compactstream.CompactDecimalDigits(uint64(value)) == int(data[1])))
 }
 
 // IntegerStreamValue decodes one row of v as an exact canonical int64 across

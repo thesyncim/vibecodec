@@ -2,6 +2,7 @@ package compactprimary
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/compactstream"
@@ -186,5 +187,175 @@ func TestProjectionCodecHelpers(t *testing.T) {
 	keyBytes, ok := CompactProjectionKeyBytes(filled, &idx.Entries[1], kScratch[:])
 	if !ok || string(keyBytes) != "a" {
 		t.Fatalf("CompactProjectionKeyBytes got %q ok=%v", keyBytes, ok)
+	}
+}
+
+func TestProjectionPrefixFieldFixedWidthIntegerPromotion(t *testing.T) {
+	makeLinearView := func(kind uint8, flags, width uint8, start, step int64, count int, prefix, suffix string) compactstream.View {
+		var data [18]byte
+		data[0] = flags | 2 // arithmetic linear mode
+		data[1] = width
+		binary.LittleEndian.PutUint64(data[2:], uint64(start))
+		binary.LittleEndian.PutUint64(data[10:], uint64(step))
+		dictData := append([]byte(prefix), suffix...)
+		var dictDir [4]byte
+		binary.LittleEndian.PutUint16(dictDir[0:], uint16(len(prefix)))
+		binary.LittleEndian.PutUint16(dictDir[2:], uint16(len(prefix)+len(suffix)))
+		return compactstream.NewView(
+			kind, 0, count, 2,
+			dictDir[:], dictData, data[:], 0, nil,
+		)
+	}
+
+	tests := []struct {
+		name     string
+		kind     uint8
+		flags    uint8
+		width    uint8
+		start    int64
+		step     int64
+		prefix   string
+		suffix   string
+		row      int
+		wantKind ProjectionFieldKind
+		wantInt  int64
+		wantJSON string
+	}{
+		{
+			name:     "PrefixInt fixed-width bare 970 promotes to integer",
+			kind:     compactstream.KindPrefixInt,
+			flags:    1,
+			width:    3,
+			start:    968,
+			step:     1,
+			row:      2,
+			wantKind: ProjectionFieldInteger,
+			wantInt:  970,
+		},
+		{
+			name:     "RankAffine fixed-width bare 970 promotes to integer",
+			kind:     compactstream.KindRankAffine,
+			flags:    1,
+			width:    3,
+			start:    968,
+			step:     1,
+			row:      2,
+			wantKind: ProjectionFieldInteger,
+			wantInt:  970,
+		},
+		{
+			name:     "PrefixInt fixed-width bare 070 stays JSON",
+			kind:     compactstream.KindPrefixInt,
+			flags:    1,
+			width:    3,
+			start:    69,
+			step:     1,
+			row:      1,
+			wantKind: ProjectionFieldJSON,
+			wantJSON: "070",
+		},
+		{
+			name:     "RankAffine fixed-width bare 070 stays JSON",
+			kind:     compactstream.KindRankAffine,
+			flags:    1,
+			width:    3,
+			start:    69,
+			step:     1,
+			row:      1,
+			wantKind: ProjectionFieldJSON,
+			wantJSON: "070",
+		},
+		{
+			name:     "PrefixInt fixed-width bare 0 width=1 promotes to integer",
+			kind:     compactstream.KindPrefixInt,
+			flags:    1,
+			width:    1,
+			start:    0,
+			step:     1,
+			row:      0,
+			wantKind: ProjectionFieldInteger,
+			wantInt:  0,
+		},
+		{
+			name:     "PrefixInt fixed-width bare 00 width=2 stays JSON",
+			kind:     compactstream.KindPrefixInt,
+			flags:    1,
+			width:    2,
+			start:    0,
+			step:     1,
+			row:      0,
+			wantKind: ProjectionFieldJSON,
+			wantJSON: "00",
+		},
+		{
+			name:     "PrefixInt variable-width bare 970 promotes to integer",
+			kind:     compactstream.KindPrefixInt,
+			flags:    0,
+			width:    0,
+			start:    970,
+			step:     1,
+			row:      0,
+			wantKind: ProjectionFieldInteger,
+			wantInt:  970,
+		},
+		{
+			name:     "PrefixInt fixed-width with prefix stays JSON",
+			kind:     compactstream.KindPrefixInt,
+			flags:    1,
+			width:    3,
+			start:    970,
+			step:     1,
+			prefix:   "id-",
+			row:      0,
+			wantKind: ProjectionFieldJSON,
+			wantJSON: "id-970",
+		},
+	}
+
+	var state ProjectionSequentialState
+	var field ProjectionField
+	scratch := make([]byte, 0, 64)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v := makeLinearView(tc.kind, tc.flags, tc.width, tc.start, tc.step, 8, tc.prefix, tc.suffix)
+			state = ProjectionSequentialState{}
+			field = ProjectionField{}
+			out, ok := ProjectionPrefixFieldAt(&v, tc.row, scratch[:0], &field, &state)
+			if !ok {
+				t.Fatalf("ProjectionPrefixFieldAt returned ok=false")
+			}
+			if field.Kind != tc.wantKind {
+				t.Fatalf("field.Kind = %d, want %d (field=%+v)", field.Kind, tc.wantKind, field)
+			}
+			if tc.wantKind == ProjectionFieldInteger {
+				if field.Integer != tc.wantInt || len(out) != 0 {
+					t.Fatalf("field=%+v out=%q, want int %d with empty scratch", field, out, tc.wantInt)
+				}
+			} else {
+				if string(field.JSON) != tc.wantJSON {
+					t.Fatalf("field.JSON = %q, want %q", field.JSON, tc.wantJSON)
+				}
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				_, _ = ProjectionPrefixFieldAt(&v, tc.row, scratch[:0], &field, &state)
+			})
+			if allocs != 0 {
+				t.Fatalf("ProjectionPrefixFieldAt allocated %.2f allocs/op, want 0", allocs)
+			}
+		})
+	}
+
+	// Verify signed handling in bareIntegerSpelling.
+	if bareIntegerSpelling([]byte{1, 3}, -70, nil, nil) {
+		t.Fatal("fixed-width negative value must not promote as bare integer")
+	}
+	if !bareIntegerSpelling([]byte{0, 0}, -70, nil, nil) {
+		t.Fatal("variable-width bare negative value should match bare integer spelling")
+	}
+	if !bareIntegerSpelling([]byte{1, 3}, 970, nil, nil) {
+		t.Fatal("fixed-width 3-digit 970 should match bare integer spelling")
+	}
+	if bareIntegerSpelling([]byte{1, 3}, 70, nil, nil) {
+		t.Fatal("fixed-width 3-digit 70 (070) must not match bare integer spelling")
 	}
 }

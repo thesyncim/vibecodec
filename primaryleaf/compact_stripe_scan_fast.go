@@ -231,6 +231,97 @@ func (f *CompactPrimaryScanFast) MaxRowBytes() int {
 	return f.maxRowBytes
 }
 
+// Invalidate marks f unprepared without zeroing its scratch arrays.
+func (f *CompactPrimaryScanFast) Invalidate() {
+	if f != nil {
+		f.prepared = false
+	}
+}
+
+// Prepared reports whether f is currently prepared for (bucket, generation).
+func (f *CompactPrimaryScanFast) Prepared(bucket BucketID, generation uint64) bool {
+	return f != nil && f.prepared && f.bucket == bucket && f.generation == generation
+}
+
+// HasKeyArith reports whether f prepared a padded 8- or 9-digit arithmetic key.
+func (f *CompactPrimaryScanFast) HasKeyArith() bool {
+	return f != nil && f.keyArith
+}
+
+// HasExtSeq reports whether any prepared extended shape retains sequential state.
+func (f *CompactPrimaryScanFast) HasExtSeq() bool {
+	return f != nil && f.extSeqUsed != 0
+}
+
+// FixedMask returns the bitmask of shapes with pre-rendered fixed skeletons.
+func (f *CompactPrimaryScanFast) FixedMask() uint64 {
+	if f == nil {
+		return 0
+	}
+	return f.fixedMask
+}
+
+// ExtMask returns the bitmask of shapes handled by the extended fast path.
+func (f *CompactPrimaryScanFast) ExtMask() uint64 {
+	if f == nil {
+		return 0
+	}
+	return f.extMask
+}
+
+// ExtDynMask returns the bitmask of extended shapes that may grow output buffers.
+func (f *CompactPrimaryScanFast) ExtDynMask() uint64 {
+	if f == nil {
+		return 0
+	}
+	return f.extDynMask
+}
+
+// ExtCompiledMask returns the bitmask of extended shapes with compiled emitters.
+func (f *CompactPrimaryScanFast) ExtCompiledMask() uint16 {
+	if f == nil {
+		return 0
+	}
+	return f.extCompiledMask
+}
+
+// HasFixedShape reports whether shape has a pre-rendered fixed skeleton.
+func (f *CompactPrimaryScanFast) HasFixedShape(shape int) bool {
+	return f != nil && shape >= 0 && shape < 64 && f.fixedMask&(1<<uint(shape)) != 0
+}
+
+// HasExtShape reports whether shape is handled by the extended fast path.
+func (f *CompactPrimaryScanFast) HasExtShape(shape int) bool {
+	return f != nil && shape >= 0 && shape < 64 && f.extMask&(1<<uint(shape)) != 0
+}
+
+// CanDrainShape10 reports whether v and f satisfy the multi-shape 2-bit
+// shape10 batch drain preconditions for the given arithmetic key width.
+func (f *CompactPrimaryScanFast) CanDrainShape10(v *CompactPrimaryStripeView, width uint8) bool {
+	if f == nil || v == nil || v.shapeCount <= 1 || v.shapeCount > 4 || v.shapeWidth != 2 || width != 8 || f.fixedMask != 0 {
+		return false
+	}
+	for s := range v.shapeCount {
+		id := f.extCompiled[s].fastID
+		if f.extCompiledMask&(1<<uint(s)) == 0 || (id != 1 && id != 2) {
+			return false
+		}
+	}
+	return true
+}
+
+// EmitShape10Buf renders row/ordinal of a shape10 compiled shape into valBuf.
+func (f *CompactPrimaryScanFast) EmitShape10Buf(valBuf *[512]byte, shape, row, ordinal int) (int, bool) {
+	if valBuf == nil || !f.HasCompiledShape(shape) {
+		return 0, false
+	}
+	plan := &f.extCompiled[shape]
+	if (plan.fastID != 1 && plan.fastID != 2) || ordinal < 0 || int32(ordinal) >= plan.safeOrd {
+		return 0, false
+	}
+	return emitCompiledShape10Buf(valBuf, plan, row, ordinal, &f.skelBuf, &f.bitsBuf, plan.fastID != 1)
+}
+
 // HasCompiledShape reports whether shape has a compiled zero-branch emitter.
 func (f *CompactPrimaryScanFast) HasCompiledShape(shape int) bool {
 	return f != nil && shape >= 0 && shape < scanCompiledMaxShapes && f.extCompiledMask&(1<<uint(shape)) != 0

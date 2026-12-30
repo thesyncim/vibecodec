@@ -1197,3 +1197,117 @@ func (v *CompactPrimaryStripeView) EncodedPayloadBytes() int {
 	}
 	return len(v.payload)
 }
+
+// ShapeWidth returns the packed bit width of per-row shape codes (0, 1, 2, ...).
+func (v *CompactPrimaryStripeView) ShapeWidth() int {
+	if v == nil {
+		return 0
+	}
+	return v.shapeWidth
+}
+
+// Stamps returns v's decoded row-stamp view (zero value if unstamped).
+func (v *CompactPrimaryStripeView) Stamps() compactprimary.StampView {
+	if v == nil {
+		return compactprimary.StampView{}
+	}
+	return v.stamps
+}
+
+// FindRestartKey searches v's key stream using its restart checkpoints.
+func (v *CompactPrimaryStripeView) FindRestartKey(key []byte) (int, bool) {
+	if v == nil {
+		return 0, false
+	}
+	k := v.KeyIndex()
+	return k.FindRestartKey(key)
+}
+
+// LoadBlockOrdinals fills next[:v.ShapeCount()] from v's restart rank table
+// plus cached intra-block shapeSeen counts when *shapeBlock matches row's block.
+func (v *CompactPrimaryStripeView) LoadBlockOrdinals(
+	row int,
+	shapeBlock *int,
+	shapeSeen []uint8,
+	next []int,
+) bool {
+	if v == nil || shapeBlock == nil || row < 0 || row >= v.rows ||
+		len(shapeSeen) < v.shapeCount || len(next) < v.shapeCount {
+		return false
+	}
+	block := row / compactstream.RestartRows
+	if *shapeBlock != block {
+		return false
+	}
+	off := block * v.shapeCount * 2
+	if off < 0 || off+v.shapeCount*2 > len(v.rankTable) {
+		return false
+	}
+	for s := range v.shapeCount {
+		next[s] = int(binary.LittleEndian.Uint16(v.rankTable[off+s*2:])) + int(shapeSeen[s])
+	}
+	return true
+}
+
+// SaveBlockOrdinals updates (*shapeBlock, shapeSeen) for row from next[:v.ShapeCount()].
+// It sets *shapeBlock to -1 when the cache cannot represent row cleanly.
+func (v *CompactPrimaryStripeView) SaveBlockOrdinals(
+	row int,
+	shapeBlock *int,
+	shapeSeen []uint8,
+	next []int,
+) {
+	if v == nil || shapeBlock == nil {
+		return
+	}
+	if v.shapeCount <= 1 || row < 0 || row >= v.rows ||
+		len(shapeSeen) < v.shapeCount || len(next) < v.shapeCount {
+		*shapeBlock = -1
+		return
+	}
+	block := row / compactstream.RestartRows
+	if row%compactstream.RestartRows == 0 {
+		clear(shapeSeen[:v.shapeCount])
+		*shapeBlock = block
+		return
+	}
+	off := block * v.shapeCount * 2
+	if off < 0 || off+v.shapeCount*2 > len(v.rankTable) {
+		*shapeBlock = -1
+		return
+	}
+	for s := range v.shapeCount {
+		base := int(binary.LittleEndian.Uint16(v.rankTable[off+s*2:]))
+		diff := next[s] - base
+		if diff < 0 || diff > compactstream.RestartRows {
+			*shapeBlock = -1
+			return
+		}
+		shapeSeen[s] = uint8(diff)
+	}
+	*shapeBlock = block
+}
+
+// InitDrainOrdinals fills next[:v.ShapeCount()] with shape ordinals at row by
+// loading row's restart checkpoint and scanning any preceding rows in the block.
+func (v *CompactPrimaryStripeView) InitDrainOrdinals(row int, next []int) bool {
+	if v == nil || row < 0 || row >= v.rows || len(next) < v.shapeCount {
+		return false
+	}
+	block := row / compactstream.RestartRows
+	off := block * v.shapeCount * 2
+	if off < 0 || off+v.shapeCount*2 > len(v.rankTable) {
+		return false
+	}
+	for s := range v.shapeCount {
+		next[s] = int(binary.LittleEndian.Uint16(v.rankTable[off+s*2:]))
+	}
+	for at := block * compactstream.RestartRows; at < row; at++ {
+		shape := v.RowShape(at)
+		if shape < 0 || shape >= v.shapeCount {
+			return false
+		}
+		next[shape]++
+	}
+	return true
+}

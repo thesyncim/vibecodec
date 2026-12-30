@@ -299,3 +299,142 @@ func TestCompactStripeRoundTripProjectPatchAndScan(t *testing.T) {
 	sc.SummaryPointers = []vibejson.CompiledPointer{ptr}
 	_ = sc.SummaryPointers
 }
+
+func TestStage3BridgeAccessors(t *testing.T) {
+	storeID := [16]byte{0x11, 0x22}
+	bucket := BucketID(9)
+	const n = 96
+	recs := make([]CommonPrimaryLeafRecord, n)
+	for i := range n {
+		k := []byte("key-" + string([]byte{
+			'0' + byte((i/1000)%10),
+			'0' + byte((i/100)%10),
+			'0' + byte((i/10)%10),
+			'0' + byte(i%10),
+		}))
+		// Two shapes so ShapeWidth() > 0 and RankTable is populated.
+		var val []byte
+		if i%2 == 0 {
+			val = []byte(`{"a":1,"b":"even"}`)
+		} else {
+			val = []byte(`{"a":2,"c":"odd"}`)
+		}
+		recs[i] = CommonPrimaryLeafRecord{
+			Key:          k,
+			Slot:         uint8(i % 256),
+			Value:        CommonPrimaryLeafValue{Inline: val},
+			StampWall:    500 + int64(i),
+			StampLogical: 1,
+		}
+	}
+	_, view, _, _ := makeTestStripe(t, storeID, bucket, 12, recs)
+
+	if view.ShapeWidth() == 0 {
+		t.Fatalf("expected non-zero ShapeWidth for multi-shape stripe")
+	}
+	wantStamp := RowStamp{Wall: recs[0].StampWall, Logical: recs[0].StampLogical}
+	stamps := view.Stamps()
+	if got := stamps.At(0); got.Wall != wantStamp.Wall || got.Logical != wantStamp.Logical {
+		t.Fatalf("Stamps().At(0) = %+v, want %+v", got, wantStamp)
+	}
+	if rank, found := view.FindRestartKey(recs[17].Key); !found || rank != 17 {
+		t.Fatalf("FindRestartKey(17) = (%d,%v), want (17,true)", rank, found)
+	}
+
+	// Block ordinal cache round-trip across restart boundary.
+	var next [8]int
+	var shapeSeen [compactstream.RestartRows]uint8
+	shapeBlock := -1
+	if !view.InitDrainOrdinals(10, next[:view.ShapeCount()]) {
+		t.Fatal("InitDrainOrdinals(10) failed")
+	}
+	if want := view.ShapeOrdinal(10, view.RowShape(10)); next[view.RowShape(10)] != want {
+		t.Fatalf("InitDrainOrdinals(10) shape ord = %d, want %d", next[view.RowShape(10)], want)
+	}
+	view.SaveBlockOrdinals(10, &shapeBlock, shapeSeen[:], next[:view.ShapeCount()])
+	if shapeBlock != 0 {
+		t.Fatalf("shapeBlock = %d, want 0", shapeBlock)
+	}
+	var loaded [8]int
+	if !view.LoadBlockOrdinals(10, &shapeBlock, shapeSeen[:], loaded[:view.ShapeCount()]) {
+		t.Fatal("LoadBlockOrdinals(10) failed")
+	}
+	for s := range view.ShapeCount() {
+		if loaded[s] != next[s] {
+			t.Fatalf("loaded[%d]=%d != next[%d]=%d", s, loaded[s], s, next[s])
+		}
+	}
+
+	var dec CompactPrimaryScanDecoder
+	var fast CompactPrimaryScanFast
+	dec.Prepare(&view, bucket)
+	fast.Prepare(&dec, &view, bucket)
+
+	if !dec.Prepared(bucket, 12) || !fast.Prepared(bucket, 12) {
+		t.Fatal("expected decoder and fast to be prepared")
+	}
+	if dec.LeafRows() != n || dec.KeyCount() != n {
+		t.Fatalf("LeafRows=%d KeyCount=%d want %d", dec.LeafRows(), dec.KeyCount(), n)
+	}
+	if dec.ShapeRows(0) == 0 {
+		t.Fatal("expected positive ShapeRows(0)")
+	}
+	if dec.ShapeRows(-1) != 0 || dec.ShapeRows(999) != 0 {
+		t.Fatal("out-of-range ShapeRows should return 0")
+	}
+	if dec.KeyKind() == 0 {
+		t.Fatal("expected non-zero KeyKind")
+	}
+	_ = dec.KeyPad()
+	_, _, _, _, _, _ = dec.KeyArith()
+	_ = fast.HasKeyArith()
+	_ = fast.HasExtSeq()
+	_ = fast.FixedMask()
+	_ = fast.ExtMask()
+	_ = fast.ExtDynMask()
+	_ = fast.ExtCompiledMask()
+	_ = fast.HasFixedShape(0)
+	_ = fast.HasExtShape(0)
+	_ = fast.CanDrainShape10(&view, 8)
+	var valBuf [512]byte
+	if _, ok := fast.EmitShape10Buf(&valBuf, 999, 0, 0); ok {
+		t.Fatal("EmitShape10Buf should reject out-of-range shape")
+	}
+
+	dec.SetKeyState(42, 5)
+	dec.SetLastRow(4)
+	if dec.KeyStateValue() != 42 || dec.KeyStateNext() != 5 || dec.LastRow() != 4 {
+		t.Fatalf("SetKeyState/SetLastRow mismatch: val=%d next=%d last=%d", dec.KeyStateValue(), dec.KeyStateNext(), dec.LastRow())
+	}
+	if !dec.ResetIfRewound(bucket, 12, 4) || dec.Prepared(bucket, 12) {
+		t.Fatal("ResetIfRewound should reset when row <= lastRow")
+	}
+	dec.Prepare(&view, bucket)
+	if dec.ResetIfRewound(bucket, 12, 5) {
+		t.Fatal("ResetIfRewound must not reset when row > lastRow")
+	}
+
+	out, keyEnd := dec.InitDrainBuffer(make([]byte, 0, 1024), fast.MaxRowBytes())
+	if len(out) < keyEnd+512 {
+		t.Fatalf("InitDrainBuffer returned short buffer len=%d keyEnd=%d", len(out), keyEnd)
+	}
+	if dec.ShapeMaxRow(0) != 0 {
+		shape0 := view.RowShape(0)
+		ord0 := view.ShapeOrdinal(0, shape0)
+		if !dec.AdvanceFixedHoleStates(shape0, 0, ord0) {
+			t.Fatal("AdvanceFixedHoleStates failed")
+		}
+		if rowVal, ok := dec.AppendFastRow(make([]byte, 0, 128), shape0, 0, ord0); !ok || !bytes.Equal(rowVal, recs[0].Value.Inline) {
+			t.Fatalf("AppendFastRow = %q ok=%v, want %q", rowVal, ok, recs[0].Value.Inline)
+		}
+	}
+
+	fast.Invalidate()
+	if fast.Prepared(bucket, 12) {
+		t.Fatal("fast.Invalidate did not clear prepared")
+	}
+	dec.Invalidate()
+	if dec.Prepared(bucket, 12) {
+		t.Fatal("dec.Invalidate did not clear prepared")
+	}
+}

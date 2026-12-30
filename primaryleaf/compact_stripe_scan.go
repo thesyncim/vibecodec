@@ -195,6 +195,158 @@ func (d *CompactPrimaryScanDecoder) ShapeMaxRow(shape int) uint32 {
 	return d.shapeMaxRow[shape]
 }
 
+// Invalidate marks d unprepared without zeroing its scratch arrays.
+func (d *CompactPrimaryScanDecoder) Invalidate() {
+	if d != nil {
+		d.prepared = false
+	}
+}
+
+// ResetIfRewound marks d unprepared when d is prepared for (bucket, generation)
+// and row does not move past d.LastRow(). It reports whether d was reset.
+func (d *CompactPrimaryScanDecoder) ResetIfRewound(bucket BucketID, generation uint64, row int) bool {
+	if d != nil && d.prepared && d.bucket == bucket && d.generation == generation && row <= d.lastRow {
+		d.prepared = false
+		return true
+	}
+	return false
+}
+
+// LastRow returns the most recent row advanced by d.
+func (d *CompactPrimaryScanDecoder) LastRow() int {
+	if d == nil {
+		return -1
+	}
+	return d.lastRow
+}
+
+// SetLastRow records the most recent row advanced by an external fast drain or skip.
+func (d *CompactPrimaryScanDecoder) SetLastRow(row int) {
+	if d != nil {
+		d.lastRow = row
+	}
+}
+
+// KeyKind returns the prepared key stream's compactstream kind.
+func (d *CompactPrimaryScanDecoder) KeyKind() uint8 {
+	if d == nil {
+		return 0
+	}
+	return d.key.Kind()
+}
+
+// KeyPad reports whether d's arithmetic key stream is zero-padded.
+func (d *CompactPrimaryScanDecoder) KeyPad() bool {
+	return d != nil && d.keyPad
+}
+
+// KeyArith returns d's cached arithmetic key metadata.
+func (d *CompactPrimaryScanDecoder) KeyArith() (base, step int64, prefix, suffix []byte, width uint8, ok bool) {
+	if d == nil || !d.keyArith {
+		return 0, 0, nil, nil, 0, false
+	}
+	return d.keyBase, d.keyStep, d.keyPrefix, d.keySuffix, d.keyWidth, true
+}
+
+// KeyStateNext returns the next sequential key row expected by d.
+func (d *CompactPrimaryScanDecoder) KeyStateNext() int {
+	if d == nil {
+		return 0
+	}
+	return d.keyState.Next()
+}
+
+// KeyStateValue returns the most recent sequential key integer decoded by d.
+func (d *CompactPrimaryScanDecoder) KeyStateValue() int64 {
+	if d == nil {
+		return 0
+	}
+	return d.keyState.Value()
+}
+
+// SetKeyState updates d's sequential key cursor after an external drain or skip.
+func (d *CompactPrimaryScanDecoder) SetKeyState(value int64, next int) {
+	if d != nil {
+		d.keyState.SetValue(value)
+		d.keyState.SetNext(next)
+	}
+}
+
+// KeyCount returns the row count of d's prepared key stream.
+func (d *CompactPrimaryScanDecoder) KeyCount() int {
+	if d == nil {
+		return 0
+	}
+	return d.key.Count()
+}
+
+// LeafRows returns the total row count of the prepared leaf.
+func (d *CompactPrimaryScanDecoder) LeafRows() int {
+	if d == nil {
+		return 0
+	}
+	return int(d.leafRows)
+}
+
+// ShapeRows returns the prepared row count for shape, or 0 if out of range.
+func (d *CompactPrimaryScanDecoder) ShapeRows(shape int) int {
+	if d == nil || shape < 0 || shape >= len(d.shapeRows) {
+		return 0
+	}
+	return int(d.shapeRows[shape])
+}
+
+// AdvanceFixedHoleStates advances sequential hole cursors for one fixed-width
+// shape row without rendering its value.
+func (d *CompactPrimaryScanDecoder) AdvanceFixedHoleStates(shape, row, ordinal int) bool {
+	if d == nil || !d.supported || shape < 0 || shape >= len(d.shapes) {
+		return false
+	}
+	return d.advanceFixedHoleStates(shape, row, ordinal)
+}
+
+// AppendFastRow renders row/ordinal of a fixed-fast-path shape into dst.
+func (d *CompactPrimaryScanDecoder) AppendFastRow(dst []byte, shape, row, ordinal int) ([]byte, bool) {
+	if d == nil || !d.supported || shape < 0 || shape >= len(d.shapes) {
+		return dst, false
+	}
+	need := d.shapeMaxRow[shape]
+	if need == 0 {
+		return dst, false
+	}
+	return d.appendFastRow(dst, &d.shapes[shape], need, shape, row, ordinal)
+}
+
+// InitDrainBuffer ensures dst can hold one arithmetic key plus maxRow value
+// bytes (with at least 512 bytes for compiled emitters' fixed-width writes),
+// writes the constant key prefix and suffix, and returns (out, keyEnd).
+func (d *CompactPrimaryScanDecoder) InitDrainBuffer(dst []byte, maxRow int) ([]byte, int) {
+	if d == nil {
+		return dst, 0
+	}
+	kp, ks := d.keyPrefix, d.keySuffix
+	keyEnd := len(kp) + int(d.keyWidth) + len(ks)
+	need := keyEnd + max(maxRow+128, 512)
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	}
+	out := dst[:need]
+	switch len(kp) {
+	case 0:
+	case 4:
+		binary.LittleEndian.PutUint32(out, binary.LittleEndian.Uint32(kp))
+	case 12:
+		binary.LittleEndian.PutUint64(out, binary.LittleEndian.Uint64(kp))
+		binary.LittleEndian.PutUint32(out[8:], binary.LittleEndian.Uint32(kp[8:]))
+	default:
+		compactprimary.ScanBlitBytes(out, kp)
+	}
+	if len(ks) != 0 {
+		compactprimary.ScanBlitBytes(out[keyEnd-len(ks):], ks)
+	}
+	return out, keyEnd
+}
+
 // Prepare initializes sequential scan metadata for v under bucket.
 func (d *CompactPrimaryScanDecoder) Prepare(
 	v *CompactPrimaryStripeView,

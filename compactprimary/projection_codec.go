@@ -535,7 +535,7 @@ func ProjectionPrefixFieldAt(
 	if !prefixOK || !suffixOK {
 		return valueScratch, false
 	}
-	if len(prefix) == 0 && len(suffix) == 0 && (data[0]&1 == 0 || value == 0 && data[1] == 1) {
+	if bareIntegerSpelling(data, value, prefix, suffix) {
 		*field = ProjectionField{
 			Integer: value,
 			Kind:    ProjectionFieldInteger,
