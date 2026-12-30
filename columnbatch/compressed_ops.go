@@ -43,9 +43,16 @@ type CompressedOpScratch struct {
 	kmpLPS  []int
 	fsstDFA []uint8
 	// Reusable wide-stripe chunk decode scratch.
-	wideBatch Batch
-	wideCol   Column
-	matchBits [MaxDictEntries / 64]uint64
+	wideBatch     Batch
+	wideCol       Column
+	matchBits     [MaxDictEntries / 64]uint64
+	topKRows      []uint32
+	topKI64       []int64
+	topKF64       []float64
+	topKNulls     []uint8
+	topKRanks     []uint32
+	topKHeapRanks []uint32
+	topKOrder     []uint32
 }
 
 func growScratch[T any](buf []T, n int) []T {
