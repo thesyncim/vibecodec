@@ -413,6 +413,9 @@ func daysFromCivil(y, m, d int) int64 {
 		y--
 	}
 	era := y / 400
+	if y < 0 && y%400 != 0 {
+		era--
+	}
 	yoe := y - era*400
 	mp := m
 	if m > 2 {

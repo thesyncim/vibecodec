@@ -200,5 +200,25 @@ func (c *StructuralColumn) IPSize() uint8 { return c.ipSize }
 // IPData returns the packed raw IP byte slice when Kind() == StructuralIP.
 func (c *StructuralColumn) IPData() []byte { return c.ipData }
 
+// Raw returns the full encoded VS v1 frame slice backing c.
+func (c *StructuralColumn) Raw() []byte { return c.raw }
+
+// UUIDCaseMode returns 0 (all lower), 1 (all upper), or 2 (bitmap) for StructuralUUID columns.
+func (c *StructuralColumn) UUIDCaseMode() uint8 { return c.uuidCaseMode }
+
+// UUIDCaseBits returns the 1-bit/row case bitmap when UUIDCaseMode() == 2.
+func (c *StructuralColumn) UUIDCaseBits() []byte { return c.uuidCaseBits }
+
 // UUIDData returns the packed 16-byte UUID array when Kind() == StructuralUUID.
 func (c *StructuralColumn) UUIDData() []byte { return c.uuidData }
+
+// EncodeRawOffsets appends a 16-row checkpointed offset directory for rows.
+func EncodeRawOffsets(dst []byte, rows [][]byte) []byte {
+	return encodeRawOffsets(dst, rows)
+}
+
+// CountRangeU32Scalar counts little-endian uint32 lanes in data[:rows*4] within
+// the inclusive interval [lo, hi] using portable scalar code.
+func CountRangeU32Scalar(data []byte, rows int, lo, hi uint32) int {
+	return countStructuralRangeU32Scalar(data, rows, lo, hi)
+}

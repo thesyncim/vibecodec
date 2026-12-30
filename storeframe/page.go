@@ -177,6 +177,12 @@ func SealPage(page []byte) (uint32, error) {
 	return sealPage(page, true)
 }
 
+// SealInitializedPage writes the CRC-32C trailer onto a page already zero-initialized
+// via InitPage without re-scanning padding bytes.
+func SealInitializedPage(page []byte) (uint32, error) {
+	return sealInitializedPage(page)
+}
+
 func sealInitializedPage(page []byte) (uint32, error) {
 	return sealPage(page, false)
 }
@@ -267,6 +273,11 @@ func (h *PageHeader) validate() error {
 		return fmt.Errorf("%w: page or payload size", ErrInvalidWrite)
 	}
 	return nil
+}
+
+// ValidPageExtentSize reports whether size is a valid physical extent size for kind.
+func ValidPageExtentSize(kind PageKind, size uint32) bool {
+	return validPageExtentSize(kind, size)
 }
 
 func validPageExtentSize(kind PageKind, size uint32) bool {
