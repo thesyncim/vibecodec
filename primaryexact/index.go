@@ -579,25 +579,59 @@ func (v CatalogView) Child(index uint32) (storeframe.PageRef, bool) {
 	return storeframe.DecodePageRef(v.payload[at : at+storeframe.PageRefSize]), true
 }
 
+// CatalogIter iterates a validated level-0 catalog page in order as a value
+// type with zero heap allocations and no callback closure.
+type CatalogIter struct {
+	view CatalogView
+	at   int
+	idx  uint32
+	prev storeframe.PageRef
+}
+
+// Iter returns a zero-allocation value-type iterator over a validated level-0
+// catalog page.
+func (v CatalogView) Iter() (CatalogIter, error) {
+	if v.level != 0 {
+		return CatalogIter{}, corrupt("catalog level")
+	}
+	return CatalogIter{view: v, at: CatalogHeaderBytes}, nil
+}
+
+// Next advances to the next entry. Each entry's Prefix borrows the backing
+// page slice until the caller releases the page.
+func (it *CatalogIter) Next() (CatalogEntry, bool, error) {
+	if it.idx >= it.view.count {
+		return CatalogEntry{}, false, nil
+	}
+	entry, next, ok := it.view.readEntry(it.at, it.prev)
+	if !ok {
+		return CatalogEntry{}, false, corrupt("catalog entry")
+	}
+	it.prev = entry.Leaf
+	it.at = next
+	it.idx++
+	return entry, true, nil
+}
+
 // ForEachEntry streams a validated level-0 page's entries in order. Each
 // entry's Prefix borrows the backing page slice for the duration of fn.
 func (v CatalogView) ForEachEntry(fn func(entry CatalogEntry) error) error {
-	if v.level != 0 {
-		return corrupt("catalog level")
+	it, err := v.Iter()
+	if err != nil {
+		return err
 	}
-	at := CatalogHeaderBytes
-	var prev storeframe.PageRef
-	for i := uint32(0); i < v.count; i++ {
-		entry, next, ok := v.readEntry(at, prev)
+	for {
+		entry, ok, err := it.Next()
+		if err != nil {
+			return err
+		}
 		if !ok {
-			return corrupt("catalog entry")
+			return nil
 		}
 		if err := fn(entry); err != nil {
 			return err
 		}
-		prev, at = entry.Leaf, next
 	}
-	return nil
 }
 
 func readCatalogPageRef(raw []byte, at int) (storeframe.PageRef, int, bool) {
@@ -683,6 +717,114 @@ func VisitPostingRows[S PostingStripe](
 		}
 	}
 	return scratch, nil
+}
+
+const (
+	selectedSlotModeDone uint8 = iota
+	selectedSlotModeDense
+	selectedSlotModeSingle
+	selectedSlotModeExplicit
+)
+
+// SelectedSlotIter enumerates the (rank, slot) pairs selected by a 256-bit
+// slot bitmap in lexical rank order with zero heap allocations, zero generic
+// dispatch, and zero closure escapes.
+type SelectedSlotIter struct {
+	selected      [4]uint64
+	explicitSlots []byte
+	stripeLen     int
+	wordIdx       int
+	rank          int
+	singleSlot    uint8
+	mode          uint8
+}
+
+// NewSelectedSlotIter prepares a zero-allocation iterator over the ranks
+// selected by selected inside a stripe of length stripeLen. When explicitSlots
+// is empty, ranks map directly to slots (dense fast path). When explicitSlots
+// is non-empty and selected has a single set bit, Next performs one IndexByte
+// lookup (singleton fast path).
+func NewSelectedSlotIter(selected [4]uint64, explicitSlots []byte, stripeLen int) SelectedSlotIter {
+	if stripeLen <= 0 {
+		return SelectedSlotIter{mode: selectedSlotModeDone}
+	}
+	if len(explicitSlots) == 0 {
+		return SelectedSlotIter{
+			selected:  selected,
+			stripeLen: stripeLen,
+			mode:      selectedSlotModeDense,
+		}
+	}
+	if len(explicitSlots) < stripeLen {
+		stripeLen = len(explicitSlots)
+	}
+	slot := -1
+	for i, word := range selected {
+		if word == 0 {
+			continue
+		}
+		if slot >= 0 || word&(word-1) != 0 {
+			return SelectedSlotIter{
+				selected:      selected,
+				explicitSlots: explicitSlots[:stripeLen],
+				stripeLen:     stripeLen,
+				mode:          selectedSlotModeExplicit,
+			}
+		}
+		slot = i*64 + bits.TrailingZeros64(word)
+	}
+	if slot < 0 {
+		return SelectedSlotIter{mode: selectedSlotModeDone}
+	}
+	rank := bytes.IndexByte(explicitSlots[:stripeLen], uint8(slot))
+	if rank < 0 {
+		return SelectedSlotIter{mode: selectedSlotModeDone}
+	}
+	return SelectedSlotIter{
+		rank:       rank,
+		singleSlot: uint8(slot),
+		mode:       selectedSlotModeSingle,
+	}
+}
+
+// Next returns the next selected (rank, slot) pair in lexical rank order, or
+// ok=false once exhausted.
+func (it *SelectedSlotIter) Next() (rank int, slot uint8, ok bool) {
+	switch it.mode {
+	case selectedSlotModeDense:
+		for it.wordIdx < 4 {
+			word := it.selected[it.wordIdx]
+			if word == 0 {
+				it.wordIdx++
+				continue
+			}
+			it.selected[it.wordIdx] = word & (word - 1)
+			r := it.wordIdx*64 + bits.TrailingZeros64(word)
+			if r >= it.stripeLen {
+				it.mode = selectedSlotModeDone
+				return 0, 0, false
+			}
+			return r, uint8(r), true
+		}
+		it.mode = selectedSlotModeDone
+		return 0, 0, false
+	case selectedSlotModeSingle:
+		it.mode = selectedSlotModeDone
+		return it.rank, it.singleSlot, true
+	case selectedSlotModeExplicit:
+		for it.rank < it.stripeLen {
+			r := it.rank
+			it.rank++
+			s := it.explicitSlots[r]
+			if it.selected[s>>6]&(uint64(1)<<uint(s&63)) != 0 {
+				return r, s, true
+			}
+		}
+		it.mode = selectedSlotModeDone
+		return 0, 0, false
+	default:
+		return 0, 0, false
+	}
 }
 
 // VisitSelectedPostingRows materializes only the stable slots named by

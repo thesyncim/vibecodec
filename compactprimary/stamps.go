@@ -225,6 +225,47 @@ func StampSectionBytes(payload []byte, rows int, stamped bool, end uint64) (int,
 // Entries returns the dictionary entry count, or 0 in direct mode.
 func (s *StampView) Entries() int { return s.entries }
 
+// Base returns the minimum (Wall, Logical) stamp offset of the section.
+func (s *StampView) Base() RowStamp { return s.base }
+
+// WallWidth returns the packed bit width of wall deltas.
+func (s *StampView) WallWidth() int { return s.wallWidth }
+
+// LogicalWidth returns the packed bit width of logical deltas.
+func (s *StampView) LogicalWidth() int { return s.logicalWidth }
+
+// IndexWidth returns the packed bit width of dictionary indexes (0 in direct mode).
+func (s *StampView) IndexWidth() int { return s.indexWidth }
+
+// Walls returns the raw packed wall-delta bytes.
+func (s *StampView) Walls() []byte { return s.walls }
+
+// Logicals returns the raw packed logical-delta bytes.
+func (s *StampView) Logicals() []byte { return s.logicals }
+
+// Indexes returns the raw packed dictionary-index bytes (empty in direct mode).
+func (s *StampView) Indexes() []byte { return s.indexes }
+
+// NewStampView constructs a StampView from previously validated header fields
+// and payload slices. Callers must ensure all slices remain valid and match
+// the geometry verified by StampLayout or OpenStamps.
+func NewStampView(
+	base RowStamp,
+	wallWidth, logicalWidth, indexWidth, entries int,
+	walls, logicals, indexes []byte,
+) StampView {
+	return StampView{
+		base:         base,
+		wallWidth:    wallWidth,
+		logicalWidth: logicalWidth,
+		indexWidth:   indexWidth,
+		entries:      entries,
+		walls:        walls,
+		logicals:     logicals,
+		indexes:      indexes,
+	}
+}
+
 // At returns row's stamp in O(1). A dictionary index past the last entry
 // decodes as the zero stamp so a damaged index never reads outside the section.
 func (s *StampView) At(row int) RowStamp {

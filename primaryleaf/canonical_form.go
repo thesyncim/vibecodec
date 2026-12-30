@@ -17,38 +17,10 @@ func NewCanonicalWorkspace(memberCapacity, scratchCapacity int) CanonicalWorkspa
 }
 
 // CanonicalSpanIndex certifies a canonical JSON document alongside the ordered
-// scalar token spans within it.
-type CanonicalSpanIndex struct {
-	canonical []byte
-	spans     []UnifiedTokenSpan
-	valid     bool
-}
-
-// Valid reports whether c holds a valid canonical certificate.
-func (c CanonicalSpanIndex) Valid() bool {
-	return c.valid
-}
-
-// Bytes returns the canonical document certified by c.
-func (c CanonicalSpanIndex) Bytes() []byte {
-	return c.canonical
-}
-
-// Spans returns the ordered scalar token spans certified by c.
-func (c CanonicalSpanIndex) Spans() []UnifiedTokenSpan {
-	return c.spans
-}
-
-func wrapCanonicalSpanIndex(c canonical.SpanIndex) CanonicalSpanIndex {
-	if !c.Valid() {
-		return CanonicalSpanIndex{}
-	}
-	return CanonicalSpanIndex{
-		canonical: c.Bytes(),
-		spans:     c.Spans(),
-		valid:     true,
-	}
-}
+// scalar token spans within it. It aliases
+// github.com/thesyncim/vibejson/x/canonical.SpanIndex so callers across
+// packages share one zero-overhead representation without a split alias.
+type CanonicalSpanIndex = canonical.SpanIndex
 
 // AppendCanonicalIndexed renders index in canonical JSON form into dst.
 func AppendCanonicalIndexed(dst []byte, index vibejson.Index, ws *CanonicalWorkspace) ([]byte, error) {
@@ -66,11 +38,7 @@ func CanonicalSpanIndexOf(
 	ws *CanonicalWorkspace,
 	spanStorage []UnifiedTokenSpan,
 ) (CanonicalSpanIndex, bool) {
-	c, ok := canonical.SpanIndexOf(index, ws, spanStorage)
-	if !ok {
-		return CanonicalSpanIndex{}, false
-	}
-	return wrapCanonicalSpanIndex(c), true
+	return canonical.SpanIndexOf(index, ws, spanStorage)
 }
 
 // AppendCanonicalIndexedSpans renders index in canonical JSON form and returns
@@ -88,7 +56,32 @@ func AppendCanonicalIndexedSpans(
 	if err != nil {
 		return out, CanonicalSpanIndex{}, err
 	}
-	return out, wrapCanonicalSpanIndex(c), nil
+	return out, c, nil
+}
+
+// AppendFastASCIISpans delegates to vibejson/x/canonical.AppendFastASCIISpans,
+// returning a CanonicalSpanIndex on success.
+func AppendFastASCIISpans(
+	dst, src []byte,
+	spanStorage []UnifiedTokenSpan,
+	maxDepth int,
+) ([]byte, CanonicalSpanIndex, bool) {
+	return canonical.AppendFastASCIISpans(dst, src, spanStorage, maxDepth)
+}
+
+// AppendFastCanonicalASCII delegates to vibejson/x/canonical.AppendFastASCII.
+func AppendFastCanonicalASCII(dst, src []byte, maxDepth int) (out []byte, isCanon, ok bool) {
+	return canonical.AppendFastASCII(dst, src, maxDepth)
+}
+
+// ScanPlainASCIIString delegates to vibejson/x/canonical.ScanPlainASCIIString.
+func ScanPlainASCIIString(src []byte, pos int) (int, bool) {
+	return canonical.ScanPlainASCIIString(src, pos)
+}
+
+// ScanASCIINumber delegates to vibejson/x/canonical.ScanASCIINumber.
+func ScanASCIINumber(src []byte, pos int) (int, bool) {
+	return canonical.ScanASCIINumber(src, pos)
 }
 
 // IndexIsCanonical reports whether index already names a canonical JSON document.

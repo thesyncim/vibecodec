@@ -144,6 +144,11 @@ func (s *StructuralScratch) FSST() *structuralfsst.Scratch { return &s.fsst }
 // ALP returns the embedded ALP scratch workspace.
 func (s *StructuralScratch) ALP() *alp.ALPScratch { return &s.alp }
 
+// Open decodes and optionally validates a structural VS v1 column from src.
+func (c *StructuralColumn) Open(src []byte, validate bool) error {
+	return c.open(src, validate)
+}
+
 // RowLen returns the exact decoded byte length of row without allocating.
 func (c *StructuralColumn) RowLen(row int) (int, bool) {
 	return c.rowLen(row)

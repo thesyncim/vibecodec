@@ -299,7 +299,7 @@ func (b *UnifiedLeafPlanner) CanonicalSpanIndex(
 	if !ok {
 		return CanonicalSpanIndex{}, false, nil
 	}
-	b.Spans = cert.spans
+	b.Spans = cert.Spans()
 	return cert, true, nil
 }
 
@@ -436,6 +436,13 @@ func (b *UnifiedLeafPlanner) extractRowsFixedSchema(count int) bool {
 		EntryBytes:  8 + (holes+1)*4 + staticBytes,
 	})
 	return true
+}
+
+// ExtractRow extracts row i (out of count total rows) into the planner's
+// reusable row, span, shape, and heap buffers. It is exported so higher-level
+// merge paths can reuse the canonical extractor without duplicating it.
+func (b *UnifiedLeafPlanner) ExtractRow(i, count int) error {
+	return b.extractRow(i, count)
 }
 
 func (b *UnifiedLeafPlanner) extractRow(i, count int) error {

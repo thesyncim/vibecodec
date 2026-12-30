@@ -134,6 +134,24 @@ func (s *SeqState) Next() int { return s.next }
 // SetNext updates the next expected sequential row ordinal tracked by s.
 func (s *SeqState) SetNext(next int) { s.next = next }
 
+// Value returns the current accumulator or bit-reservoir value tracked by s.
+func (s *SeqState) Value() int64 { return s.value }
+
+// SetValue updates the current accumulator or bit-reservoir value tracked by s.
+func (s *SeqState) SetValue(value int64) { s.value = value }
+
+// Bit returns the current bit offset or available reservoir bits tracked by s.
+func (s *SeqState) Bit() int { return s.bit }
+
+// SetBit updates the current bit offset or available reservoir bits tracked by s.
+func (s *SeqState) SetBit(bit int) { s.bit = bit }
+
+// Cursor returns the current byte cursor tracked by s.
+func (s *SeqState) Cursor() int { return s.cursor }
+
+// SetCursor updates the current byte cursor tracked by s.
+func (s *SeqState) SetCursor(cursor int) { s.cursor = cursor }
+
 // PreviousLen returns the previously decoded key byte length tracked by s.
 func (s *SeqState) PreviousLen() int { return int(s.previousLen) }
 
