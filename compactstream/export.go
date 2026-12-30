@@ -456,7 +456,7 @@ func (v View) CountIntegerExtrema() (minimum, maximum int64, found, supported bo
 }
 
 // RestartInteger decodes a row from a varint-delta restart stream.
-func (v View) RestartInteger(prefix, row int) (int64, bool) { return v.restartInteger(prefix, row) }
+func (v View) RestartInteger(row, prefix int) (int64, bool) { return v.restartInteger(row, prefix) }
 
 // PackedDeltaInteger decodes a row from a packed-delta stream.
 func (v View) PackedDeltaInteger(row int) (int64, bool) {

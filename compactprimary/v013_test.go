@@ -3,6 +3,7 @@ package compactprimary
 import (
 	"bytes"
 	"encoding/binary"
+	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibecodec/compactstream"
@@ -357,5 +358,131 @@ func TestProjectionPrefixFieldFixedWidthIntegerPromotion(t *testing.T) {
 	}
 	if bareIntegerSpelling([]byte{1, 3}, 70, nil, nil) {
 		t.Fatal("fixed-width 3-digit 70 (070) must not match bare integer spelling")
+	}
+}
+
+func TestProjectionValueLenAndRestartInteger(t *testing.T) {
+	const count = 65 // spans multiple RestartRows blocks (32 rows/block)
+	values := make([]int64, count)
+	for i := range values {
+		// Mix positive, negative, and varying magnitudes across restart boundaries.
+		if i%5 == 0 {
+			values[i] = -100000 - int64(i)*37
+		} else {
+			values[i] = 1000 + int64(i)*1234
+		}
+	}
+	zigzag := func(x int64) uint64 { return uint64((x << 1) ^ (x >> 63)) }
+
+	// Build KindDelta view (u32 block offsets + i64 base + zigzag uvarint deltas).
+	restart := compactstream.RestartRows
+	blocks := (count + restart - 1) / restart
+	deltaData := make([]byte, 4*blocks)
+	for b := range blocks {
+		binary.LittleEndian.PutUint32(deltaData[b*4:], uint32(len(deltaData)))
+		start := b * restart
+		end := min(start+restart, count)
+		deltaData = binary.LittleEndian.AppendUint64(deltaData, uint64(values[start]))
+		for r := start + 1; r < end; r++ {
+			deltaData = binary.AppendUvarint(deltaData, zigzag(values[r]-values[r-1]))
+		}
+	}
+	deltaView := compactstream.NewView(compactstream.KindDelta, 0, count, 0, nil, nil, deltaData, len(deltaData), nil)
+
+	// Verify RestartInteger(row, 0) parameter order directly and via ProjectionValueLen.
+	for row, want := range values {
+		got, ok := deltaView.RestartInteger(row, 0)
+		if !ok || got != want {
+			t.Fatalf("KindDelta RestartInteger(%d, 0) = (%d, %v), want (%d, true)", row, got, ok, want)
+		}
+		wantLen := len(strconv.FormatInt(want, 10))
+		gotLen, gotPeak, ok := ProjectionValueLen(&deltaView, row)
+		if !ok || gotLen != wantLen || gotPeak != wantLen {
+			t.Fatalf("KindDelta ProjectionValueLen(%d) = (%d, %d, %v), want (%d, %d, true)", row, gotLen, gotPeak, ok, wantLen, wantLen)
+		}
+	}
+
+	// Build KindDeltaPack view (u32 block offsets + i64 base + u8 bitWidth + bit-packed zigzag deltas).
+	dpData := make([]byte, 4*blocks)
+	for b := range blocks {
+		binary.LittleEndian.PutUint32(dpData[b*4:], uint32(len(dpData)))
+		start := b * restart
+		end := min(start+restart, count)
+		dpData = binary.LittleEndian.AppendUint64(dpData, uint64(values[start]))
+		var maxZZ uint64
+		for r := start + 1; r < end; r++ {
+			if zz := zigzag(values[r] - values[r-1]); zz > maxZZ {
+				maxZZ = zz
+			}
+		}
+		var bw uint8
+		for (maxZZ >> bw) != 0 {
+			bw++
+		}
+		dpData = append(dpData, bw)
+		steps := end - start - 1
+		packedBytes := (steps*int(bw) + 7) / 8
+		packed := make([]byte, packedBytes)
+		for s := range steps {
+			zz := zigzag(values[start+1+s] - values[start+s])
+			bitPos := s * int(bw)
+			for bit := range int(bw) {
+				if (zz>>bit)&1 != 0 {
+					packed[(bitPos+bit)>>3] |= 1 << uint((bitPos+bit)&7)
+				}
+			}
+		}
+		dpData = append(dpData, packed...)
+	}
+	dpView := compactstream.NewView(compactstream.KindDeltaPack, 0, count, 0, nil, nil, dpData, len(dpData), nil)
+	for row, want := range values {
+		wantLen := len(strconv.FormatInt(want, 10))
+		gotLen, gotPeak, ok := ProjectionValueLen(&dpView, row)
+		if !ok || gotLen != wantLen || gotPeak != wantLen {
+			t.Fatalf("KindDeltaPack ProjectionValueLen(%d) = (%d, %d, %v), want (%d, %d, true)", row, gotLen, gotPeak, ok, wantLen, wantLen)
+		}
+	}
+
+	// Build KindFOR view (i64 base + bit-packed unsigned offsets).
+	forBase := int64(-500)
+	const forWidth = uint8(10)
+	forData := make([]byte, 8+(count*int(forWidth)+7)/8)
+	binary.LittleEndian.PutUint64(forData, uint64(forBase))
+	for row := range count {
+		off := uint64(row * 7)
+		bitPos := row * int(forWidth)
+		for bit := range int(forWidth) {
+			if (off>>bit)&1 != 0 {
+				forData[8+((bitPos+bit)>>3)] |= 1 << uint((bitPos+bit)&7)
+			}
+		}
+	}
+	forView := compactstream.NewView(compactstream.KindFOR, forWidth, count, 0, nil, nil, forData, len(forData), nil)
+	for row := range count {
+		wantLen := len(strconv.FormatInt(forBase+int64(row*7), 10))
+		gotLen, gotPeak, ok := ProjectionValueLen(&forView, row)
+		if !ok || gotLen != wantLen || gotPeak != wantLen {
+			t.Fatalf("KindFOR ProjectionValueLen(%d) = (%d, %d, %v), want (%d, %d, true)", row, gotLen, gotPeak, ok, wantLen, wantLen)
+		}
+	}
+
+	// Out-of-bounds and truncated/corrupt streams must fail closed without panicking.
+	if _, _, ok := ProjectionValueLen(&deltaView, -1); ok {
+		t.Fatal("expected ok=false for row=-1")
+	}
+	if _, _, ok := ProjectionValueLen(&deltaView, count); ok {
+		t.Fatal("expected ok=false for row=count")
+	}
+	truncDelta := compactstream.NewView(compactstream.KindDelta, 0, count, 0, nil, nil, deltaData[:4], 4, nil)
+	if _, _, ok := ProjectionValueLen(&truncDelta, 0); ok {
+		t.Fatal("expected ok=false for truncated KindDelta block table")
+	}
+	truncDP := compactstream.NewView(compactstream.KindDeltaPack, 0, count, 0, nil, nil, dpData[:12], 12, nil)
+	if _, _, ok := ProjectionValueLen(&truncDP, 0); ok {
+		t.Fatal("expected ok=false for truncated KindDeltaPack payload")
+	}
+	badFOR := compactstream.NewView(compactstream.KindFOR, 64, count, 0, nil, nil, forData, len(forData), nil)
+	if _, _, ok := ProjectionValueLen(&badFOR, 0); ok {
+		t.Fatal("expected ok=false for KindFOR width=64")
 	}
 }

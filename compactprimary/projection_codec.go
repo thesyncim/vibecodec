@@ -220,11 +220,9 @@ func ProjectionValueLen(v *compactstream.View, row int) (length, peak int, ok bo
 			if width == 64 {
 				return 0, 0, false
 			}
-			value, ok = v.IntegerAt(row)
-		} else if v.Kind() == compactstream.KindDeltaPack {
-			value, ok = v.PackedDeltaInteger(row)
+			value, ok = IntegerFORValue(*v, row)
 		} else {
-			value, ok = v.RestartInteger(0, row)
+			value, ok = DeltaValue(*v, row, v.Kind() == compactstream.KindDeltaPack)
 		}
 		if !ok {
 			return 0, 0, false
