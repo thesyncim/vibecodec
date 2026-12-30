@@ -296,6 +296,135 @@ func (vs *VerifiedStripe) AggEncodedInt64(
 		res.Unpacked = uint64(ci.rows)
 		return res, true, nil
 
+	case EncDoD:
+		dv, dok := vs.RawDoDCol(colIdx)
+		if !dok {
+			return res, false, nil
+		}
+		if !wantSum && !hasSel && !ci.hasNulls {
+			for b := range dv.NumBlocks {
+				_, blockRows, bMin, bMax, allNull, herr := dv.BlockHeader(b)
+				if herr != nil {
+					return res, false, herr
+				}
+				if allNull {
+					continue
+				}
+				if !res.HasValue {
+					res.Min, res.Max, res.HasValue = bMin, bMax, true
+				} else {
+					if bMin < res.Min {
+						res.Min = bMin
+					}
+					if bMax > res.Max {
+						res.Max = bMax
+					}
+				}
+				res.Count += uint64(blockRows)
+			}
+			res.Unpacked = 0
+			return res, true, nil
+		}
+		var tmp [dodMiniBlockRows]int64
+		var unpacked uint64
+		si := 0
+		for b := range dv.NumBlocks {
+			rowStart, blockRows, bMin, bMax, allNull, herr := dv.BlockHeader(b)
+			if herr != nil {
+				return res, false, herr
+			}
+			blockEnd := rowStart + blockRows
+			if hasSel {
+				bStartSI := si
+				for si < len(sel) && int(sel[si]) < blockEnd {
+					si++
+				}
+				if bStartSI == si || allNull {
+					continue
+				}
+				if bMin == bMax && !wantSum {
+					nullWord := dv.BlockNullWord(b)
+					var cnt uint64
+					for k := bStartSI; k < si; k++ {
+						pr := int(sel[k])
+						if pr < rowStart || pr >= blockEnd {
+							return res, false, ErrBoundsExceeded
+						}
+						if (nullWord>>uint(pr-rowStart))&1 == 0 {
+							cnt++
+						}
+					}
+					res.addVal(bMin, cnt, false)
+					continue
+				}
+				if derr := dv.DecodeBlockInto(b, tmp[:blockRows]); derr != nil {
+					return res, false, derr
+				}
+				unpacked += uint64(blockRows)
+				nullWord := dv.BlockNullWord(b)
+				for k := bStartSI; k < si; k++ {
+					pr := int(sel[k])
+					if pr < rowStart || pr >= blockEnd {
+						return res, false, ErrBoundsExceeded
+					}
+					local := pr - rowStart
+					if (nullWord>>uint(local))&1 == 0 {
+						res.addVal(tmp[local], 1, wantSum)
+					}
+				}
+				continue
+			}
+			if allNull {
+				continue
+			}
+			nullWord := dv.BlockNullWord(b)
+			if !wantSum {
+				validMask := ^uint64(0)
+				if blockRows < 64 {
+					validMask = (uint64(1) << uint(blockRows)) - 1
+				}
+				validMask &^= nullWord
+				if validMask == 0 {
+					continue
+				}
+				if !res.HasValue {
+					res.Min, res.Max, res.HasValue = bMin, bMax, true
+				} else {
+					if bMin < res.Min {
+						res.Min = bMin
+					}
+					if bMax > res.Max {
+						res.Max = bMax
+					}
+				}
+				res.Count += uint64(bits.OnesCount64(validMask))
+				continue
+			}
+			if bMin == bMax {
+				validMask := ^uint64(0)
+				if blockRows < 64 {
+					validMask = (uint64(1) << uint(blockRows)) - 1
+				}
+				validMask &^= nullWord
+				res.addVal(bMin, uint64(bits.OnesCount64(validMask)), true)
+				continue
+			}
+			if derr := dv.DecodeBlockInto(b, tmp[:blockRows]); derr != nil {
+				return res, false, derr
+			}
+			unpacked += uint64(blockRows)
+			for i := range blockRows {
+				if (nullWord>>uint(i))&1 == 0 {
+					res.addVal(tmp[i], 1, true)
+				}
+			}
+		}
+		if hasSel && si < len(sel) {
+			return res, false, ErrBoundsExceeded
+		}
+		res.Unpacked = unpacked
+		return res, true, nil
+
 	default:
 		return res, false, nil
 	}
@@ -1318,4 +1447,319 @@ func (a *dictAccumulator[T]) aggregateSelected(
 		}
 	}
 	return nil
+}
+
+// EncodedFloat64AggResult holds single-stripe COUNT/SUM/MIN/MAX computed
+// directly over an encoded TypeFloat64 column using PostgreSQL float8 NaN
+// ordering (NaN > all non-NaN values).
+type EncodedFloat64AggResult struct {
+	Count    uint64
+	Sum      float64
+	Min      float64
+	Max      float64
+	HasValue bool
+	Overflow bool
+	Unpacked uint64
+}
+
+func pgFloat64LT(a, b float64) bool {
+	if math.IsNaN(a) {
+		return false
+	}
+	if math.IsNaN(b) {
+		return true
+	}
+	return a < b
+}
+
+func pgFloat64GT(a, b float64) bool {
+	if math.IsNaN(b) {
+		return false
+	}
+	if math.IsNaN(a) {
+		return true
+	}
+	return a > b
+}
+
+func (r *EncodedFloat64AggResult) addVal(v float64, cnt uint64, wantSum bool) {
+	if cnt == 0 {
+		return
+	}
+	if !r.HasValue {
+		r.Min, r.Max, r.HasValue = v, v, true
+	} else {
+		if pgFloat64LT(v, r.Min) {
+			r.Min = v
+		}
+		if pgFloat64GT(v, r.Max) {
+			r.Max = v
+		}
+	}
+	r.Count += cnt
+	if wantSum && !r.Overflow {
+		if cnt == 1 || math.IsNaN(v) || math.IsNaN(r.Sum) || v == 0 || math.IsInf(v, 0) {
+			next, ok := checkedAddFloat64(r.Sum, v)
+			if !ok {
+				r.Overflow = true
+			} else {
+				r.Sum = next
+			}
+			return
+		}
+		prod := v * float64(cnt)
+		if math.IsInf(prod, 0) {
+			r.Overflow = true
+			return
+		}
+		next, ok := checkedAddFloat64(r.Sum, prod)
+		if !ok {
+			r.Overflow = true
+		} else {
+			r.Sum = next
+		}
+	}
+}
+
+// AggEncodedFloat64 computes COUNT, MIN, MAX (PostgreSQL NaN ordering), and
+// (when wantSum) checked SUM directly over EncConst, EncRLE, or EncALP
+// TypeFloat64 columns inside an already-verified stripe with zero heap allocs warm.
+//
+// On EncALP with zero exceptions, MIN/MAX run purely on integer mantissas and
+// SUM accumulates mantissas in exact 128-bit integer arithmetic when |sumM| <= 2^53
+// (exact for exp == 0 and single-rounded decimal sum for exp > 0). Otherwise it
+// falls back to per-row alpDequantize with exception overrides.
+func (vs *VerifiedStripe) AggEncodedFloat64(
+	colIdx int,
+	sel []uint32,
+	hasSel bool,
+	wantSum bool,
+	sc *CompressedOpScratch,
+) (res EncodedFloat64AggResult, ok bool, err error) {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return res, false, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	ci := &vs.cols[colIdx]
+	if ci.colType != TypeFloat64 {
+		return res, false, nil
+	}
+	if ci.rows == 0 || ci.allNull || (hasSel && len(sel) == 0) {
+		return res, true, nil
+	}
+	switch ci.enc {
+	case EncConst:
+		if len(ci.data) != 8 {
+			return res, false, ErrCorruptStream
+		}
+		v := math.Float64frombits(binary.LittleEndian.Uint64(ci.data))
+		var cnt uint64
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= ci.rows {
+					return res, false, ErrBoundsExceeded
+				}
+				if !ci.isNull(pr) {
+					cnt++
+				}
+			}
+		} else {
+			cnt = ci.nonNullInRange(0, ci.rows)
+		}
+		if cnt > 0 {
+			res.addVal(v, cnt, wantSum)
+			res.Unpacked = 1
+		}
+		return res, true, nil
+
+	case EncRLE:
+		runs := numericRunCount(ci.data, ci.rows)
+		if runs == 0 {
+			return res, false, ErrCorruptStream
+		}
+		row, off, si := 0, 4, 0
+		for range runs {
+			runLen := int(binary.LittleEndian.Uint16(ci.data[off : off+2]))
+			v := math.Float64frombits(binary.LittleEndian.Uint64(ci.data[off+2 : off+10]))
+			off += 10
+			if runLen == 0 || row+runLen > ci.rows {
+				return res, false, ErrCorruptStream
+			}
+			runEnd := row + runLen
+			var cnt uint64
+			if hasSel {
+				for si < len(sel) && int(sel[si]) < runEnd {
+					if !ci.isNull(int(sel[si])) {
+						cnt++
+					}
+					si++
+				}
+			} else {
+				cnt = ci.nonNullInRange(row, runEnd)
+			}
+			res.addVal(v, cnt, wantSum)
+			row = runEnd
+		}
+		if row != ci.rows {
+			return res, false, ErrCorruptStream
+		}
+		if hasSel && si < len(sel) {
+			return res, false, ErrBoundsExceeded
+		}
+		res.Unpacked = uint64(runs)
+		return res, true, nil
+
+	case EncALP:
+		m, merr := parseALPMeta(ci.data, ci.rows)
+		if merr != nil {
+			return res, false, merr
+		}
+		// Integer-domain fast path when there are no exceptions.
+		if m.excCount == 0 {
+			var mnM, mxM, sumM int64
+			var cnt uint64
+			sumOv := false
+			hasVal := false
+			addM := func(mv int64) {
+				if !hasVal {
+					mnM, mxM, hasVal = mv, mv, true
+				} else {
+					if mv < mnM {
+						mnM = mv
+					}
+					if mv > mxM {
+						mxM = mv
+					}
+				}
+				cnt++
+				if wantSum && !sumOv {
+					next, okAdd := checkedAddInt64(sumM, mv)
+					if !okAdd {
+						sumOv = true
+					} else {
+						sumM = next
+					}
+				}
+			}
+			if m.mode == 0 && hasSel && len(sel)*4 <= ci.rows {
+				for _, prU32 := range sel {
+					pr := int(prU32)
+					if pr >= ci.rows {
+						return res, false, ErrBoundsExceeded
+					}
+					if !ci.isNull(pr) {
+						addM(m.minM + int64(unpackBitWidthAt(m.packed, pr, m.bw)))
+					}
+				}
+				res.Unpacked = cnt
+			} else {
+				mant := sc.ensureI64(ci.rows)
+				m.unpackMantissas(mant)
+				if hasSel {
+					for _, prU32 := range sel {
+						pr := int(prU32)
+						if pr >= ci.rows {
+							return res, false, ErrBoundsExceeded
+						}
+						if !ci.isNull(pr) {
+							addM(mant[pr])
+						}
+					}
+				} else if !ci.hasNulls {
+					for _, mv := range mant {
+						addM(mv)
+					}
+				} else {
+					pos := 0
+					for pos < ci.rows {
+						w := pos >> 6
+						take := min(ci.rows-pos, 64)
+						valid := ^binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
+						if take < 64 {
+							valid &= (uint64(1) << uint(take)) - 1
+						}
+						for valid != 0 {
+							bit := bits.TrailingZeros64(valid)
+							addM(mant[pos+bit])
+							valid &= valid - 1
+						}
+						pos += take
+					}
+				}
+				res.Unpacked = uint64(ci.rows)
+			}
+			if !hasVal {
+				return res, true, nil
+			}
+			if !wantSum || (!sumOv && sumM >= alpMinSafeMantissa && sumM <= alpMaxSafeMantissa) {
+				res.Count = cnt
+				res.Min = alpDequantize(mnM, m.exp, m.fac)
+				res.Max = alpDequantize(mxM, m.exp, m.fac)
+				res.HasValue = true
+				if wantSum {
+					sv := alpDequantize(sumM, m.exp, m.fac)
+					if math.IsInf(sv, 0) {
+						res.Overflow = true
+					} else {
+						res.Sum = sv
+					}
+				}
+				return res, true, nil
+			}
+			// Fall through to float64 accumulation if integer sum exceeded 2^53.
+			res = EncodedFloat64AggResult{}
+		}
+
+		// General ALP path (exceptions or integer mantissa sum > 2^53).
+		mant := sc.ensureI64(ci.rows)
+		m.unpackMantissas(mant)
+		vals := sc.ensureF64(ci.rows)
+		for i, mv := range mant {
+			vals[i] = alpDequantize(mv, m.exp, m.fac)
+		}
+		for k := range m.excCount {
+			idx := int(binary.LittleEndian.Uint32(m.excIdx[k*4 : k*4+4]))
+			b := binary.LittleEndian.Uint64(m.excBits[k*8 : k*8+8])
+			vals[idx] = math.Float64frombits(b)
+		}
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= ci.rows {
+					return res, false, ErrBoundsExceeded
+				}
+				if !ci.isNull(pr) {
+					res.addVal(vals[pr], 1, wantSum)
+				}
+			}
+		} else if !ci.hasNulls {
+			for _, v := range vals {
+				res.addVal(v, 1, wantSum)
+			}
+		} else {
+			pos := 0
+			for pos < ci.rows {
+				w := pos >> 6
+				take := min(ci.rows-pos, 64)
+				valid := ^binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
+				if take < 64 {
+					valid &= (uint64(1) << uint(take)) - 1
+				}
+				for valid != 0 {
+					bit := bits.TrailingZeros64(valid)
+					res.addVal(vals[pos+bit], 1, wantSum)
+					valid &= valid - 1
+				}
+				pos += take
+			}
+		}
+		res.Unpacked = uint64(ci.rows)
+		return res, true, nil
+
+	default:
+		return res, false, nil
+	}
 }

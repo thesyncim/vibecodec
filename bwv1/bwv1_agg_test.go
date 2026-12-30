@@ -282,3 +282,122 @@ func trailingZeros64(x uint64) int {
 	}
 	return n
 }
+
+func TestBitSliceMinMaxAndRangeMasked(t *testing.T) {
+	cases := []struct {
+		name string
+		vals []int64
+		lo   int64
+		hi   int64
+	}{
+		{"width0_const", []int64{42, 42, 42, 42}, 42, 42},
+		{"width1_binary", []int64{-5, -4, -5, -4, -5}, -5, -5},
+		{"width16_mixed", func() []int64 {
+			v := make([]int64, 257)
+			for i := range v {
+				v[i] = int64((i*73)%50000) - 25000
+			}
+			return v
+		}(), -10000, 12345},
+		{"width64_extremes", []int64{math.MinInt64, -1, 0, 1, math.MaxInt64}, math.MinInt64 / 2, math.MaxInt64 / 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := EncodeBitSliceInt64(nil, tc.vals)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bs, err := OpenBitSliceView(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			words := (len(tc.vals) + 63) >> 6
+			inMask := make([]uint64, words)
+			for i := range inMask {
+				inMask[i] = 0x5555555555555555
+			}
+			if words > 0 {
+				inMask[0] |= 1 // ensure index 0 included
+			}
+			var sMask, sCand []uint64
+			for _, useMask := range []bool{false, true} {
+				var m []uint64
+				if useMask {
+					m = inMask
+				}
+				var wantCnt uint64
+				var wantMn, wantMx int64
+				var wantSum big.Int
+				has := false
+				for i, v := range tc.vals {
+					if m != nil && (m[i>>6]>>(uint(i)&63))&1 == 0 {
+						continue
+					}
+					if v < tc.lo || v > tc.hi {
+						continue
+					}
+					wantCnt++
+					wantSum.Add(&wantSum, big.NewInt(v))
+					if !has {
+						wantMn, wantMx, has = v, v, true
+					} else {
+						wantMn = min(wantMn, v)
+						wantMx = max(wantMx, v)
+					}
+				}
+				cnt, sum, mn, mx, gotHas, ov := bs.AggRangeMasked(tc.lo, tc.hi, true, true, m, sMask, sCand)
+				if cnt != wantCnt || gotHas != has {
+					t.Fatalf("useMask=%v got=(cnt=%d,has=%v) want=(cnt=%d,has=%v)", useMask, cnt, gotHas, wantCnt, has)
+				}
+				if has {
+					if mn != wantMn || mx != wantMx {
+						t.Fatalf("minmax got=(%d,%d) want=(%d,%d)", mn, mx, wantMn, wantMx)
+					}
+					if ov != !wantSum.IsInt64() || (wantSum.IsInt64() && sum != wantSum.Int64()) {
+						t.Fatalf("sum got=(%d,ov=%v) want=%s", sum, ov, wantSum.String())
+					}
+				}
+			}
+			// Empty mask check.
+			empty := make([]uint64, words)
+			if _, ok := bs.MinMasked(empty, sCand); ok {
+				t.Fatal("expected ok=false on empty mask")
+			}
+			if _, ok := bs.MaxMasked(empty, sCand); ok {
+				t.Fatal("expected ok=false on empty mask")
+			}
+			// Warm 0-alloc check.
+			sMask = make([]uint64, words)
+			sCand = make([]uint64, words)
+			if a := testing.AllocsPerRun(50, func() {
+				_, _, _, _, _, _ = bs.AggRangeMasked(tc.lo, tc.hi, true, true, inMask, sMask, sCand)
+			}); a != 0 {
+				t.Fatalf("AggRangeMasked allocs=%.2f want 0", a)
+			}
+		})
+	}
+}
+
+func BenchmarkBitSliceAggRangeMasked(b *testing.B) {
+	const rows = 16384
+	vals := make([]int64, rows)
+	for i := range rows {
+		vals[i] = 1000 + int64((uint64(i)*2654435761)%65536)
+	}
+	raw, err := EncodeBitSliceInt64(nil, vals)
+	if err != nil {
+		b.Fatal(err)
+	}
+	bs, err := OpenBitSliceView(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	words := (rows + 63) >> 6
+	sMask := make([]uint64, words)
+	sCand := make([]uint64, words)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_, _, _, _, _, _ = bs.AggRangeMasked(10000, 30000, true, true, nil, sMask, sCand)
+	}
+}
