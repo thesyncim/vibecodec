@@ -260,3 +260,258 @@ func i128ShiftU64(v uint64, shift uint) i128 {
 	}
 	return i128{hi: int64(v << (shift - 64))}
 }
+
+// MinMasked computes the exact minimum value over rows selected by mask using
+// MSB-to-LSB bit-plane narrowing without reconstructing individual integers.
+// scratch must be writable (reused across calls for 0 allocs warm; nil allocates).
+func (c *BitSliceColumn) MinMasked(mask []uint64, scratch []uint64) (minVal int64, ok bool) {
+	if c.count == 0 || len(mask) == 0 {
+		return 0, false
+	}
+	words := min(c.words, len(mask))
+	if cap(scratch) < words {
+		scratch = make([]uint64, words)
+	} else {
+		scratch = scratch[:words]
+	}
+	var tailMask uint64 = ^uint64(0)
+	if rem := uint(c.count & 63); rem != 0 {
+		tailMask = (uint64(1) << rem) - 1
+	}
+	any := false
+	for wi := range words {
+		m := mask[wi]
+		if wi == c.words-1 {
+			m &= tailMask
+		}
+		scratch[wi] = m
+		if m != 0 {
+			any = true
+		}
+	}
+	if !any {
+		return 0, false
+	}
+	var off uint64
+	stride := c.words * 8
+	for p := c.width - 1; p >= 0; p-- {
+		plane := c.raw[p*stride : (p+1)*stride]
+		hasZero := false
+		for wi := range words {
+			m := scratch[wi]
+			if m == 0 {
+				continue
+			}
+			w := binary.LittleEndian.Uint64(plane[wi*8:])
+			if m&^w != 0 {
+				hasZero = true
+				break
+			}
+		}
+		if hasZero {
+			for wi := range words {
+				m := scratch[wi]
+				if m == 0 {
+					continue
+				}
+				scratch[wi] = m &^ binary.LittleEndian.Uint64(plane[wi*8:])
+			}
+		} else {
+			off |= uint64(1) << uint(p)
+		}
+	}
+	return int64(uint64(c.base) + off), true
+}
+
+// MaxMasked computes the exact maximum value over rows selected by mask using
+// MSB-to-LSB bit-plane narrowing without reconstructing individual integers.
+// scratch must be writable (reused across calls for 0 allocs warm; nil allocates).
+func (c *BitSliceColumn) MaxMasked(mask []uint64, scratch []uint64) (maxVal int64, ok bool) {
+	if c.count == 0 || len(mask) == 0 {
+		return 0, false
+	}
+	words := min(c.words, len(mask))
+	if cap(scratch) < words {
+		scratch = make([]uint64, words)
+	} else {
+		scratch = scratch[:words]
+	}
+	var tailMask uint64 = ^uint64(0)
+	if rem := uint(c.count & 63); rem != 0 {
+		tailMask = (uint64(1) << rem) - 1
+	}
+	any := false
+	for wi := range words {
+		m := mask[wi]
+		if wi == c.words-1 {
+			m &= tailMask
+		}
+		scratch[wi] = m
+		if m != 0 {
+			any = true
+		}
+	}
+	if !any {
+		return 0, false
+	}
+	var off uint64
+	stride := c.words * 8
+	for p := c.width - 1; p >= 0; p-- {
+		plane := c.raw[p*stride : (p+1)*stride]
+		hasOne := false
+		for wi := range words {
+			m := scratch[wi]
+			if m == 0 {
+				continue
+			}
+			w := binary.LittleEndian.Uint64(plane[wi*8:])
+			if m&w != 0 {
+				hasOne = true
+				break
+			}
+		}
+		if hasOne {
+			off |= uint64(1) << uint(p)
+			for wi := range words {
+				m := scratch[wi]
+				if m == 0 {
+					continue
+				}
+				scratch[wi] = m & binary.LittleEndian.Uint64(plane[wi*8:])
+			}
+		}
+	}
+	return int64(uint64(c.base) + off), true
+}
+
+func (c *BitSliceColumn) wordGE(wi int, target uint64, initMask uint64) uint64 {
+	eq := initMask
+	gt := uint64(0)
+	stride := c.words * 8
+	for p := c.width - 1; p >= 0 && eq != 0; p-- {
+		w := binary.LittleEndian.Uint64(c.raw[p*stride+wi*8:])
+		if (target>>uint(p))&1 != 0 {
+			eq &= w
+		} else {
+			gt |= eq & w
+			eq &^= w
+		}
+	}
+	return gt | eq
+}
+
+func (c *BitSliceColumn) wordLE(wi int, target uint64, initMask uint64) uint64 {
+	eq := initMask
+	lt := uint64(0)
+	stride := c.words * 8
+	for p := c.width - 1; p >= 0 && eq != 0; p-- {
+		w := binary.LittleEndian.Uint64(c.raw[p*stride+wi*8:])
+		if (target>>uint(p))&1 != 0 {
+			lt |= eq &^ w
+			eq &= w
+		} else {
+			eq &^= w
+		}
+	}
+	return lt | eq
+}
+
+// FilterRangeMaskInto computes the selection mask of rows in inMask (or all
+// rows when inMask is nil) whose value satisfies the inclusive bounds
+// [lo (if hasLo), hi (if hasHi)] using 64-row word-parallel MSB-to-LSB plane
+// comparisons without reconstructing individual integers. Zero allocations warm.
+func (c *BitSliceColumn) FilterRangeMaskInto(
+	lo, hi int64,
+	hasLo, hasHi bool,
+	inMask []uint64,
+	dstMask []uint64,
+) (out []uint64, count uint64) {
+	if c.count == 0 {
+		return dstMask[:0], 0
+	}
+	words := c.words
+	if inMask != nil && len(inMask) < words {
+		words = len(inMask)
+	}
+	if cap(dstMask) < words {
+		dstMask = make([]uint64, words)
+	} else {
+		dstMask = dstMask[:words]
+	}
+	if words == 0 {
+		return dstMask, 0
+	}
+	if hasLo && hasHi && lo > hi {
+		clear(dstMask)
+		return dstMask, 0
+	}
+	maxOff := ^uint64(0)
+	if c.width < 64 {
+		maxOff = (uint64(1) << uint(c.width)) - 1
+	}
+	var loOff, hiOff uint64
+	if hasLo {
+		if lo <= c.base {
+			hasLo = false
+		} else {
+			loOff = uint64(lo) - uint64(c.base)
+			if loOff > maxOff {
+				clear(dstMask)
+				return dstMask, 0
+			}
+		}
+	}
+	if hasHi {
+		if hi < c.base {
+			clear(dstMask)
+			return dstMask, 0
+		}
+		hiOff = uint64(hi) - uint64(c.base)
+		if hiOff >= maxOff {
+			hasHi = false
+		}
+	}
+	var tailMask uint64 = ^uint64(0)
+	if rem := uint(c.count & 63); rem != 0 {
+		tailMask = (uint64(1) << rem) - 1
+	}
+	for wi := range words {
+		m := ^uint64(0)
+		if inMask != nil {
+			m = inMask[wi]
+		}
+		if wi == c.words-1 {
+			m &= tailMask
+		}
+		if m != 0 && hasLo {
+			m = c.wordGE(wi, loOff, m)
+		}
+		if m != 0 && hasHi {
+			m = c.wordLE(wi, hiOff, m)
+		}
+		dstMask[wi] = m
+		count += uint64(bits.OnesCount64(m))
+	}
+	return dstMask, count
+}
+
+// AggRangeMasked filters rows in inMask (or all rows when nil) to [lo, hi] and
+// computes exact COUNT, SUM (128-bit checked), MIN, and MAX directly in the
+// bit-sliced domain without reconstructing individual integers. Zero allocs warm.
+func (c *BitSliceColumn) AggRangeMasked(
+	lo, hi int64,
+	hasLo, hasHi bool,
+	inMask, scratchMask, scratchCand []uint64,
+) (count uint64, sum, minVal, maxVal int64, hasVal, overflow bool) {
+	mask, cnt := c.FilterRangeMaskInto(lo, hi, hasLo, hasHi, inMask, scratchMask)
+	if cnt == 0 {
+		return 0, 0, 0, 0, false, false
+	}
+	s, _, ov := c.SumMasked(mask)
+	mn, okMin := c.MinMasked(mask, scratchCand)
+	mx, okMax := c.MaxMasked(mask, scratchCand)
+	if !okMin || !okMax {
+		return 0, 0, 0, 0, false, false
+	}
+	return cnt, s, mn, mx, true, ov
+}

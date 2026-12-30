@@ -1098,3 +1098,926 @@ func (vs *VerifiedStripe) GatherEncodedFloat64Into(
 	}
 	return vals, nulls, hasNull, uint64(ci.rows), true, nil
 }
+
+// ExtractFactSemiAntiRowsInto scans joinCol (EncConst, EncRLE, EncDict, or
+// allNull) over sel (or all rows when !hasSel):
+//   - semi (!anti): skips NULLs and emits rows with codePresent[code] != 0.
+//   - anti (anti):  emits NULLs OR rows with codePresent[code] == 0.
+//
+// Zero heap allocations warm.
+func (vs *VerifiedStripe) ExtractFactSemiAntiRowsInto(
+	joinCol int,
+	sel []uint32,
+	hasSel bool,
+	codePresent []uint8,
+	anti bool,
+	dstRows []uint32,
+	sc *CompressedOpScratch,
+) (rows []uint32, dictEntriesChecked uint64, ok bool, err error) {
+	dstRows = dstRows[:0]
+	if joinCol < 0 || joinCol >= len(vs.cols) {
+		return dstRows, 0, false, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	ci := &vs.cols[joinCol]
+	if ci.rows == 0 || (hasSel && len(sel) == 0) {
+		return dstRows, 0, true, nil
+	}
+	if ci.allNull {
+		if !anti {
+			return dstRows, 0, true, nil
+		}
+		if hasSel {
+			for _, prU32 := range sel {
+				if int(prU32) >= ci.rows {
+					return dstRows[:0], 0, false, ErrBoundsExceeded
+				}
+				dstRows = append(dstRows, prU32)
+			}
+		} else {
+			for pr := range ci.rows {
+				dstRows = append(dstRows, uint32(pr))
+			}
+		}
+		return dstRows, 0, true, nil
+	}
+	dv, offs, okD, err := ci.parseDictLikeMeta(sc.dictOffsB)
+	sc.dictOffsB = offs
+	if err != nil || !okD {
+		return dstRows, 0, false, err
+	}
+	dc := dv.dictCount
+	if len(codePresent) < dc {
+		return dstRows, 0, false, ErrInvalidBatch
+	}
+	dictEntriesChecked = uint64(dc)
+	switch dv.enc {
+	case EncConst:
+		present := codePresent[0] != 0
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= ci.rows {
+					return dstRows[:0], dictEntriesChecked, false, ErrBoundsExceeded
+				}
+				isNull := ci.isNull(pr)
+				if anti {
+					if isNull || !present {
+						dstRows = append(dstRows, prU32)
+					}
+				} else if !isNull && present {
+					dstRows = append(dstRows, prU32)
+				}
+			}
+		} else {
+			for pr := range ci.rows {
+				isNull := ci.isNull(pr)
+				if anti {
+					if isNull || !present {
+						dstRows = append(dstRows, uint32(pr))
+					}
+				} else if !isNull && present {
+					dstRows = append(dstRows, uint32(pr))
+				}
+			}
+		}
+		return dstRows, dictEntriesChecked, true, nil
+
+	case EncRLE:
+		row, off, si := 0, 0, 0
+		for range dv.rleRuns {
+			runLen := int(binary.LittleEndian.Uint16(dv.rleData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(dv.rleData[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || row+runLen > ci.rows || code >= uint32(dc) {
+				return dstRows[:0], dictEntriesChecked, false, ErrCorruptStream
+			}
+			runEnd := row + runLen
+			present := codePresent[code] != 0
+			if hasSel {
+				for si < len(sel) && int(sel[si]) < runEnd {
+					prU32 := sel[si]
+					si++
+					isNull := ci.isNull(int(prU32))
+					if anti {
+						if isNull || !present {
+							dstRows = append(dstRows, prU32)
+						}
+					} else if !isNull && present {
+						dstRows = append(dstRows, prU32)
+					}
+				}
+			} else if anti {
+				if !present {
+					for pr := row; pr < runEnd; pr++ {
+						dstRows = append(dstRows, uint32(pr))
+					}
+				} else if ci.hasNulls {
+					for pr := row; pr < runEnd; pr++ {
+						if ci.isNull(pr) {
+							dstRows = append(dstRows, uint32(pr))
+						}
+					}
+				}
+			} else if present {
+				for pr := row; pr < runEnd; pr++ {
+					if !ci.isNull(pr) {
+						dstRows = append(dstRows, uint32(pr))
+					}
+				}
+			}
+			row = runEnd
+		}
+		if row != ci.rows {
+			return dstRows[:0], dictEntriesChecked, false, ErrCorruptStream
+		}
+		if hasSel && si < len(sel) {
+			return dstRows[:0], dictEntriesChecked, false, ErrBoundsExceeded
+		}
+		return dstRows, dictEntriesChecked, true, nil
+
+	default: // EncDict
+		bw, packed := dv.dictPacked()
+		if hasSel {
+			unpackDirect := len(sel)*4 <= ci.rows
+			var codes []uint32
+			if !unpackDirect {
+				codes = sc.ensureU32b(ci.rows)
+				unpackUint32(codes, packed, bw)
+			}
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= ci.rows {
+					return dstRows[:0], dictEntriesChecked, false, ErrBoundsExceeded
+				}
+				if ci.isNull(pr) {
+					if anti {
+						dstRows = append(dstRows, prU32)
+					}
+					continue
+				}
+				var code uint32
+				if unpackDirect {
+					code = uint32(unpackBitWidthAt(packed, pr, bw))
+				} else {
+					code = codes[pr]
+				}
+				if code >= uint32(dc) {
+					return dstRows[:0], dictEntriesChecked, false, ErrCorruptStream
+				}
+				present := codePresent[code] != 0
+				if (anti && !present) || (!anti && present) {
+					dstRows = append(dstRows, prU32)
+				}
+			}
+			return dstRows, dictEntriesChecked, true, nil
+		}
+		if bw == 8 {
+			for pr := range ci.rows {
+				if ci.isNull(pr) {
+					if anti {
+						dstRows = append(dstRows, uint32(pr))
+					}
+					continue
+				}
+				code := uint32(packed[pr])
+				if code >= uint32(dc) {
+					return dstRows[:0], dictEntriesChecked, false, ErrCorruptStream
+				}
+				present := codePresent[code] != 0
+				if (anti && !present) || (!anti && present) {
+					dstRows = append(dstRows, uint32(pr))
+				}
+			}
+			return dstRows, dictEntriesChecked, true, nil
+		}
+		codes := sc.ensureU32b(ci.rows)
+		unpackUint32(codes, packed, bw)
+		for pr := range ci.rows {
+			if ci.isNull(pr) {
+				if anti {
+					dstRows = append(dstRows, uint32(pr))
+				}
+				continue
+			}
+			code := codes[pr]
+			if code >= uint32(dc) {
+				return dstRows[:0], dictEntriesChecked, false, ErrCorruptStream
+			}
+			present := codePresent[code] != 0
+			if (anti && !present) || (!anti && present) {
+				dstRows = append(dstRows, uint32(pr))
+			}
+		}
+		return dstRows, dictEntriesChecked, true, nil
+	}
+}
+
+func (sc *CompressedOpScratch) nextGrpGen(n int) (seen []uint32, gen uint32) {
+	sc.grpGen++
+	if sc.grpGen == 0 {
+		clear(sc.grpSeen)
+		sc.grpGen = 1
+	}
+	if cap(sc.grpSeen) < n {
+		sc.grpSeen = make([]uint32, n)
+	} else {
+		sc.grpSeen = sc.grpSeen[:n]
+	}
+	return sc.grpSeen, sc.grpGen
+}
+
+// CollectTouchedDictCodes returns each unique non-null local dictionary code
+// referenced by the strictly ascending physical row indices in sel on an
+// EncConst, EncRLE, or EncDict column. Time complexity is O(len(sel)) (or
+// O(runs) scan on EncRLE) with zero heap allocations warm.
+func (vs *VerifiedStripe) CollectTouchedDictCodes(
+	colIdx int,
+	sel []uint32,
+	dstTouched []uint32,
+	sc *CompressedOpScratch,
+) (touched []uint32, ok bool, err error) {
+	dstTouched = dstTouched[:0]
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return dstTouched, false, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	ci := &vs.cols[colIdx]
+	if ci.rows == 0 || ci.allNull || len(sel) == 0 {
+		return dstTouched, true, nil
+	}
+	dv, offs, okD, err := ci.parseDictLikeMeta(sc.dictOffsB)
+	sc.dictOffsB = offs
+	if err != nil || !okD {
+		return dstTouched, false, err
+	}
+	dc := dv.dictCount
+	if dc == 0 {
+		return dstTouched, true, nil
+	}
+	switch dv.enc {
+	case EncConst:
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= ci.rows {
+				return dstTouched[:0], false, ErrBoundsExceeded
+			}
+			if !ci.isNull(pr) {
+				dstTouched = append(dstTouched, 0)
+				return dstTouched, true, nil
+			}
+		}
+		return dstTouched, true, nil
+
+	case EncRLE:
+		seen, gen := sc.nextGrpGen(dc)
+		row, off, si := 0, 0, 0
+		for range dv.rleRuns {
+			runLen := int(binary.LittleEndian.Uint16(dv.rleData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(dv.rleData[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || row+runLen > ci.rows || code >= uint32(dc) {
+				return dstTouched[:0], false, ErrCorruptStream
+			}
+			runEnd := row + runLen
+			added := seen[code] == gen
+			for si < len(sel) && int(sel[si]) < runEnd {
+				pr := int(sel[si])
+				si++
+				if !added && !ci.isNull(pr) {
+					seen[code] = gen
+					dstTouched = append(dstTouched, code)
+					added = true
+				}
+			}
+			row = runEnd
+		}
+		if row != ci.rows {
+			return dstTouched[:0], false, ErrCorruptStream
+		}
+		if si < len(sel) {
+			return dstTouched[:0], false, ErrBoundsExceeded
+		}
+		return dstTouched, true, nil
+
+	default: // EncDict
+		seen, gen := sc.nextGrpGen(dc)
+		bw, packed := dv.dictPacked()
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= ci.rows {
+				return dstTouched[:0], false, ErrBoundsExceeded
+			}
+			if ci.isNull(pr) {
+				continue
+			}
+			var code uint32
+			if bw == 8 {
+				code = uint32(packed[pr])
+			} else {
+				code = uint32(unpackBitWidthAt(packed, pr, bw))
+			}
+			if code >= uint32(dc) {
+				return dstTouched[:0], false, ErrCorruptStream
+			}
+			if seen[code] != gen {
+				seen[code] = gen
+				dstTouched = append(dstTouched, code)
+			}
+		}
+		return dstTouched, true, nil
+	}
+}
+
+// FusedWeightedGroupSlot holds weighted aggregates accumulated directly into a
+// local dictionary-code slot without materializing join pairs or row buffers.
+type FusedWeightedGroupSlot struct {
+	RowCount uint64
+	ValCount uint64
+	Sum      int64
+	Min      int64
+	Max      int64
+	HasVal   bool
+}
+
+// dictCodeCursor supports monotonic random/sequential access over EncConst,
+// EncRLE, or EncDict columns with zero heap allocations.
+type dictCodeCursor struct {
+	ci        *stripeColInfo
+	dv        dictLikeView
+	bw        int
+	packed    []byte
+	rleRun    int
+	rleRowEnd int
+	rleCode   uint32
+	rleOff    int
+	allNull   bool
+}
+
+func (c *dictCodeCursor) init(ci *stripeColInfo, dv dictLikeView) bool {
+	c.ci = ci
+	c.dv = dv
+	c.allNull = ci.allNull
+	if c.allNull {
+		return true
+	}
+	switch dv.enc {
+	case EncConst:
+		return true
+	case EncRLE:
+		c.rleRun = 0
+		c.rleRowEnd = 0
+		c.rleOff = 0
+		return true
+	case EncDict:
+		c.bw, c.packed = dv.dictPacked()
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *dictCodeCursor) codeAt(pr int) (code uint32, isNull bool, err error) {
+	if c.allNull || c.ci.isNull(pr) {
+		return 0, true, nil
+	}
+	switch c.dv.enc {
+	case EncConst:
+		return 0, false, nil
+	case EncRLE:
+		for pr >= c.rleRowEnd {
+			if c.rleRun >= c.dv.rleRuns {
+				return 0, false, ErrCorruptStream
+			}
+			runLen := int(binary.LittleEndian.Uint16(c.dv.rleData[c.rleOff : c.rleOff+2]))
+			rc := uint32(binary.LittleEndian.Uint16(c.dv.rleData[c.rleOff+2 : c.rleOff+4]))
+			c.rleOff += 4
+			c.rleRun++
+			if runLen == 0 || c.rleRowEnd+runLen > c.ci.rows || rc >= uint32(c.dv.dictCount) {
+				return 0, false, ErrCorruptStream
+			}
+			c.rleRowEnd += runLen
+			c.rleCode = rc
+		}
+		return c.rleCode, false, nil
+	default: // EncDict
+		if c.bw == 8 {
+			code = uint32(c.packed[pr])
+		} else {
+			code = uint32(unpackBitWidthAt(c.packed, pr, c.bw))
+		}
+		if code >= uint32(c.dv.dictCount) {
+			return 0, false, ErrCorruptStream
+		}
+		return code, false, nil
+	}
+}
+
+// int64ValCursor supports monotonic random/sequential access over EncConst,
+// EncRLE, EncDict, or EncDeltaFOR (mode 0 FOR) TypeInt64/TypeDecimal columns.
+type int64ValCursor struct {
+	ci        *stripeColInfo
+	constVal  int64
+	rleRuns   int
+	rleRun    int
+	rleRowEnd int
+	rleVal    int64
+	rleOff    int
+	dv        dictInt64View
+	fv        RawFORView
+	allNull   bool
+	unpacked  uint64
+	lastRun   int
+	constSeen bool
+}
+
+func (c *int64ValCursor) init(vs *VerifiedStripe, colIdx int) (ok bool, err error) {
+	ci := &vs.cols[colIdx]
+	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
+		return false, nil
+	}
+	c.ci = ci
+	c.lastRun = -1
+	if ci.allNull {
+		c.allNull = true
+		return true, nil
+	}
+	switch ci.enc {
+	case EncConst:
+		if len(ci.data) != 8 {
+			return false, ErrCorruptStream
+		}
+		c.constVal = int64(binary.LittleEndian.Uint64(ci.data))
+		return true, nil
+	case EncRLE:
+		runs := numericRunCount(ci.data, ci.rows)
+		if runs == 0 {
+			return false, ErrCorruptStream
+		}
+		c.rleRuns = runs
+		c.rleRun = 0
+		c.rleRowEnd = 0
+		c.rleOff = 4
+		return true, nil
+	case EncDict:
+		dv, derr := parseDictInt64Meta(ci.data, ci.rows)
+		if derr != nil {
+			return false, derr
+		}
+		c.dv = dv
+		return true, nil
+	case EncDeltaFOR:
+		fv, fok := vs.RawFORCol(colIdx)
+		if !fok {
+			return false, nil
+		}
+		c.fv = fv
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (c *int64ValCursor) valAt(pr int) (val int64, isNull bool, err error) {
+	if c.allNull || c.ci.isNull(pr) {
+		return 0, true, nil
+	}
+	switch c.ci.enc {
+	case EncConst:
+		if !c.constSeen {
+			c.constSeen = true
+			c.unpacked++
+		}
+		return c.constVal, false, nil
+	case EncRLE:
+		for pr >= c.rleRowEnd {
+			if c.rleRun >= c.rleRuns {
+				return 0, false, ErrCorruptStream
+			}
+			runLen := int(binary.LittleEndian.Uint16(c.ci.data[c.rleOff : c.rleOff+2]))
+			rv := int64(binary.LittleEndian.Uint64(c.ci.data[c.rleOff+2 : c.rleOff+10]))
+			c.rleOff += 10
+			c.rleRun++
+			if runLen == 0 || c.rleRowEnd+runLen > c.ci.rows {
+				return 0, false, ErrCorruptStream
+			}
+			c.rleRowEnd += runLen
+			c.rleVal = rv
+		}
+		if c.rleRun != c.lastRun {
+			c.lastRun = c.rleRun
+			c.unpacked++
+		}
+		return c.rleVal, false, nil
+	case EncDict:
+		code := int(unpackBitWidthAt(c.dv.packed, pr, c.dv.bw))
+		if uint(code) >= uint(c.dv.dictCount) {
+			return 0, false, ErrCorruptStream
+		}
+		c.unpacked++
+		return c.dv.valueAt(code), false, nil
+	default: // EncDeltaFOR mode 0 FOR
+		c.unpacked++
+		return c.fv.Base + int64(unpackBitWidthAt(c.fv.Packed, pr, int(c.fv.BitWidth))), false, nil
+	}
+}
+
+// FusedWeightedJoinGroupAggInt64 fuses join-key translation, optional group-key
+// lookup, optional int64/decimal measure read, and weighted accumulation into a
+// single cache-resident pass with zero intermediate matched-row, weight, group-code,
+// or measure arrays and zero heap allocations warm.
+//
+// Pass groupCol < 0 for ungrouped aggregation (accumulates into slot 0).
+// Pass valCol < 0 for COUNT(*) only.
+func (vs *VerifiedStripe) FusedWeightedJoinGroupAggInt64(
+	joinCol int,
+	groupCol int,
+	valCol int,
+	sel []uint32,
+	hasSel bool,
+	codeFreq []uint64,
+	wantSum bool,
+	wantMinMax bool,
+	wantValCount bool,
+	dstSlots []FusedWeightedGroupSlot,
+	dstTouched []uint32,
+	sc *CompressedOpScratch,
+) (
+	slots []FusedWeightedGroupSlot,
+	touched []uint32,
+	gView DictLikeView,
+	hasNullGroup bool,
+	nullSlot uint32,
+	numericUnpacked uint64,
+	overflow bool,
+	ok bool,
+	err error,
+) {
+	touched = dstTouched[:0]
+	if joinCol < 0 || joinCol >= len(vs.cols) || groupCol >= len(vs.cols) || valCol >= len(vs.cols) {
+		return dstSlots[:0], touched, gView, false, 0, 0, false, false, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	jci := &vs.cols[joinCol]
+	if jci.rows == 0 || jci.allNull || (hasSel && len(sel) == 0) {
+		return dstSlots[:0], touched, gView, false, 0, 0, false, true, nil
+	}
+	jdv, jOffs, jOK, jerr := jci.parseDictLikeMeta(sc.dictOffsB)
+	sc.dictOffsB = jOffs
+	if jerr != nil || !jOK {
+		return dstSlots[:0], touched, gView, false, 0, 0, false, false, jerr
+	}
+	jdc := jdv.dictCount
+	if len(codeFreq) < jdc {
+		return dstSlots[:0], touched, gView, false, 0, 0, false, false, ErrInvalidBatch
+	}
+
+	var gCur dictCodeCursor
+	numSlots := 1
+	grouped := groupCol >= 0
+	if grouped {
+		gci := &vs.cols[groupCol]
+		if gci.allNull {
+			gView = DictLikeView{ColType: gci.colType, Scale: gci.scale, Rows: gci.rows}
+			hasNullGroup = true
+			nullSlot = 0
+			numSlots = 1
+			gCur.init(gci, dictLikeView{})
+		} else {
+			gdv, gOffs, gOK, gerr := gci.parseDictLikeMeta(sc.dictOffs)
+			sc.dictOffs = gOffs
+			if gerr != nil || !gOK {
+				return dstSlots[:0], touched, gView, false, 0, 0, false, false, gerr
+			}
+			gView = DictLikeView{dv: gdv, ColType: gci.colType, Scale: gci.scale, Rows: gci.rows}
+			numSlots = gdv.dictCount
+			if numSlots == 0 {
+				return dstSlots[:0], touched, gView, false, 0, 0, false, true, nil
+			}
+			nullSlot = uint32(numSlots)
+			if gci.hasNulls {
+				hasNullGroup = true
+				numSlots++
+			}
+			if !gCur.init(gci, gdv) {
+				return dstSlots[:0], touched, gView, false, 0, 0, false, false, nil
+			}
+		}
+	}
+
+	var vCur int64ValCursor
+	hasValCol := valCol >= 0 && (wantSum || wantMinMax || wantValCount)
+	if hasValCol {
+		vOK, verr := vCur.init(vs, valCol)
+		if verr != nil || !vOK {
+			return dstSlots[:0], touched, gView, false, 0, 0, false, false, verr
+		}
+	}
+
+	slots = growScratch(dstSlots, numSlots)
+	seen, gen := sc.nextGrpGen(numSlots)
+
+	// Fast dense cache-resident fused path: no closure, no per-row switches,
+	// no intermediate mRows/mWeights/gCodes/mVals outputs.
+	if !hasSel && jdv.enc == EncDict && !jci.hasNulls &&
+		grouped && gCur.dv.enc == EncDict && !gCur.allNull && !gCur.ci.hasNulls &&
+		hasValCol && vCur.ci.enc == EncDeltaFOR && !vCur.allNull && !vCur.ci.hasNulls {
+		jbw, jPacked := jdv.dictPacked()
+		gbw, gPacked := gCur.dv.dictPacked()
+		n := jci.rows
+		var jCodes, gCodes []uint32
+		if jbw != 8 {
+			jCodes = sc.ensureU32b(n)
+			unpackUint32(jCodes, jPacked, jbw)
+		}
+		if gbw != 8 {
+			gCodes = sc.ensureU32(n)
+			unpackUint32(gCodes, gPacked, gbw)
+		}
+		vals := sc.ensureI64(n)
+		UnpackFORInt64(vals, vCur.fv.Packed, vCur.fv.Base, int(vCur.fv.BitWidth))
+		for pr := range n {
+			var jc uint32
+			if jbw == 8 {
+				jc = uint32(jPacked[pr])
+			} else {
+				jc = jCodes[pr]
+			}
+			if jc >= uint32(jdc) {
+				return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrCorruptStream
+			}
+			wt := codeFreq[jc]
+			if wt == 0 {
+				continue
+			}
+			var slot uint32
+			if gbw == 8 {
+				slot = uint32(gPacked[pr])
+			} else {
+				slot = gCodes[pr]
+			}
+			if slot >= uint32(gCur.dv.dictCount) {
+				return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrCorruptStream
+			}
+			if seen[slot] != gen {
+				seen[slot] = gen
+				touched = append(touched, slot)
+				slots[slot] = FusedWeightedGroupSlot{}
+			}
+			st := &slots[slot]
+			rc, carry := bits.Add64(st.RowCount, wt, 0)
+			if carry != 0 || rc > 1<<63-1 {
+				return slots, touched, gView, hasNullGroup, nullSlot, uint64(n), true, true, nil
+			}
+			st.RowCount = rc
+			val := vals[pr]
+			if wantValCount {
+				st.ValCount = rc
+			}
+			if wantMinMax {
+				if !st.HasVal {
+					st.Min, st.Max, st.HasVal = val, val, true
+				} else {
+					if val < st.Min {
+						st.Min = val
+					}
+					if val > st.Max {
+						st.Max = val
+					}
+				}
+			}
+			if wantSum {
+				nextSum, okSum := checkedMulAddInt64(st.Sum, val, wt)
+				if !okSum {
+					return slots, touched, gView, hasNullGroup, nullSlot, uint64(n), true, true, nil
+				}
+				st.Sum = nextSum
+			}
+		}
+		return slots, touched, gView, hasNullGroup, nullSlot, uint64(n), false, true, nil
+	}
+
+	visit := func(pr int, wt uint64) error {
+		if wt == 0 {
+			return nil
+		}
+		var slot uint32
+		if grouped {
+			gc, gNull, gerr := gCur.codeAt(pr)
+			if gerr != nil {
+				return gerr
+			}
+			if gNull {
+				slot = nullSlot
+			} else {
+				slot = gc
+			}
+		}
+		if seen[slot] != gen {
+			seen[slot] = gen
+			touched = append(touched, slot)
+			slots[slot] = FusedWeightedGroupSlot{}
+		}
+		st := &slots[slot]
+		rc, carry := bits.Add64(st.RowCount, wt, 0)
+		if carry != 0 || rc > 1<<63-1 {
+			overflow = true
+			return nil
+		}
+		st.RowCount = rc
+		if !hasValCol {
+			return nil
+		}
+		val, vNull, verr := vCur.valAt(pr)
+		if verr != nil {
+			return verr
+		}
+		if vNull {
+			return nil
+		}
+		if wantValCount {
+			vc, vcCarry := bits.Add64(st.ValCount, wt, 0)
+			if vcCarry != 0 || vc > 1<<63-1 {
+				overflow = true
+				return nil
+			}
+			st.ValCount = vc
+		}
+		if wantMinMax {
+			if !st.HasVal {
+				st.Min, st.Max, st.HasVal = val, val, true
+			} else {
+				if val < st.Min {
+					st.Min = val
+				}
+				if val > st.Max {
+					st.Max = val
+				}
+			}
+		}
+		if wantSum {
+			nextSum, okSum := checkedMulAddInt64(st.Sum, val, wt)
+			if !okSum {
+				overflow = true
+				return nil
+			}
+			st.Sum = nextSum
+		}
+		return nil
+	}
+
+	switch jdv.enc {
+	case EncConst:
+		wt := codeFreq[0]
+		if wt == 0 {
+			return slots, touched, gView, hasNullGroup, nullSlot, 0, false, true, nil
+		}
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= jci.rows {
+					return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrBoundsExceeded
+				}
+				if !jci.isNull(pr) {
+					if verr := visit(pr, wt); verr != nil {
+						return slots[:0], touched[:0], gView, false, 0, 0, false, false, verr
+					}
+					if overflow {
+						return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, true, true, nil
+					}
+				}
+			}
+		} else {
+			for pr := range jci.rows {
+				if !jci.isNull(pr) {
+					if verr := visit(pr, wt); verr != nil {
+						return slots[:0], touched[:0], gView, false, 0, 0, false, false, verr
+					}
+					if overflow {
+						return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, true, true, nil
+					}
+				}
+			}
+		}
+
+	case EncRLE:
+		row, off, si := 0, 0, 0
+		for range jdv.rleRuns {
+			runLen := int(binary.LittleEndian.Uint16(jdv.rleData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(jdv.rleData[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || row+runLen > jci.rows || code >= uint32(jdc) {
+				return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrCorruptStream
+			}
+			runEnd := row + runLen
+			wt := codeFreq[code]
+			if hasSel {
+				for si < len(sel) && int(sel[si]) < runEnd {
+					pr := int(sel[si])
+					si++
+					if wt != 0 && !jci.isNull(pr) {
+						if verr := visit(pr, wt); verr != nil {
+							return slots[:0], touched[:0], gView, false, 0, 0, false, false, verr
+						}
+						if overflow {
+							return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, true, true, nil
+						}
+					}
+				}
+			} else if wt != 0 {
+				for pr := row; pr < runEnd; pr++ {
+					if !jci.isNull(pr) {
+						if verr := visit(pr, wt); verr != nil {
+							return slots[:0], touched[:0], gView, false, 0, 0, false, false, verr
+						}
+						if overflow {
+							return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, true, true, nil
+						}
+					}
+				}
+			}
+			row = runEnd
+		}
+		if row != jci.rows {
+			return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrCorruptStream
+		}
+		if hasSel && si < len(sel) {
+			return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrBoundsExceeded
+		}
+
+	default: // EncDict
+		bw, packed := jdv.dictPacked()
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= jci.rows {
+					return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrBoundsExceeded
+				}
+				if jci.isNull(pr) {
+					continue
+				}
+				var code uint32
+				if bw == 8 {
+					code = uint32(packed[pr])
+				} else {
+					code = uint32(unpackBitWidthAt(packed, pr, bw))
+				}
+				if code >= uint32(jdc) {
+					return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrCorruptStream
+				}
+				if wt := codeFreq[code]; wt != 0 {
+					if verr := visit(pr, wt); verr != nil {
+						return slots[:0], touched[:0], gView, false, 0, 0, false, false, verr
+					}
+					if overflow {
+						return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, true, true, nil
+					}
+				}
+			}
+		} else if bw == 8 {
+			for pr := range jci.rows {
+				if jci.isNull(pr) {
+					continue
+				}
+				code := uint32(packed[pr])
+				if code >= uint32(jdc) {
+					return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrCorruptStream
+				}
+				if wt := codeFreq[code]; wt != 0 {
+					if verr := visit(pr, wt); verr != nil {
+						return slots[:0], touched[:0], gView, false, 0, 0, false, false, verr
+					}
+					if overflow {
+						return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, true, true, nil
+					}
+				}
+			}
+		} else {
+			for pr := range jci.rows {
+				if jci.isNull(pr) {
+					continue
+				}
+				code := uint32(unpackBitWidthAt(packed, pr, bw))
+				if code >= uint32(jdc) {
+					return slots[:0], touched[:0], gView, false, 0, 0, false, false, ErrCorruptStream
+				}
+				if wt := codeFreq[code]; wt != 0 {
+					if verr := visit(pr, wt); verr != nil {
+						return slots[:0], touched[:0], gView, false, 0, 0, false, false, verr
+					}
+					if overflow {
+						return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, true, true, nil
+					}
+				}
+			}
+		}
+	}
+
+	return slots, touched, gView, hasNullGroup, nullSlot, vCur.unpacked, false, true, nil
+}

@@ -30,6 +30,8 @@ type CompressedOpScratch struct {
 	grpCounts []uint64
 	grpI64    []int64
 	grpF64    []float64
+	grpSeen   []uint32
+	grpGen    uint32
 	// Reusable template decode scratch (no per-call heap allocations).
 	tmpBytes   []byte
 	tplMatches []bool
