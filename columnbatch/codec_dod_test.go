@@ -277,5 +277,152 @@ func TestEncDoDFailClosed(t *testing.T) {
 	if err := DecodeBatchInto(dst, goodStripe); err != ErrBadCRC {
 		t.Fatalf("expected ErrBadCRC, got %v", err)
 	}
+	// Extra unused trailing byte must fail closed.
+	extraByte := append(append([]byte(nil), valid...), 0x00)
+	blocksStart := 4 + 2*4
+	off1 := int(binary.LittleEndian.Uint32(extraByte[8:12]))
+	bitLen := binary.LittleEndian.Uint16(extraByte[blocksStart+off1+32 : blocksStart+off1+34])
+	binary.LittleEndian.PutUint16(extraByte[blocksStart+off1+32:blocksStart+off1+34], bitLen+1)
+	var extraDst Column
+	extraDst.Init(ColSpec{Name: "ts", Type: TypeInt64})
+	extraDst.resizeNulls(128)
+	if err := extraDst.decodeDoD(128, extraByte); err == nil {
+		t.Fatal("expected error for extra unused trailing byte in DoD mini-block")
+	}
 	_ = fmt.Sprintf("")
+}
+
+func TestEncDoDDecodeBoundaryLengthsAndAllNullRanges(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	var enc StripeEncoder
+	for _, rows := range []int{4, 7, 63, 64, 65, 127, 128, 129, 4096, 65536} {
+		src := Column{Name: "k", Type: TypeInt64, Rows: rows, I64: make([]int64, rows), Nulls: make([]uint64, NullWords(rows))}
+		val := int64(409_600)
+		for i := range rows {
+			if rows >= 64 && i%37 == 0 {
+				src.Nulls[i>>6] |= 1 << uint(i&63)
+				src.hasNulls = true
+				continue
+			}
+			// Mix constant stride (hits all-zero fast path) with every prefix tier.
+			if i%5 == 0 {
+				switch (i / 5) % 4 {
+				case 0:
+					val += 100 + int64(rng.Intn(120)-60)
+				case 1:
+					val += 100 + int64(rng.Intn(900)-450)
+				case 2:
+					val += 100 + int64(rng.Intn(14000)-7000)
+				case 3:
+					val += 1_000_000_000
+				}
+			} else {
+				val += 100
+			}
+			src.I64[i] = val
+		}
+		encoded, ok := enc.tryEncodeDoD(&src, rows, math.MaxInt)
+		if !ok {
+			t.Fatalf("tryEncodeDoD(rows=%d) failed", rows)
+		}
+		var nullData []byte
+		if src.hasNulls {
+			nullData = make([]byte, len(src.Nulls)*8)
+			for i, w := range src.Nulls {
+				binary.LittleEndian.PutUint64(nullData[i*8:i*8+8], w)
+			}
+		}
+		full := make([]int64, rows)
+		if err := decodeDoDRange(rows, 0, rows, nullData, src.hasNulls, encoded, full); err != nil {
+			t.Fatalf("decodeDoDRange full rows=%d: %v", rows, err)
+		}
+		for i := range rows {
+			if !src.IsNull(i) && full[i] != src.I64[i] {
+				t.Fatalf("rows=%d i=%d got=%d want=%d", rows, i, full[i], src.I64[i])
+			}
+		}
+		// Unaligned sub-range slice test.
+		start := rows / 3
+		count := max(1, rows/2)
+		if start+count > rows {
+			count = rows - start
+		}
+		sub := make([]int64, count)
+		if err := decodeDoDRange(rows, start, count, nullData, src.hasNulls, encoded, sub); err != nil {
+			t.Fatalf("decodeDoDRange sub rows=%d [%d,%d): %v", rows, start, start+count, err)
+		}
+		for i := range count {
+			if !src.IsNull(start+i) && sub[i] != src.I64[start+i] {
+				t.Fatalf("sub rows=%d i=%d got=%d want=%d", rows, start+i, sub[i], src.I64[start+i])
+			}
+		}
+	}
+}
+
+func makeBenchDoDStripe(b *testing.B, rows int, constantStride bool) ([]byte, []byte) {
+	b.Helper()
+	col := Column{Name: "k", Type: TypeInt64, Rows: rows, I64: make([]int64, rows)}
+	rng := rand.New(rand.NewSource(9))
+	for i := range rows {
+		if constantStride {
+			if i%100 == 0 {
+				col.I64[i] = int64((i % 4096) * 100)
+			} else {
+				col.I64[i] = 409600 + int64(i)*100 + 1
+			}
+		} else {
+			col.I64[i] = int64(i)*100 + int64(rng.Intn(7)-3)
+		}
+	}
+	var enc StripeEncoder
+	raw, ok := enc.tryEncodeDoD(&col, rows, math.MaxInt)
+	if !ok {
+		b.Fatal("tryEncodeDoD failed")
+	}
+	rawCopy := append([]byte(nil), raw...)
+	stripe, err := enc.EncodeWideStripe(nil, &WideBatch{Cols: []Column{col}, Rows: rows})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return rawCopy, stripe
+}
+
+func BenchmarkDecodeDoD65k(b *testing.B) {
+	const rows = 65536
+	for _, tc := range []struct {
+		name   string
+		constS bool
+	}{{"FactStride", true}, {"Jitter", false}} {
+		raw, _ := makeBenchDoDStripe(b, rows, tc.constS)
+		var col Column
+		col.Init(ColSpec{Name: "k", Type: TypeInt64})
+		col.resizeNulls(rows)
+		col.resizeI64(rows)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if err := col.decodeDoD(rows, raw); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDecodeWideChunkDoD65k(b *testing.B) {
+	const rows = 65536
+	_, stripe := makeBenchDoDStripe(b, rows, true)
+	dst := GetBatch()
+	defer PutBatch(dst)
+	var sc CompressedOpScratch
+	cols := []int{0}
+	b.ReportAllocs()
+	for range b.N {
+		for start := 0; start < rows; start += MaxBatchRows {
+			n := min(MaxBatchRows, rows-start)
+			if err := DecodeWideStripeChunkWithScratchInto(dst, stripe, start, n, cols, &sc); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
 }

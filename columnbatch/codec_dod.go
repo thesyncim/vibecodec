@@ -419,25 +419,192 @@ func decodeDoDBlock(blockData []byte, blockRows int, nullWord uint64, dst []int6
 		return minVal, maxVal, nil
 	}
 
-	r := newDoDBitReader(blockData[dodMiniBlockHdrLen:])
-	for i := 2; i < blockRows; i++ {
-		d2, ok := r.readDoDCode()
-		if !ok {
+	bitsData := blockData[dodMiniBlockHdrLen:]
+	// Fast path: pure constant-stride mini-block (every d2 code bit is 0).
+	if bitByteLen == (blockRows-2+7)>>3 {
+		allZero := true
+		for _, b := range bitsData {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			for i := 2; i < blockRows; i++ {
+				prevVal += firstDelta
+				dst[i] = int64(prevVal)
+			}
+			return minVal, maxVal, nil
+		}
+	}
+
+	// Word-at-a-time LSB-first bit accumulator.
+	var acc uint64
+	var accBits uint
+	pos := 0
+	for i := 2; i < blockRows; {
+		if accBits < 20 && pos < len(bitsData) {
+			if pos+8 <= len(bitsData) {
+				bytes := (64 - accBits) >> 3
+				acc |= binary.LittleEndian.Uint64(bitsData[pos:]) << accBits
+				pos += int(bytes)
+				accBits += bytes << 3
+			} else {
+				for accBits <= 56 && pos < len(bitsData) {
+					acc |= uint64(bitsData[pos]) << accBits
+					pos++
+					accBits += 8
+				}
+			}
+		}
+		if accBits == 0 {
 			return 0, 0, ErrCorruptStream
+		}
+		if acc&1 == 0 {
+			run := bits.TrailingZeros64(acc)
+			if run > int(accBits) {
+				run = int(accBits)
+			}
+			if rem := blockRows - i; run > rem {
+				run = rem
+			}
+			acc >>= uint(run)
+			accBits -= uint(run)
+			for k := 0; k < run; k++ {
+				prevVal += prevDelta
+				dst[i+k] = int64(prevVal)
+			}
+			i += run
+			continue
+		}
+		ones := bits.TrailingZeros64(^acc)
+		var d2 uint64
+		switch ones {
+		case 1:
+			if accBits < 9 {
+				return 0, 0, ErrCorruptStream
+			}
+			d2 = uint64(zigzagDecode64((acc>>2)&0x7F)) + 1
+			acc >>= 9
+			accBits -= 9
+		case 2:
+			if accBits < 13 {
+				return 0, 0, ErrCorruptStream
+			}
+			d2 = uint64(zigzagDecode64((acc >> 3) & 0x3FF))
+			acc >>= 13
+			accBits -= 13
+		case 3:
+			if accBits < 18 {
+				return 0, 0, ErrCorruptStream
+			}
+			d2 = uint64(zigzagDecode64((acc >> 4) & 0x3FFF))
+			acc >>= 18
+			accBits -= 18
+		default:
+			if accBits < 4 {
+				return 0, 0, ErrCorruptStream
+			}
+			acc >>= 4
+			accBits -= 4
+			if accBits == 0 {
+				if pos+8 > len(bitsData) {
+					return 0, 0, ErrCorruptStream
+				}
+				d2 = binary.LittleEndian.Uint64(bitsData[pos:])
+				pos += 8
+			} else {
+				for accBits <= 56 && pos < len(bitsData) {
+					acc |= uint64(bitsData[pos]) << accBits
+					pos++
+					accBits += 8
+				}
+				if accBits == 64 {
+					d2 = acc
+					acc = 0
+					accBits = 0
+				} else {
+					if pos >= len(bitsData) {
+						return 0, 0, ErrCorruptStream
+					}
+					need := 64 - accBits
+					b := uint64(bitsData[pos])
+					pos++
+					mask := (uint64(1) << need) - 1
+					d2 = acc | ((b & mask) << accBits)
+					acc = b >> need
+					accBits = 8 - need
+				}
+			}
 		}
 		delta := prevDelta + d2
-		curVal := prevVal + delta
-		dst[i] = int64(curVal)
+		prevVal += delta
+		dst[i] = int64(prevVal)
 		prevDelta = delta
-		prevVal = curVal
+		i++
 	}
-	if r.pos != len(r.data) || (r.acc != 0 && r.accBits > 0) {
-		// Unused padding bits in the final byte must be zero; all bytes must be consumed.
-		if r.pos != len(r.data) {
-			return 0, 0, ErrCorruptStream
-		}
+	if pos != len(bitsData) || accBits >= 8 {
+		return 0, 0, ErrCorruptStream
 	}
 	return minVal, maxVal, nil
+}
+
+// decodeDoDRange validates the EncDoD header once and decodes only mini-blocks
+// overlapping [rowStart, rowStart+rowCount) into dst[:rowCount]. When hasNulls
+// is true, nullData must hold at least NullWords(totalRows)*8 bytes.
+func decodeDoDRange(totalRows, rowStart, rowCount int, nullData []byte, hasNulls bool, data []byte, dst []int64) error {
+	if rowCount <= 0 {
+		return nil
+	}
+	if rowStart < 0 || rowStart > totalRows || rowCount > totalRows-rowStart || len(dst) < rowCount {
+		return ErrBoundsExceeded
+	}
+	numBlocks, blocksStart, err := validateDoDHeader(data, totalRows)
+	if err != nil {
+		return err
+	}
+	firstB := rowStart >> 6
+	lastB := (rowStart + rowCount - 1) >> 6
+	var tmp [dodMiniBlockRows]int64
+	outPos := 0
+	for b := firstB; b <= lastB; b++ {
+		blockData, err := dodBlockSlice(data, numBlocks, blocksStart, b)
+		if err != nil {
+			return err
+		}
+		bStart := b << 6
+		bRows := totalRows - bStart
+		if bRows > dodMiniBlockRows {
+			bRows = dodMiniBlockRows
+		}
+		var nw uint64
+		if hasNulls {
+			nw = binary.LittleEndian.Uint64(nullData[b*8 : b*8+8])
+			if bRows < 64 {
+				nw &= (uint64(1) << uint(bRows)) - 1
+			}
+		}
+		lo := 0
+		if bStart < rowStart {
+			lo = rowStart - bStart
+		}
+		hi := bRows
+		if bStart+hi > rowStart+rowCount {
+			hi = rowStart + rowCount - bStart
+		}
+		if lo == 0 && hi == bRows {
+			if _, _, err := decodeDoDBlock(blockData, bRows, nw, dst[outPos:outPos+bRows]); err != nil {
+				return err
+			}
+			outPos += bRows
+		} else {
+			if _, _, err := decodeDoDBlock(blockData, bRows, nw, tmp[:bRows]); err != nil {
+				return err
+			}
+			outPos += copy(dst[outPos:], tmp[lo:hi])
+		}
+	}
+	return nil
 }
 
 func validateDoDHeader(data []byte, rows int) (numBlocks int, blocksStart int, err error) {
