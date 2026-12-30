@@ -96,28 +96,24 @@ func (dst *Batch) decodeProjected(src []byte, cols []int, rowIdx *int, verifyCRC
 	if err != nil {
 		return err
 	}
-	var spans []stripeColSpan
 	if cols != nil {
 		var stack [64]stripeColSpan
-		spans = growScratch(stack[:], numCols)
+		spans := growScratch(stack[:], numCols)
 		if err := parseStripeColSpans(src, numCols, spans); err != nil {
 			return err
 		}
+		return dst.decodeProjectedFromSpans(src, spans, rows, cols, rowIdx)
 	}
 
 	dst.prepareDecode(outRows, outCols)
 	pos := stripeHeaderSize
 	for i := range outCols {
-		var sp stripeColSpan
-		if cols == nil {
-			sp, pos, err = parseStripeColSpan(src, pos)
-			if err != nil {
-				dst.Reset()
-				return err
-			}
-		} else {
-			sp = spans[cols[i]]
+		sp, next, err := parseStripeColSpan(src, pos)
+		if err != nil {
+			dst.Reset()
+			return err
 		}
+		pos = next
 		col := &dst.Cols[i]
 		col.setStripeMetadata(src, &sp)
 		payload := src[sp.payloadStart:sp.payloadEnd]
@@ -132,9 +128,45 @@ func (dst *Batch) decodeProjected(src []byte, cols []int, rowIdx *int, verifyCRC
 			return err
 		}
 	}
-	if cols == nil && pos != len(src) {
+	if pos != len(src) {
 		dst.Reset()
 		return ErrCorruptStream
+	}
+	return nil
+}
+
+func (dst *Batch) decodeProjectedFromSpans(src []byte, spans []stripeColSpan, rows int, cols []int, rowIdx *int) error {
+	outRows := rows
+	if rowIdx != nil {
+		if *rowIdx < 0 || *rowIdx >= rows {
+			return ErrInvalidBatch
+		}
+		outRows = 1
+	}
+	outCols, err := projectionSize(cols, len(spans))
+	if err != nil {
+		return err
+	}
+	dst.prepareDecode(outRows, outCols)
+	for i := range outCols {
+		idx := i
+		if cols != nil {
+			idx = cols[i]
+		}
+		sp := spans[idx]
+		col := &dst.Cols[i]
+		col.setStripeMetadata(src, &sp)
+		payload := src[sp.payloadStart:sp.payloadEnd]
+		if rowIdx == nil {
+			col.Rows = rows
+			err = dst.decodeColumn(col, sp.enc, sp.colFlags, rows, payload)
+		} else {
+			err = dst.decodeColumnRow(col, sp.enc, sp.colFlags, rows, *rowIdx, payload)
+		}
+		if err != nil {
+			dst.Reset()
+			return err
+		}
 	}
 	return nil
 }
@@ -165,13 +197,23 @@ func (dst *Batch) decodeWideChunk(src []byte, rowStart, rowCount int, cols []int
 	if rowStart == 0 && rowCount == rows {
 		return DecodeBatchProjectedTrustedCRCInto(dst, src, cols)
 	}
-	outCols, err := projectionSize(cols, numCols)
-	if err != nil {
-		return err
-	}
 	var stack [64]stripeColSpan
 	spans := growScratch(stack[:], numCols)
 	if err := parseStripeColSpans(src, numCols, spans); err != nil {
+		return err
+	}
+	return dst.decodeWideChunkWithSpans(src, spans, rows, rowStart, rowCount, cols, batch, full)
+}
+
+func (dst *Batch) decodeWideChunkWithSpans(src []byte, spans []stripeColSpan, rows, rowStart, rowCount int, cols []int, batch *Batch, full *Column) error {
+	if rowStart < 0 || rowCount < 0 || rowCount > MaxBatchRows || rowStart > rows || rowCount > rows-rowStart {
+		return ErrBoundsExceeded
+	}
+	if rowStart == 0 && rowCount == rows {
+		return dst.decodeProjectedFromSpans(src, spans, rows, cols, nil)
+	}
+	outCols, err := projectionSize(cols, len(spans))
+	if err != nil {
 		return err
 	}
 	dst.prepareDecode(rowCount, outCols)

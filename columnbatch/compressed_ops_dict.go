@@ -184,6 +184,23 @@ type EncodedDictCodeMap struct {
 }
 
 // BuildEncodedDictCodeMap matches |D_build| vs |D_probe| via CanonicalHash64
+// across two already-verified stripes without re-running CRC32C.
+func (vs *VerifiedStripe) BuildEncodedDictCodeMap(
+	buildCol int,
+	probe *VerifiedStripe, probeCol int,
+	dst *EncodedDictCodeMap,
+	sc *CompressedOpScratch,
+) (bool, error) {
+	if dst == nil || vs == nil || probe == nil {
+		return false, ErrInvalidBatch
+	}
+	if buildCol < 0 || buildCol >= len(vs.cols) || probeCol < 0 || probeCol >= len(probe.cols) {
+		return false, ErrBoundsExceeded
+	}
+	return buildEncodedDictCodeMapCols(&vs.cols[buildCol], &probe.cols[probeCol], dst, sc)
+}
+
+// BuildEncodedDictCodeMap matches |D_build| vs |D_probe| via CanonicalHash64
 // values and verifies exact equality on hash match across all combinations of
 // EncDict, EncRLE, and EncConst.
 func BuildEncodedDictCodeMap(
@@ -203,6 +220,14 @@ func BuildEncodedDictCodeMap(
 	if err != nil {
 		return false, err
 	}
+	return buildEncodedDictCodeMapCols(&bci, &pci, dst, sc)
+}
+
+func buildEncodedDictCodeMapCols(
+	bci, pci *stripeColInfo,
+	dst *EncodedDictCodeMap,
+	sc *CompressedOpScratch,
+) (bool, error) {
 	if bci.colType != pci.colType {
 		return false, nil
 	}
