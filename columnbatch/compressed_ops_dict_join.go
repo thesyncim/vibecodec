@@ -277,6 +277,36 @@ func (pci *stripeColInfo) joinSemiAntiDictBW8(
 //
 // NULL policy: NULL rows never match in Inner/Semi and are excluded from Anti
 // here (SQL NOT EXISTS / NOT IN require separate 3VL NULL-probe handling).
+// JoinEncodedDict runs Inner, Semi, or Anti equi-JOIN on two already-verified
+// stripes without re-running CRC32C.
+func (vs *VerifiedStripe) JoinEncodedDict(
+	buildCol int,
+	probe *VerifiedStripe, probeCol int,
+	mode JoinMode,
+	codeMap *EncodedDictCodeMap,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
+	dst = dst[:0]
+	if vs == nil || probe == nil {
+		return dst, false, ErrInvalidBatch
+	}
+	if buildCol < 0 || buildCol >= len(vs.cols) || probeCol < 0 || probeCol >= len(probe.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	if codeMap == nil {
+		ok, err := buildEncodedDictCodeMapCols(&vs.cols[buildCol], &probe.cols[probeCol], &sc.codeMap, sc)
+		if err != nil || !ok {
+			return dst, ok, err
+		}
+		codeMap = &sc.codeMap
+	}
+	return joinEncodedDictCols(&vs.cols[buildCol], &probe.cols[probeCol], mode, codeMap, dst, sc)
+}
+
 func JoinEncodedDictStripes(
 	buildStripe []byte, buildCol int,
 	probeStripe []byte, probeCol int,
@@ -305,6 +335,16 @@ func JoinEncodedDictStripes(
 	if err != nil {
 		return dst, false, err
 	}
+	return joinEncodedDictCols(&bci, &pci, mode, codeMap, dst, sc)
+}
+
+func joinEncodedDictCols(
+	bci, pci *stripeColInfo,
+	mode JoinMode,
+	codeMap *EncodedDictCodeMap,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
 	if bci.colType != pci.colType {
 		return dst, false, nil
 	}
@@ -506,6 +546,32 @@ func JoinEncodedDictStripes(
 // emitting matching (BuildRow, ProbeRow) pairs in strictly ascending ProbeRow order.
 // For EncRLE, runs are intersected directly with sel via two-pointer scan in
 // O(runs + |sel|) time with zero full-block expansion.
+// ProbeEncodedDictSelected probes only the strictly ascending rows in sel on
+// two already-verified stripes without re-running CRC32C.
+func (vs *VerifiedStripe) ProbeEncodedDictSelected(
+	buildCol int,
+	probe *VerifiedStripe, probeCol int,
+	sel []uint32,
+	codeMap *EncodedDictCodeMap,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
+	dst = dst[:0]
+	if len(sel) == 0 {
+		return dst, true, nil
+	}
+	if vs == nil || probe == nil || codeMap == nil || len(codeMap.ProbeToBuild) == 0 {
+		return dst, false, nil
+	}
+	if buildCol < 0 || buildCol >= len(vs.cols) || probeCol < 0 || probeCol >= len(probe.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	return probeEncodedDictSelectedCols(&vs.cols[buildCol], &probe.cols[probeCol], sel, codeMap, dst, sc)
+}
+
 func ProbeEncodedDictSelected(
 	dimStripe []byte,
 	dimCol int,
@@ -534,6 +600,16 @@ func ProbeEncodedDictSelected(
 	if err != nil {
 		return dst, false, err
 	}
+	return probeEncodedDictSelectedCols(&bci, &pci, sel, codeMap, dst, sc)
+}
+
+func probeEncodedDictSelectedCols(
+	bci, pci *stripeColInfo,
+	sel []uint32,
+	codeMap *EncodedDictCodeMap,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
 	if bci.colType != pci.colType || bci.rows == 0 || pci.rows == 0 || bci.allNull || pci.allNull {
 		return dst, true, nil
 	}

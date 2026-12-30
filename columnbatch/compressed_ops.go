@@ -222,16 +222,19 @@ func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error
 	return nil
 }
 
-// VerifiedStripe caches validated VCSB header and column metadata after ONE
-// CRC32C check so multi-predicate evaluation validates each immutable stripe
-// exactly once instead of once per predicate.
+// VerifiedStripe caches validated VCSB header, backing slice, and column
+// metadata/spans after ONE CRC32C check so multi-predicate, decode, and join
+// operators validate each immutable stripe exactly once.
 type VerifiedStripe struct {
-	rows int
-	cols []stripeColInfo
+	src   []byte
+	rows  int
+	cols  []stripeColInfo
+	spans []stripeColSpan
 }
 
 // OpenVerifiedStripe validates magic, version, flags, bounds, column framing,
-// and CRC32C once, populating dst for zero-CRC multi-predicate evaluation.
+// and CRC32C once, populating dst for zero-CRC reuse across predicates, decode,
+// and joins.
 func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
 	if dst == nil {
 		return ErrInvalidBatch
@@ -241,20 +244,60 @@ func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
 		return err
 	}
 	dst.cols = growScratch(dst.cols, numCols)
+	dst.spans = growScratch(dst.spans, numCols)
 	pos := stripeHeaderSize
 	for i := 0; i < numCols; i++ {
-		ci, nextPos, err := parseStripeColEntry(src, pos, rows)
+		sp, next, err := parseStripeColSpan(src, pos)
 		if err != nil {
 			return err
 		}
+		payload := src[sp.payloadStart:sp.payloadEnd]
+		ci := stripeColInfo{
+			rows:     rows,
+			colType:  sp.colType,
+			enc:      sp.enc,
+			colFlags: sp.colFlags,
+			scale:    sp.scale,
+			data:     payload,
+		}
+		if rows > 0 {
+			switch sp.colFlags {
+			case colFlagAllNull:
+				ci.hasNulls = true
+				ci.allNull = true
+			case 0:
+				nb := NullWords(rows) * 8
+				if len(payload) < nb {
+					return ErrCorruptStream
+				}
+				ci.hasNulls = true
+				ci.nullData = payload[:nb]
+				ci.data = payload[nb:]
+			}
+		}
+		dst.spans[i] = sp
 		dst.cols[i] = ci
-		pos = nextPos
+		pos = next
 	}
 	if pos != len(src) {
 		return ErrCorruptStream
 	}
+	dst.src = src
 	dst.rows = rows
 	return nil
+}
+
+// SourceBytes returns the immutable backing slice bound to this VerifiedStripe.
+func (vs *VerifiedStripe) SourceBytes() []byte { return vs.src }
+
+// ColLayout returns the physical encoding, column type, null flags, and data
+// payload slice for colIdx without re-validating CRC32C.
+func (vs *VerifiedStripe) ColLayout(colIdx int) (enc Encoding, colType ColType, hasNulls, allNull bool, data []byte, ok bool) {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return 0, 0, false, false, nil, false
+	}
+	ci := &vs.cols[colIdx]
+	return ci.enc, ci.colType, ci.hasNulls, ci.allNull, ci.data, true
 }
 
 // Rows returns the row count of the verified stripe.

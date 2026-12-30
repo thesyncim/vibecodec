@@ -627,6 +627,50 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 	return nil
 }
 
+// DecodeSelectedRowsInto decodes only the strictly ascending rows in sel for
+// projCols from an already-verified stripe without re-running CRC32C or
+// re-walking column headers.
+func (vs *VerifiedStripe) DecodeSelectedRowsInto(
+	dst *Batch,
+	sel []uint32,
+	projCols []int,
+	sc *CompressedOpScratch,
+) error {
+	if dst == nil || vs == nil || len(vs.src) == 0 {
+		return ErrInvalidBatch
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	if err := validateSelection(sel, vs.rows); err != nil {
+		return err
+	}
+	outCols, err := projectionSize(projCols, len(vs.spans))
+	if err != nil {
+		return err
+	}
+	dst.prepareDecode(len(sel), outCols)
+	return dst.decodeSelection(vs.src, vs.spans, vs.rows, sel, projCols, sc)
+}
+
+// DecodeWideChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)
+// for cols from an already-verified stripe without re-running CRC32C or
+// re-walking column headers.
+func (vs *VerifiedStripe) DecodeWideChunkWithScratchInto(
+	dst *Batch,
+	rowStart, rowCount int,
+	cols []int,
+	sc *CompressedOpScratch,
+) error {
+	if dst == nil || vs == nil || len(vs.src) == 0 {
+		return ErrInvalidBatch
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	return dst.decodeWideChunkWithSpans(vs.src, vs.spans, vs.rows, rowStart, rowCount, cols, &sc.wideBatch, &sc.wideCol)
+}
+
 // DecodeWideStripeChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)
 // for cols (nil for all) from a standard or wide VCSB stripe into dst, reusing
 // sc.wideBatch and sc.wideCol so steady-state chunk decodes achieve 0 B/op, 0 allocs/op.
