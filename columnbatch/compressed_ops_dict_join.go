@@ -264,10 +264,19 @@ func (pci *stripeColInfo) joinSemiAntiDictBW8(
 	return dst, nil
 }
 
-// JoinEncodedDictStripes executes Inner, Semi, or Anti equi-JOIN directly on
-// EncDict integer codes, EncRLE runs (O(runs)), or EncConst stripes (O(1)) —
-// zero string decoding and zero row-level hashing.
-// NULL rows never match in Inner/Semi and are excluded from Anti.
+// JoinEncodedDictStripes executes Inner, Semi, or Anti equi-JOIN on a single
+// (buildStripe, probeStripe) pair directly on EncDict integer codes, EncRLE
+// runs (O(runs)), or EncConst stripes (O(1)) — zero string decoding and zero
+// row-level hashing.
+//
+// Scope contract: this primitive operates on ONE build stripe against ONE probe
+// stripe. Whole-relation Semi/Anti joins across multiple build stripes MUST NOT
+// sum per-stripe Semi/Anti counts; callers must intersect eligible probe rows
+// with the union of matching probe bits across all build stripes (emitting
+// E & H for Semi and E & ^H for Anti).
+//
+// NULL policy: NULL rows never match in Inner/Semi and are excluded from Anti
+// here (SQL NOT EXISTS / NOT IN require separate 3VL NULL-probe handling).
 func JoinEncodedDictStripes(
 	buildStripe []byte, buildCol int,
 	probeStripe []byte, probeCol int,
