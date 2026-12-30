@@ -1,13 +1,16 @@
 // Package compactprimary implements storage-independent wire codecs, SIMD
 // batch decoders, stamp sections, union-template shape coding, VCC1
 // cross-column hole rendering, typed bulk-ingest encoding, VKL1-accelerated
-// key lookup, and JSON template subfield resolution for VCS1 compact primary
-// stripes.
+// key lookup, JSON template subfield resolution, stripe shape geometry,
+// strict integer-group visitors, min/max summary framing, conservative scalar
+// replacement bounds, column-preserving merge helpers, union column
+// projection, and fast scan formatters for VCS1 compact primary stripes.
 //
-// All code in this package is pure Go, zero-CGO, and zero-unsafe, building
-// directly on compactstream, tabledict, vkl1, vibejson, and vibekit/orderedkey
-// with optional Go 1.27 GOEXPERIMENT=simd (NEON/AVX2) kernels and bit-identical
-// scalar fallbacks.
+// All code in this package is pure Go and zero-CGO (using unsafe.Sizeof only
+// for scratch byte accounting, with zero unsafe.Pointer), building directly on
+// compactstream, structuralfsst, tabledict, vkl1, vibejson, and
+// vibekit/orderedkey with optional Go 1.27 GOEXPERIMENT=simd (NEON/AVX2)
+// kernels and bit-identical scalar fallbacks.
 package compactprimary
 
 import (
