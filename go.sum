@@ -6,9 +6,15 @@ github.com/thesyncim/vibedb-corpus v0.3.1 h1:8NNNVteiVRdLp8vU0dc++bk630tppD6ontc
 github.com/thesyncim/vibedb-corpus v0.3.1/go.mod h1:kHv1q+j7Otp9+TKu5hN+Fe1IJKvqPtELAgMmuytIESw=
 github.com/thesyncim/vibejson v0.11.1 h1:4OTWBxAhuIeGa07DjgPv3fX6Ee7tNBNVVMMi6/u9Yr4=
 github.com/thesyncim/vibejson v0.11.1/go.mod h1:G4TBr+6QraiYUM7Uk/yGu+G37rCM3lvqemndeNWQO6o=
+github.com/thesyncim/vibejson v0.12.0 h1:1JhzE88dq5i3m1yLm6d6dYyVpF7snWY7n48eHd8Vc3g=
+github.com/thesyncim/vibejson v0.12.0/go.mod h1:G4TBr+6QraiYUM7Uk/yGu+G37rCM3lvqemndeNWQO6o=
 github.com/thesyncim/vibekit v0.3.1 h1:fWQeelpc8fBRTmxt82bHd0EkvNNlL5zw5OsBxjSFae8=
 github.com/thesyncim/vibekit v0.3.1/go.mod h1:cbNr7lM4NZyQiASe4iuHVTgdmNffSlAm4eJ2NtABBlU=
+github.com/thesyncim/vibekit v0.10.0 h1:I0+IQ0rjtuVoTb4yr20l9evzVOeKxjUUDUC71g/qeKA=
+github.com/thesyncim/vibekit v0.10.0/go.mod h1:cbNr7lM4NZyQiASe4iuHVTgdmNffSlAm4eJ2NtABBlU=
 github.com/thesyncim/vibemem v0.2.0 h1:lAu/8Kh0qUEbsKIwgVsz43HzlIfggviA437uaC34DVs=
 github.com/thesyncim/vibemem v0.2.0/go.mod h1:IioTVigKCq5kOPlKt01bXxQ6sw46s+U/SXEtQccQDyE=
+github.com/thesyncim/vibemem v0.4.0 h1:mwbTIJ3l4UAmy/+YxQ8s5atl4yVP7HlrUFMzuWyKfnc=
+github.com/thesyncim/vibemem v0.4.0/go.mod h1:IioTVigKCq5kOPlKt01bXxQ6sw46s+U/SXEtQccQDyE=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
 golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
