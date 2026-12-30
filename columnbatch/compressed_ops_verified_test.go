@@ -115,6 +115,135 @@ func TestVerifiedStripeReuseParityAndZeroAlloc(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("warm VerifiedStripe bind+probe allocs=%.2f want 0", allocs)
 	}
+
+	// Warm 0-alloc checks for AccumulateDictCodeFreq and SumTranslatedDictFreq.
+	var fv DictFreqView
+	if ok, err := vs.AccumulateDictCodeFreq(1, sel, true, &fv, &sc); err != nil || !ok {
+		t.Fatalf("AccumulateDictCodeFreq warmup: ok=%v err=%v", ok, err)
+	}
+	codeFreq := make([]uint64, fv.DictCount())
+	for _, code := range fv.Touched {
+		codeFreq[code] = fv.Counts[code]
+	}
+	if _, ov, ok, err := vs.SumTranslatedDictFreq(1, sel, true, codeFreq, &sc); err != nil || !ok || ov {
+		t.Fatalf("SumTranslatedDictFreq warmup: ok=%v ov=%v err=%v", ok, ov, err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		ok, e := vs.AccumulateDictCodeFreq(1, sel, true, &fv, &sc)
+		if e != nil || !ok {
+			t.Fatalf("AccumulateDictCodeFreq: ok=%v err=%v", ok, e)
+		}
+		_, ov, ok, e := vs.SumTranslatedDictFreq(1, sel, true, codeFreq, &sc)
+		if e != nil || !ok || ov {
+			t.Fatalf("SumTranslatedDictFreq: ok=%v ov=%v err=%v", ok, ov, e)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm freq join helpers allocs=%.2f want 0", allocs)
+	}
+}
+
+func FuzzVerifiedStripeFreqJoin(f *testing.F) {
+	f.Add([]byte{0, 1, 2, 1, 0, 3, 2, 0}, []byte{0x10}, []byte{0x5b}, uint8(0))
+	f.Add([]byte{7, 7, 7, 7, 7, 7, 7, 7}, []byte{0x01}, []byte{0xff}, uint8(1))
+	f.Add([]byte{0, 0, 1, 1, 1, 2, 2, 2, 3, 3}, []byte{0x84, 0x01}, []byte{0xaa, 0x03}, uint8(2))
+	f.Add([]byte{}, []byte{}, []byte{}, uint8(0))
+	f.Fuzz(func(t *testing.T, keys []byte, nullMask []byte, selMask []byte, mode uint8) {
+		if len(keys) > 256 {
+			keys = keys[:256]
+		}
+		rows := len(keys)
+		b := GetBatch()
+		defer PutBatch(b)
+		b.ResetSchema(ColSpec{Name: "k", Type: TypeBytes})
+		vals := make([]string, rows)
+		isNull := make([]bool, rows)
+		dict := []string{"alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta"}
+		for r := range rows {
+			if len(nullMask) > 0 && (nullMask[r%len(nullMask)]>>uint(r&7))&1 != 0 {
+				b.Cols[0].AppendNull()
+				isNull[r] = true
+				continue
+			}
+			var s string
+			switch mode % 3 {
+			case 0: // EncConst-friendly / low-card
+				s = dict[int(keys[r])%2]
+			case 1: // EncRLE-friendly
+				s = dict[int(keys[r/4])%4]
+			default: // EncDict-friendly
+				s = dict[int(keys[r])%len(dict)]
+			}
+			b.Cols[0].AppendBytes([]byte(s))
+			vals[r] = s
+		}
+		b.Rows = rows
+		stripe, err := EncodeBatch(nil, b)
+		if err != nil {
+			t.Fatalf("EncodeBatch: %v", err)
+		}
+		var vs VerifiedStripe
+		if err := OpenVerifiedStripe(stripe, &vs); err != nil {
+			t.Fatalf("OpenVerifiedStripe: %v", err)
+		}
+		hasSel := mode >= 3
+		var sel []uint32
+		if hasSel {
+			for r := range rows {
+				if len(selMask) > 0 && (selMask[r%len(selMask)]>>uint(r&7))&1 != 0 {
+					sel = append(sel, uint32(r))
+				}
+			}
+		}
+		var fv DictFreqView
+		var sc CompressedOpScratch
+		ok, err := vs.AccumulateDictCodeFreq(0, sel, hasSel, &fv, &sc)
+		if err != nil {
+			t.Fatalf("AccumulateDictCodeFreq: %v", err)
+		}
+		if !ok {
+			return
+		}
+		want := make(map[string]uint64)
+		if hasSel {
+			for _, r := range sel {
+				if !isNull[r] {
+					want[vals[r]]++
+				}
+			}
+		} else {
+			for r := range rows {
+				if !isNull[r] {
+					want[vals[r]]++
+				}
+			}
+		}
+		got := make(map[string]uint64, len(fv.Touched))
+		for _, code := range fv.Touched {
+			got[string(fv.BytesAt(code))] += fv.Counts[code]
+		}
+		if len(got) != len(want) {
+			t.Fatalf("freq keys got=%v want=%v (rows=%d hasSel=%v mode=%d)", got, want, rows, hasSel, mode)
+		}
+		for k, wc := range want {
+			if got[k] != wc {
+				t.Fatalf("freq[%q] got=%d want=%d", k, got[k], wc)
+			}
+		}
+		// Check SumTranslatedDictFreq against scalar weighted sum.
+		if fv.DictCount() > 0 {
+			weights := make([]uint64, fv.DictCount())
+			var wantSum uint64
+			for _, code := range fv.Touched {
+				w := uint64(code*3 + 1)
+				weights[code] = w
+				wantSum += fv.Counts[code] * w
+			}
+			gotSum, ov, okS, errS := vs.SumTranslatedDictFreq(0, sel, hasSel, weights, &sc)
+			if errS != nil || !okS || ov || gotSum != wantSum {
+				t.Fatalf("SumTranslatedDictFreq got=%d ov=%v ok=%v err=%v want=%d", gotSum, ov, okS, errS, wantSum)
+			}
+		}
+	})
 }
 
 func BenchmarkStripeBind(b *testing.B) {

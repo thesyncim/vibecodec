@@ -314,3 +314,40 @@ func TestUnifiedTableEncodeZeroAllocAndByteParity(t *testing.T) {
 		t.Fatalf("warm EncodeUnifiedTableInto (XCR1 nulls) allocated %.2f allocs/run, want 0", a)
 	}
 }
+
+func TestEncodeUnifiedTableZeroAllocWarm(t *testing.T) {
+	for _, rows := range []int{16, 64, 256} {
+		gKeys := make([]int64, rows)
+		gSums := make([]int64, rows)
+		gCounts := make([]int64, rows)
+		for i := range rows {
+			gKeys[i] = int64(i)
+			gSums[i] = int64(i*700 + 13)
+			gCounts[i] = int64(4096 / rows)
+		}
+		cols := []UnifiedColumn{
+			{Kind: UnifiedInt64, Ints: gKeys},
+			{Kind: UnifiedInt64, Ints: gSums},
+			{Kind: UnifiedInt64, Ints: gCounts},
+		}
+		var sc UnifiedTableScratch
+		dst := make([]byte, 0, 4096)
+		// Warm up twice so all scratch buffers reach steady capacity.
+		for range 2 {
+			var err error
+			dst, _, err = EncodeUnifiedTableInto(dst[:0], cols, &sc)
+			if err != nil {
+				t.Fatalf("rows=%d warmup: %v", rows, err)
+			}
+		}
+		if a := testing.AllocsPerRun(100, func() {
+			var err error
+			dst, _, err = EncodeUnifiedTableInto(dst[:0], cols, &sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("rows=%d warm EncodeUnifiedTableInto allocated %.2f allocs/run, want 0", rows, a)
+		}
+	}
+}
