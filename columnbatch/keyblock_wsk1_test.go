@@ -10,7 +10,6 @@ import (
 
 func TestLeafHeaderAndKeyBlockRoundTrip(t *testing.T) {
 	want := columnbatch.LeafHeader{
-		Version:      columnbatch.LeafVersion,
 		Flags:        columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagStripeOverflow,
 		ColCount:     12,
 		RowCount:     40,

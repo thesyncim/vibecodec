@@ -490,31 +490,21 @@ func TestStripeFailClosedCorruption(t *testing.T) {
 		}
 	}
 
-	// 4. Bad magic, bad version, bad flags, rows > MaxBatchRows.
+	// 4. Bad magic and out-of-bounds dimensions.
 	badMagic := slices.Clone(encoded)
 	badMagic[0] = 'X'
 	if err := DecodeBatchInto(dst, badMagic); !errors.Is(err, ErrBadMagic) {
 		t.Fatalf("expected ErrBadMagic, got %v", err)
 	}
 
-	for _, unsupportedVer := range []uint8{0, StripeVersion + 1, 99} {
-		badVer := slices.Clone(encoded)
-		badVer[4] = unsupportedVer
-		binary.LittleEndian.PutUint32(badVer[12:16], directoryCRC(badVer[:directorySize(int(binary.LittleEndian.Uint16(badVer[6:])))]))
-		if err := DecodeBatchInto(dst, badVer); !errors.Is(err, ErrBadVersion) {
-			t.Fatalf("version %d: expected ErrBadVersion, got %v", unsupportedVer, err)
-		}
+	badCols := slices.Clone(encoded)
+	binary.LittleEndian.PutUint32(badCols[4:], ^uint32(0))
+	if err := DecodeBatchInto(dst, badCols); !errors.Is(err, ErrBoundsExceeded) {
+		t.Fatalf("expected ErrBoundsExceeded, got %v", err)
 	}
-
-	badFlags := slices.Clone(encoded)
-	badFlags[5] = 1
-	if err := DecodeBatchInto(dst, badFlags); !errors.Is(err, ErrBadFlags) {
-		t.Fatalf("expected ErrBadFlags, got %v", err)
-	}
-
 	tooManyRows := slices.Clone(encoded)
 	binary.LittleEndian.PutUint32(tooManyRows[8:12], MaxBatchRows+1)
-	binary.LittleEndian.PutUint32(tooManyRows[12:16], directoryCRC(tooManyRows[:directorySize(int(binary.LittleEndian.Uint16(tooManyRows[6:])))]))
+	binary.LittleEndian.PutUint32(tooManyRows[12:16], directoryCRC(tooManyRows[:directorySize(int(binary.LittleEndian.Uint32(tooManyRows[4:])))]))
 	if err := DecodeBatchInto(dst, tooManyRows); !errors.Is(err, ErrBoundsExceeded) {
 		t.Fatalf("expected ErrBoundsExceeded, got %v", err)
 	}
@@ -531,8 +521,8 @@ type craftedCol struct {
 
 func buildCraftedStripe(rows uint32, cols ...craftedCol) []byte {
 	var buf []byte
-	buf = append(buf, StripeMagic[0], StripeMagic[1], StripeMagic[2], StripeMagic[3], StripeVersion, 0)
-	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(cols)))
+	buf = append(buf, StripeMagic...)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(cols)))
 	buf = binary.LittleEndian.AppendUint32(buf, rows)
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // CRC placeholder
 	buf = append(buf, make([]byte, len(cols)*stripeEntrySize)...)
@@ -829,7 +819,7 @@ func TestStripeCompressionRatioVsJSON(t *testing.T) {
 
 	rawInt64Bytes := rows * 8 * 4 // 4 int64/decimal columns
 	ratioVsJSON := float64(jsonTotal) / float64(len(stripeBytes))
-	t.Logf("4096-row analytical batch: JSON=%d B, VCSB=%d B (%.2fx smaller than JSON; 4x raw int64 alone=%d B)",
+	t.Logf("4096-row analytical batch: JSON=%d B, VCSD=%d B (%.2fx smaller than JSON; 4x raw int64 alone=%d B)",
 		jsonTotal, len(stripeBytes), ratioVsJSON, rawInt64Bytes)
 	if ratioVsJSON < 5.0 {
 		t.Fatalf("expected >=5x compression vs JSON, got %.2fx", ratioVsJSON)
@@ -858,7 +848,7 @@ func FuzzStripeBatchCodec(f *testing.F) {
 		f.Add(seed)
 	}
 	PutBatch(b)
-	f.Add([]byte("VCSB"))
+	f.Add([]byte("VCSD"))
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {

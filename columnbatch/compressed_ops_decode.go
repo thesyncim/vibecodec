@@ -6,7 +6,7 @@ import (
 )
 
 // DecodeSelectedRowsInto decodes ONLY the strictly ascending row indices in sel
-// for projCols (nil for all) from a standard or wide VCSB stripe into dst.
+// for projCols (nil for all) from a standard or wide VCSD stripe into dst.
 // Unlike DecodeWideStripeChunkWithScratchInto (which inflates <=4096-row chunks),
 // every encoding reads only the selected rows (O(1) for Const/Dict/FOR/Raw,
 // two-pointer sweep for RLE, mini-block-cached for DoD, direct row decode for
@@ -667,7 +667,7 @@ func (vs *VerifiedStripe) DecodeWideChunkWithScratchInto(
 }
 
 // DecodeWideStripeChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)
-// for cols (nil for all) from a standard or wide VCSB stripe into dst, reusing
+// for cols (nil for all) from a standard or wide VCSD stripe into dst, reusing
 // sc.wideBatch and sc.wideCol so steady-state chunk decodes achieve 0 B/op, 0 allocs/op.
 func DecodeWideStripeChunkWithScratchInto(
 	dst *Batch,

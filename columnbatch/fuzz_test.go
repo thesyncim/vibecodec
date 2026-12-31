@@ -25,7 +25,7 @@ func FuzzValidateAndDecodeStripe(f *testing.F) {
 		f.Fatalf("seed encode failed: %v", err)
 	}
 	f.Add(seed)
-	f.Add([]byte("VCSB\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+	f.Add([]byte("VCSD\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
 	f.Add([]byte{})
 
 	dst := columnbatch.GetBatch()

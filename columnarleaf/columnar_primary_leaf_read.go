@@ -20,7 +20,7 @@ func (v ColumnarPrimaryLeafView) NumCols() int { return v.cols }
 // IsWide reports whether this leaf carries wide WSK1 skip metadata.
 func (v ColumnarPrimaryLeafView) IsWide() bool { return v.flags&columnarFlagWideSkip != 0 }
 
-// HasStripeOverflow reports whether the VCSB stripe lives in PageOverflow extents.
+// HasStripeOverflow reports whether the VCSD stripe lives in PageOverflow extents.
 func (v ColumnarPrimaryLeafView) HasStripeOverflow() bool {
 	return v.flags&columnarFlagStripeOverflow != 0
 }
@@ -33,7 +33,7 @@ func (v ColumnarPrimaryLeafView) HasKeysOverflow() bool {
 // StripeOverflowHead returns the head PageRef of the stripe overflow chain.
 func (v ColumnarPrimaryLeafView) StripeOverflowHead() PageRef { return v.stripeOverflowHead }
 
-// StripeTotalBytes returns the total length of the VCSB stripe payload.
+// StripeTotalBytes returns the total length of the VCSD stripe payload.
 func (v ColumnarPrimaryLeafView) StripeTotalBytes() uint32 {
 	if v.HasStripeOverflow() {
 		return v.stripeTotal
@@ -60,7 +60,7 @@ func (v ColumnarPrimaryLeafView) ExtLastKey() ([]byte, bool) {
 	return nil, false
 }
 
-// InlineStripe returns the raw inline VCSB stripe bytes (nil when overflowed).
+// InlineStripe returns the raw inline VCSD stripe bytes (nil when overflowed).
 func (v ColumnarPrimaryLeafView) InlineStripe() []byte { return v.stripeData }
 
 // FirstKey returns a zero-copy slice of the leaf's first key, or (nil, false) if empty.
@@ -173,7 +173,7 @@ func (v *ColumnarPrimaryLeafView) MatchesSchema(batch *columnbatch.Batch) bool {
 	return columnbatch.MatchesStripeSchema(v.stripeData, batch)
 }
 
-// RestampColumnarPrimaryLeafPage copies a validated "VCSB" primary leaf page
+// RestampColumnarPrimaryLeafPage copies a validated "VCLF" primary leaf page
 // into dst, updates its generation and bucket LogicalID, and reseals its
 // CRC32C trailer without decoding or re-encoding the columnar payload.
 func RestampColumnarPrimaryLeafPage(

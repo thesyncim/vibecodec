@@ -7,8 +7,8 @@ Import path: `github.com/thesyncim/vibecodec/columnbatch`
 ### Constants & Sentinel Errors
 
 - `MaxBatchRows = 4096`, `MaxWideStripeRows = 65536`, `MaxBatchCols = 4096`, `NullWordsPerBatch = 64`, `MaxCellLen = (1 << 24) - 1`
-- `StripeVersion uint8 = 2`, `StripeMagic = [4]byte{'V', 'C', 'S', 'B'}`
-- Errors: `ErrCorruptStream`, `ErrBadMagic`, `ErrBadVersion`, `ErrBadFlags`, `ErrBadCRC`, `ErrInvalidBatch`, `ErrInvalidColumn`, `ErrInvalidEncoding`, `ErrBoundsExceeded`
+- `StripeMagic = "VCSD"`
+- Errors: `ErrCorruptStream`, `ErrBadMagic`, `ErrBadFlags`, `ErrBadCRC`, `ErrInvalidBatch`, `ErrInvalidColumn`, `ErrInvalidEncoding`, `ErrBoundsExceeded`
 
 ### Core Types
 
@@ -62,9 +62,9 @@ Import path: `github.com/thesyncim/vibecodec/columnbatch`
 - `AggregateEncodedTimeBuckets`, `AggregateEncodedTimeBucketDict`, `GroupByEncodedDict`
 - `JoinEncodedDictStripes`, `ProbeEncodedDictSelected`, `JoinSmallDimBytesToEncodedFact`, `JoinSmallDimInt64ToEncodedFact`
 
-### VCSB Leaf Header, Key Block & WSK1 Skip Metadata
+### VCLF Leaf Header, Key Block & WSK1 Skip Metadata
 
-- Leaf header: `LeafMagic` (`"VCSB"`), `LeafVersion` (`2`), `LeafHeaderBytes` (`24`), `KeyRestartInterval` (`16`), `MaxLeafKeyBytes` (`256`), `MaxWideStripeBytes` (`4 MiB`), `LeafFlagWideSkip`, `LeafFlagStripeOverflow`, `LeafFlagKeysOverflow`, `LeafFlagOrdinalKeys`, `ValidLeafFlags`, `LeafFlagKnown`, `ErrLeafCorrupt`, `ErrKeyBlockCorrupt`, `LeafHeader`, `EncodeLeafHeader`, `ParseLeafHeader`
+- Leaf header: `LeafMagic` (`"VCLF"`), `LeafHeaderBytes` (`24`), `KeyRestartInterval` (`16`), `MaxLeafKeyBytes` (`256`), `MaxWideStripeBytes` (`4 MiB`), `LeafFlagWideSkip`, `LeafFlagStripeOverflow`, `LeafFlagKeysOverflow`, `LeafFlagOrdinalKeys`, `ValidLeafFlags`, `LeafFlagKnown`, `ErrLeafCorrupt`, `ErrKeyBlockCorrupt`, `LeafHeader`, `EncodeLeafHeader`, `ParseLeafHeader`
 - Key block: `EncodeKeyBlockInto`, `EncodeKeyBlock`, `AppendKeyBlockEntry`, `DecodeFrontKeyDelta`, `ValidateKeyBlock`, `FirstKeyInBlock`, `SeekKeyBlock`, `AppendKeyFromBlock`, `DecodeKeyBlockInto`
 - WSK1 skip & embedded VTT1: `WideSkipMagic` (`"WSK1"`), `WideSkipVersion` (`1`), `WideSkipHeaderBytes` (`12`), `WideSkipMaxBoundBytes` (`64`), `WideSkipMaxInlineVTT1BytesPerCol` (`8 KiB`), `WideSkipMaxTotalBytes` (`56 KiB`), `WideSkipFlag*`, `ErrWideSkipCorrupt`, `WideSkipBuilder` (`BuildMetaInto`, `Reset`), `StripWideSkipVTT1Into`, `WideSkipView` (`OpenWideSkipView`, `Raw`, `Valid`, `ColCount`, `Int64Bounds`, `CanSkipInt64Range`, `CanSkipFloat64Range`, `CanSkipBoolEq`, `BytesMinMax`, `CanSkipBytesRange`, `CanSkipBytesEq`, `CanSkipLike`, `CanSkipTokens`, `HasVTT1`)
 
@@ -473,7 +473,7 @@ Import path: `github.com/thesyncim/vibecodec/tablet`
 
 Import path: `github.com/thesyncim/vibecodec/columnarleaf`
 
-- Constants: `ColumnarPrimaryLeafVersion` (`2`), `ColumnarPrimaryLeafMaxRows`, `ColumnarPrimaryLeafMaxPayload`, `ColumnarWideLeafMaxRows`, `ColumnarWideMaxStripeBytes`, `ColumnarWideSkipMagic` (`"WSK1"`), `ColumnarWideSkipVersion` (`1`), `ColumnarWideSkipMaxBoundBytes` (`64`), `ColumnarWideSkipMaxInlineVTT1BytesPerCol` (`8 << 10`), `ColumnarWideSkipMaxTotalBytes` (`56 << 10`), plus re-exported `tablet` framing constants (`PageHeaderSize`, `PageTrailerSize`, `PageRefSize`, `PhysicalPageQuantum`, `MaxPhysicalPageSize`, `CommonPrimaryLeafNarrowBytes`, `CommonPrimaryLeafMaxExtentBytes`, `CommonPrimaryLeafMaxKeyBytes`, `PrimaryFirstDynamicLogicalID`, `PagePrimaryLeaf`, `PageOverflow`)
+- Constants: `ColumnarPrimaryLeafMaxRows`, `ColumnarPrimaryLeafMaxPayload`, `ColumnarWideLeafMaxRows`, `ColumnarWideMaxStripeBytes`, `ColumnarWideSkipMagic` (`"WSK1"`), `ColumnarWideSkipVersion` (`1`), `ColumnarWideSkipMaxBoundBytes` (`64`), `ColumnarWideSkipMaxInlineVTT1BytesPerCol` (`8 << 10`), `ColumnarWideSkipMaxTotalBytes` (`56 << 10`), plus re-exported `tablet` framing constants (`PageHeaderSize`, `PageTrailerSize`, `PageRefSize`, `PhysicalPageQuantum`, `MaxPhysicalPageSize`, `CommonPrimaryLeafNarrowBytes`, `CommonPrimaryLeafMaxExtentBytes`, `CommonPrimaryLeafMaxKeyBytes`, `PrimaryFirstDynamicLogicalID`, `PagePrimaryLeaf`, `PageOverflow`)
 - Errors: `ErrInvalidWrite`, `ErrCommonPrimaryLeafCorrupt`, `ErrCommonPrimaryLeafFull`
 - Types: `PageHeader`, `PageRef`, `PageKind`, `BucketID` (re-exported from `tablet`), `CommonPrimaryLeafBounds`, `CommonPrimaryLeafHeader`, `ColumnarPrimaryLeafBuilder` (`Size`, `ResetScratch`), `ColumnarPrimaryLeafView` (`Header`, `Len`, `NumCols`, `IsWide`, `HasStripeOverflow`, `HasKeysOverflow`, `StripeOverflowHead`, `StripeTotalBytes`, `KeyOverflowHead`, `KeyBlockTotalBytes`, `ExtLastKey`, `InlineStripe`, `FirstKey`, `FindKey`, `AppendKey`, `DecodeKeysInto`, `DecodeProjectedInto`, `DecodeRowProjectedInto`, `DecodeInto`, `MatchesSchema`, `EncodeAppended`), `ColumnarWideLeafBuilder` (`Reset`), `ColumnarWideLeafView` (`Leaf`, `Rows`, `Cols`, `SkipMeta`, `LastKey`), `WideBlockSkipView` (`Raw`, `Valid`, `ColCount`, `Int64Bounds`, `CanSkipInt64Range`, `CanSkipFloat64Range`, `CanSkipBoolEq`, `CanSkipBytesRange`, `CanSkipBytesEq`, `CanSkipLike`, `CanSkipTokens`, `HasVTT1`)
 - Functions: `CommonPrimaryLeafLogicalID`, `InitPage`, `SealPage`, `OpenPage`, `IsColumnarPrimaryLeafPage`, `ColumnarPrimaryLeafExtentClass`, `BuildColumnarPrimaryLeafPayload`, `EncodeBestColumnarPrimaryLeaf`, `OpenColumnarPrimaryLeaf`, `ValidateColumnarPrimaryLeafLoaded`, `AdmittedCachedColumnarPrimaryLeaf`, `WideKeys`, `ColumnarPrimaryLeafView.OrdinalBase`, `RestampColumnarPrimaryLeafPage`, `EncodeColumnarKeyBlockInto`, `BuildColumnarWideLeafInline`, `BuildColumnarWideLeafExternal`, `OpenColumnarWideLeafView`, `AdmittedCachedColumnarWideLeaf`, `BuildColumnarWideSkipMetaInto`, `StripColumnarWideSkipVTT1Into`, `OpenWideBlockSkipView`

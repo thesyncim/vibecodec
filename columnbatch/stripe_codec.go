@@ -8,7 +8,7 @@ import (
 
 // Columnar stripe format constants.
 const (
-	StripeVersion uint8 = 2
+	StripeMagic = "VCSD"
 
 	// StripeHeaderSize is the fixed prefix required to read the directory size.
 	StripeHeaderSize        = 16
@@ -23,8 +23,6 @@ const (
 	colFlagAllNull  uint8 = 1 << 1
 	colFlagKnown    uint8 = colFlagAllValid | colFlagAllNull
 )
-
-var StripeMagic = [4]byte{'V', 'C', 'S', 'B'}
 
 // Encoding identifies the physical encoding of a column stripe.
 type Encoding uint8
@@ -81,7 +79,6 @@ func (e Encoding) String() string {
 var (
 	ErrCorruptStream   = errors.New("columnbatch: corrupt stripe stream")
 	ErrBadMagic        = errors.New("columnbatch: invalid stripe magic")
-	ErrBadVersion      = errors.New("columnbatch: unsupported stripe version")
 	ErrBadFlags        = errors.New("columnbatch: unsupported stripe flags")
 	ErrBadCRC          = errors.New("columnbatch: stripe CRC32C mismatch")
 	ErrInvalidBatch    = errors.New("columnbatch: invalid batch")
@@ -115,26 +112,20 @@ func stripeDimensions(src []byte, allowWide bool) (numCols, numRows int, err err
 	if len(src) < StripeHeaderSize {
 		return 0, 0, ErrCorruptStream
 	}
-	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
+	if string(src[:4]) != StripeMagic {
 		return 0, 0, ErrBadMagic
 	}
-	if src[4] != StripeVersion {
-		return 0, 0, ErrBadVersion
-	}
-	if src[5] != 0 {
-		return 0, 0, ErrBadFlags
-	}
-	colsU16 := binary.LittleEndian.Uint16(src[6:8])
+	colsU32 := binary.LittleEndian.Uint32(src[4:8])
 	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
 
 	maxRows := uint32(MaxBatchRows)
 	if allowWide {
 		maxRows = MaxWideStripeRows
 	}
-	if int(colsU16) > MaxBatchCols || rowsU32 > maxRows {
+	if colsU32 > MaxBatchCols || rowsU32 > maxRows {
 		return 0, 0, ErrBoundsExceeded
 	}
-	return int(colsU16), int(rowsU32), nil
+	return int(colsU32), int(rowsU32), nil
 }
 
 // MatchesStripeSchema compares the physical types and scales of an admitted stripe.

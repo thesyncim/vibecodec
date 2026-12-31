@@ -331,7 +331,7 @@ func TestAdaptiveCodecsRoundTripAndCompression(t *testing.T) {
 
 	// Inspect stripe column headers to verify each adaptive codec triggered.
 
-	numCols := int(binary.LittleEndian.Uint16(encoded[6:8]))
+	numCols := int(binary.LittleEndian.Uint32(encoded[4:8]))
 	wantEncs := []Encoding{EncDict, EncDict, EncDict, EncALP, EncRLE, EncRLE, EncRLE}
 	if numCols != len(wantEncs) {
 		t.Fatalf("numCols = %d, want %d", numCols, len(wantEncs))

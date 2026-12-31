@@ -15,10 +15,10 @@ const (
 	columnarFlagKeysOverflow   = columnbatch.LeafFlagKeysOverflow
 
 	// ColumnarWideLeafMaxRows is the maximum number of rows stored in one wide
-	// cold "VCSB" block (matching columnbatch.MaxWideStripeRows).
+	// cold "VCLF" block (matching columnbatch.MaxWideStripeRows).
 	ColumnarWideLeafMaxRows = columnbatch.MaxWideStripeRows
 
-	// ColumnarWideMaxStripeBytes bounds the uncompressed VCSB wide stripe payload
+	// ColumnarWideMaxStripeBytes bounds the uncompressed VCSD wide stripe payload
 	// stored inline or in chained <= 64 KiB PageOverflow extents.
 	ColumnarWideMaxStripeBytes = columnbatch.MaxWideStripeBytes
 
@@ -55,7 +55,7 @@ const (
 )
 
 // ColumnarWideLeafBuilder owns reusable scratch buffers for encoding wide
-// "VCSB" primary leaves and their inline WSK1/VTT1 skip metadata.
+// "VCLF" primary leaves and their inline WSK1/VTT1 skip metadata.
 type ColumnarWideLeafBuilder struct {
 	payload    []byte
 	keyBlock   []byte
@@ -92,7 +92,7 @@ func EncodeColumnarKeyBlockInto(dst []byte, keys [][]byte) ([]byte, error) {
 
 func initColumnarWidePayload(
 	builder *ColumnarWideLeafBuilder,
-	flags uint8,
+	flags uint16,
 	colCount, rowCount int,
 	keySecLen, stripeSecLen, skipLen int,
 ) ([]byte, bool) {
@@ -111,8 +111,7 @@ func initColumnarWidePayload(
 		p = make([]byte, n)
 	}
 	copy(p[0:4], columnarPrimaryMagic)
-	p[4] = ColumnarPrimaryLeafVersion
-	p[5] = flags
+	binary.LittleEndian.PutUint16(p[4:6], flags)
 	binary.LittleEndian.PutUint16(p[6:8], uint16(colCount))
 	binary.LittleEndian.PutUint32(p[8:12], uint32(rowCount))
 	binary.LittleEndian.PutUint32(p[12:16], uint32(keySecLen))
@@ -128,7 +127,7 @@ type WideKeys struct {
 	Ordinal bool
 }
 
-func (k WideKeys) flags(rows int) (uint8, error) {
+func (k WideKeys) flags(rows int) (uint16, error) {
 	if !k.Ordinal {
 		return columnarFlagWideSkip, nil
 	}
@@ -138,7 +137,7 @@ func (k WideKeys) flags(rows int) (uint8, error) {
 	return columnarFlagWideSkip | columnbatch.LeafFlagOrdinalKeys, nil
 }
 
-// BuildColumnarWideLeafInline seals a wide "VCSB" leaf 100% inline (zero
+// BuildColumnarWideLeafInline seals a wide "VCLF" leaf 100% inline (zero
 // overflow pages) if header + keyBlock + stripeData + skipMeta fits in
 // CommonPrimaryLeafMaxExtentBytes (64 KiB). Returns (nil, false, nil) if it
 // exceeds 64 KiB so the caller can spill via BuildColumnarWideLeafExternal.
@@ -179,7 +178,7 @@ func BuildColumnarWideLeafInline(
 	return page, true, nil
 }
 
-// BuildColumnarWideLeafExternal seals a <= 64 KiB wide "VCSB" PagePrimaryLeaf
+// BuildColumnarWideLeafExternal seals a <= 64 KiB wide "VCLF" PagePrimaryLeaf
 // whose stripe payload (and optionally keyBlock) resides in chained <= 64 KiB
 // PageOverflow extents inside the same durable table file.
 func BuildColumnarWideLeafExternal(
@@ -278,7 +277,7 @@ func openColumnarWideLeafPayload(
 	corrupt := func(what string) (ColumnarPrimaryLeafView, error) {
 		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: wide columnar leaf %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
-	flags := payload[5]
+	flags := binary.LittleEndian.Uint16(payload[4:6])
 	if flags == 0 || !columnbatch.ValidLeafFlags(flags) {
 		return corrupt("flags")
 	}
@@ -396,13 +395,13 @@ func openColumnarWideLeafPayload(
 }
 
 // ColumnarWideLeafView is a zero-copy immutable view over a validated wide
-// "VCSB" leaf (either inline or backed by chained <= 64 KiB PageOverflow extents).
+// "VCLF" leaf (either inline or backed by chained <= 64 KiB PageOverflow extents).
 type ColumnarWideLeafView struct {
 	ColumnarPrimaryLeafView
 	skip WideBlockSkipView
 }
 
-// OpenColumnarWideLeafView validates and opens a wide (or standard) "VCSB"
+// OpenColumnarWideLeafView validates and opens a wide (or standard) "VCLF"
 // primary leaf from raw page bytes with zero heap allocations.
 func OpenColumnarWideLeafView(
 	src []byte,
@@ -420,7 +419,7 @@ func OpenColumnarWideLeafView(
 }
 
 // AdmittedCachedColumnarWideLeaf opens an already PageCache-admitted wide
-// (or standard) "VCSB" leaf with zero heap allocations.
+// (or standard) "VCLF" leaf with zero heap allocations.
 func AdmittedCachedColumnarWideLeaf(
 	pageHeader PageHeader,
 	payload []byte,

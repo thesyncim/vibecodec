@@ -1,5 +1,5 @@
 // Package columnarleaf provides pure-Go, zero-CGO, zero-unsafe codecs and
-// zero-copy immutable views for "VCSB" typed columnar primary leaves (standard
+// zero-copy immutable views for "VCLF" typed columnar primary leaves (standard
 // and wide WSK1/VTT1 skip-indexed leaves with optional PageOverflow references)
 // with ordinal and restart-anchor key sections.
 package columnarleaf
@@ -93,7 +93,7 @@ func OpenPage(src []byte) (PageHeader, []byte, error) {
 }
 
 // IsColumnarPrimaryLeafPage reports whether page carries a valid SJPAGE00
-// header whose payload begins with the "VCSB" columnar primary leaf magic.
+// header whose payload begins with the "VCLF" columnar primary leaf magic.
 func IsColumnarPrimaryLeafPage(page []byte) bool {
 	header, ok := tablet.DecodePageHeader(page)
 	if !ok {

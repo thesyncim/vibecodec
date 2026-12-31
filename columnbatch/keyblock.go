@@ -8,46 +8,43 @@ import (
 )
 
 const (
-	// LeafMagic identifies a framed VCSB primary-leaf payload.
-	LeafMagic = "VCSB"
-	// LeafVersion is the wire version of the VCSB primary-leaf payload header.
-	LeafVersion = uint8(2)
-	// LeafHeaderBytes is the fixed byte length of a VCSB primary-leaf header:
-	// magic(4) + ver(1) + flags(1) + colCount(2) + rowCount(4) + keySecLen(4) +
+	// LeafMagic identifies a framed VCLF primary-leaf payload.
+	LeafMagic = "VCLF"
+	// LeafHeaderBytes is the fixed byte length of a VCLF primary-leaf header:
+	// magic(4) + flags(2) + colCount(2) + rowCount(4) + keySecLen(4) +
 	// stripeSecLen(4) + skipLen(4).
 	LeafHeaderBytes = 24
 	// KeyRestartInterval is the number of sorted keys between restart anchors.
 	KeyRestartInterval = 16
 	// MaxLeafKeyBytes caps the byte length of any single primary key in a key block.
 	MaxLeafKeyBytes = 256
-	// MaxWideStripeBytes caps an uncompressed VCSB wide stripe payload.
+	// MaxWideStripeBytes caps an uncompressed VCSD wide stripe payload.
 	MaxWideStripeBytes = 4 << 20
 
-	// VCSB primary-leaf flags in header byte 5.
-	LeafFlagWideSkip       uint8 = 1 << 0
-	LeafFlagStripeOverflow uint8 = 1 << 1
-	LeafFlagKeysOverflow   uint8 = 1 << 2
-	LeafFlagOrdinalKeys    uint8 = 1 << 3
-	LeafFlagKnown                = LeafFlagWideSkip | LeafFlagStripeOverflow | LeafFlagKeysOverflow | LeafFlagOrdinalKeys
+	// VCLF primary-leaf flags in header bytes 4 and 5.
+	LeafFlagWideSkip       uint16 = 1 << 0
+	LeafFlagStripeOverflow uint16 = 1 << 1
+	LeafFlagKeysOverflow   uint16 = 1 << 2
+	LeafFlagOrdinalKeys    uint16 = 1 << 3
+	LeafFlagKnown                 = LeafFlagWideSkip | LeafFlagStripeOverflow | LeafFlagKeysOverflow | LeafFlagOrdinalKeys
 )
 
 var (
-	// ErrKeyBlockCorrupt reports a malformed, unsorted, or truncated VCSB key block.
-	ErrKeyBlockCorrupt = errors.New("columnbatch: corrupt VCSB key block")
-	// ErrLeafCorrupt reports a malformed VCSB primary-leaf payload header.
-	ErrLeafCorrupt = errors.New("columnbatch: corrupt VCSB leaf header")
+	// ErrKeyBlockCorrupt reports a malformed, unsorted, or truncated VCLF key block.
+	ErrKeyBlockCorrupt = errors.New("columnbatch: corrupt VCLF key block")
+	// ErrLeafCorrupt reports a malformed VCLF primary-leaf payload header.
+	ErrLeafCorrupt = errors.New("columnbatch: corrupt VCLF leaf header")
 )
 
 // ValidLeafFlags checks the supported primary-leaf section combinations.
-func ValidLeafFlags(flags uint8) bool {
+func ValidLeafFlags(flags uint16) bool {
 	return flags == 0 || flags&^LeafFlagKnown == 0 && flags&LeafFlagWideSkip != 0 &&
 		flags&(LeafFlagOrdinalKeys|LeafFlagKeysOverflow) != LeafFlagOrdinalKeys|LeafFlagKeysOverflow
 }
 
-// LeafHeader holds the decoded 24-byte VCSB primary-leaf payload header.
+// LeafHeader holds the decoded 24-byte VCLF primary-leaf payload header.
 type LeafHeader struct {
-	Version      uint8
-	Flags        uint8
+	Flags        uint16
 	ColCount     uint16
 	RowCount     uint32
 	KeySecLen    uint32
@@ -57,12 +54,11 @@ type LeafHeader struct {
 
 // EncodeLeafHeader writes h into dst[:LeafHeaderBytes].
 func EncodeLeafHeader(dst []byte, h LeafHeader) error {
-	if len(dst) < LeafHeaderBytes || h.Version != LeafVersion || !ValidLeafFlags(h.Flags) {
+	if len(dst) < LeafHeaderBytes || !ValidLeafFlags(h.Flags) {
 		return ErrLeafCorrupt
 	}
 	copy(dst[0:4], LeafMagic)
-	dst[4] = h.Version
-	dst[5] = h.Flags
+	binary.LittleEndian.PutUint16(dst[4:6], h.Flags)
 	binary.LittleEndian.PutUint16(dst[6:8], h.ColCount)
 	binary.LittleEndian.PutUint32(dst[8:12], h.RowCount)
 	binary.LittleEndian.PutUint32(dst[12:16], h.KeySecLen)
@@ -71,17 +67,16 @@ func EncodeLeafHeader(dst []byte, h LeafHeader) error {
 	return nil
 }
 
-// ParseLeafHeader strictly validates and decodes the 24-byte VCSB primary-leaf header.
+// ParseLeafHeader strictly validates and decodes the 24-byte VCLF primary-leaf header.
 func ParseLeafHeader(src []byte) (LeafHeader, error) {
 	if len(src) < LeafHeaderBytes {
 		return LeafHeader{}, fmt.Errorf("%w: short header", ErrLeafCorrupt)
 	}
-	if string(src[0:4]) != LeafMagic || src[4] != LeafVersion || !ValidLeafFlags(src[5]) {
-		return LeafHeader{}, fmt.Errorf("%w: magic/version/flags", ErrLeafCorrupt)
+	if string(src[0:4]) != LeafMagic || !ValidLeafFlags(binary.LittleEndian.Uint16(src[4:6])) {
+		return LeafHeader{}, fmt.Errorf("%w: magic/flags", ErrLeafCorrupt)
 	}
 	return LeafHeader{
-		Version:      src[4],
-		Flags:        src[5],
+		Flags:        binary.LittleEndian.Uint16(src[4:6]),
 		ColCount:     binary.LittleEndian.Uint16(src[6:8]),
 		RowCount:     binary.LittleEndian.Uint32(src[8:12]),
 		KeySecLen:    binary.LittleEndian.Uint32(src[12:16]),
@@ -313,29 +308,22 @@ func SeekKeyBlock(data []byte, rows int, key []byte) (rank int, found, ok bool) 
 	var scratch [MaxLeafKeyBytes]byte
 	candidate := append(scratch[:0], head...)
 	limit := min(lo*KeyRestartInterval, rows)
-	rank = limit
 	for row := block*KeyRestartInterval + 1; row < limit; row++ {
 		shared, n, pos, valid := DecodeFrontKeyDelta(data[:end], cursor, len(candidate))
 		if !valid || n == 0 {
 			return 0, false, false
 		}
 		suffix := data[pos : pos+n]
-		// Equal prefixes cancel in the strict-order check.
-		if bytes.Compare(candidate[shared:], suffix) >= 0 {
-			return 0, false, false
-		}
 		candidate = append(candidate[:shared], suffix...)
 		cursor = pos + n
-		if rank == limit {
-			if cmp := bytes.Compare(candidate, key); cmp >= 0 {
-				rank, found = row, cmp == 0
-			}
+		if cmp := bytes.Compare(candidate, key); cmp >= 0 {
+			return row, cmp == 0, true
 		}
 	}
 	if cursor != end {
 		return 0, false, false
 	}
-	return rank, found, true
+	return limit, false, true
 }
 
 // AppendKeyFromBlock appends the key at row to dst.

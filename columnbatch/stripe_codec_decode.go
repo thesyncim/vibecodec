@@ -15,7 +15,7 @@ func DecodeBatchInto(dst *Batch, src []byte) error {
 }
 
 // DecodeBatchProjectedInto decodes only the requested 0-based column indices
-// from a canonical VCSB stripe into dst, skipping unreferenced columns
+// from a canonical VCSD stripe into dst, skipping unreferenced columns
 // completely. When cols is nil, all columns are decoded (equivalent to
 // DecodeBatchInto). When cols is a non-nil empty slice, 0 columns are decoded
 // and dst.Rows is populated (useful for COUNT(*)).
@@ -125,7 +125,7 @@ func (dst *Batch) decodeColumns(src []byte, numCols, rows int, cols []int, rowId
 }
 
 // DecodeWideStripeChunkInto decodes rows [rowStart, rowStart+rowCount) for the
-// requested columns (nil for all) from a standard or wide VCSB stripe into dst.
+// requested columns (nil for all) from a standard or wide VCSD stripe into dst.
 // rowCount must be <= MaxBatchRows so dst remains a standard cache-resident Batch.
 func DecodeWideStripeChunkInto(dst *Batch, src []byte, rowStart, rowCount int, cols []int) error {
 	var batch Batch

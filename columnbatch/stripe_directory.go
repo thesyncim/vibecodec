@@ -45,7 +45,7 @@ func stripeSpan(prefix []byte, i int) stripeColSpan {
 	pos := directorySize(i)
 	start := 0
 	if i == 0 {
-		start = directorySize(int(binary.LittleEndian.Uint16(prefix[6:])))
+		start = directorySize(int(binary.LittleEndian.Uint32(prefix[4:])))
 	} else {
 		start = int(binary.LittleEndian.Uint32(prefix[pos-stripeEntrySize:]))
 	}

@@ -20,7 +20,7 @@ type dictEntry struct {
 }
 
 // StripeEncoder owns reusable scratch buffers, an LZ4 block compressor, and
-// zero-allocation dictionary tables for encoding canonical VCSB stripes.
+// zero-allocation dictionary tables for encoding canonical VCSD stripes.
 // A StripeEncoder is not safe for concurrent use by multiple goroutines.
 type StripeEncoder struct {
 	rawScratch   []byte
@@ -153,7 +153,7 @@ func (e *StripeEncoder) EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 }
 
 // EncodeWideStripe encodes a WideBatch (up to MaxWideStripeRows = 65536 rows)
-// into a unified VCSB stripe (flags = 0). Standard Batch
+// into a unified VCSD stripe. Standard Batch
 // decoders enforce rows <= MaxBatchRows and fail closed with ErrBoundsExceeded.
 func EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, error) {
 	enc := stripeEncoderPool.Get()
@@ -200,9 +200,7 @@ func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows
 	dst = slices.Grow(dst, size)[:start+size]
 	hdr := dst[start : start+StripeHeaderSize]
 	copy(hdr[0:4], StripeMagic[:])
-	hdr[4] = StripeVersion
-	hdr[5] = 0 // flags
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(cols)))
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(cols)))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
 	for i := range cols {
 		var err error

@@ -4,7 +4,7 @@
 
 ## Package Layout
 
-- `columnbatch` — GC-invisible vectorized batches (`Batch`, `WideBatch`, `Column`), the `VCSB` typed columnar stripe codec, 11 physical encodings, direct compressed-domain filter/aggregate/join/text operators, Go 1.27 `GOEXPERIMENT=simd` kernels (`arm64` NEON, `amd64` AVX2 runtime-gated) with bit-identical scalar fallbacks, and tiered off-heap slab stripe buffers (`vibemem.TieredSlab`).
+- `columnbatch` — GC-invisible vectorized batches (`Batch`, `WideBatch`, `Column`), the `VCSD` typed columnar stripe codec, 11 physical encodings, direct compressed-domain filter/aggregate/join/text operators, Go 1.27 `GOEXPERIMENT=simd` kernels (`arm64` NEON, `amd64` AVX2 runtime-gated) with bit-identical scalar fallbacks, and tiered off-heap slab stripe buffers (`vibemem.TieredSlab`).
 - `colview` — pure stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) for non-owning columnar inspection with bounds checks and 32-bit-safe null bitmap helpers.
 - `pipe` — pointer-free compressed-domain operators over FOR-delta blocks, RLE runs, flat string dictionaries, and functional-dependency mappings, plus 256-way cacheline write-combining radix-partitioned SWAR hash joins and group-by aggregations. Uses `github.com/thesyncim/vibekit/bytemap` for zero-alloc byte-slice lookups.
 - `backupimage` — authenticated `BKI1` streaming backup image codec with chunked LZ4 compression (`github.com/pierrec/lz4/v4`) and Castagnoli CRC-32C integrity verification (`github.com/thesyncim/vibekit/crc32c`).
@@ -33,10 +33,10 @@ Every `Column` stores values in flat scalar slices (`[]int64`, `[]float64`, `[]u
 - Null bitmaps use packed `uint64` words where bit `(row & 63)` of `nulls[row>>6]` is `1` for NULL and `0` for non-NULL. An empty bitmap means no NULLs.
 - Column types (`ColType`): `TypeInt64`, `TypeFloat64`, `TypeBool`, `TypeBytes`, `TypeDecimal`, `TypeDynamic`.
 
-## VCSB Stripe Wire Format
+## VCSD Stripe Wire Format
 
-The 16-byte stripe header contains the magic `VCSB`, version 2, zero flags,
-a little-endian uint16 column count, a uint32 row count and a uint32 CRC32C.
+The 16-byte stripe header contains the magic `VCSD`,
+a little-endian uint32 column count, a uint32 row count and a uint32 CRC32C.
 The checksum covers bytes 0 through 11 followed by the directory.
 
 Each 12-byte little-endian entry holds the absolute exclusive end offset
@@ -46,7 +46,7 @@ encoding (uint8) and scale (int8). Metadata bits 0–8 store name length,
 Column spans begin immediately after the directory. Each span starts at
 the preceding end and the last end must equal the stripe length.
 
-A version 2 primary leaf uses the 24-byte leaf header. Bit 3 denotes a
+A `VCLF` primary leaf uses a 24-byte header with uint16 flags at offset 4. Bit 3 denotes a
 dense key run in a wide leaf. Its entire key section is the eight-byte
 big-endian base. Row i has key base + i. Runs must be nonempty and cannot
 wrap or use external keys. Other keys use sorted restart blocks.
@@ -79,7 +79,7 @@ Each column stripe selects among 11 encodings (`Encoding`):
 
 ## Compressed-Domain Execution
 
-`columnbatch` supports executing predicates, aggregations, projections, and dictionary joins directly on verified `VCSB` stripes without full batch materialization:
+`columnbatch` supports executing predicates, aggregations, projections, and dictionary joins directly on verified `VCSD` stripes without full batch materialization:
 
 - `OpenVerifiedStripe` parses and verifies header/CRC/column bounds once into a reusable `VerifiedStripe`.
 - Range filters: `FilterInt64Range`, `FilterFloat64Range` (also standalone `FilterEncodedInt64Range`, `FilterEncodedFloat64Range`).

@@ -10,13 +10,12 @@ import (
 
 const (
 	columnarPrimaryMagic       = columnbatch.LeafMagic
-	ColumnarPrimaryLeafVersion = columnbatch.LeafVersion
 	columnarPrimaryHeaderBytes = columnbatch.LeafHeaderBytes
 	columnarKeyRestartInterval = columnbatch.KeyRestartInterval
 	ColumnarPrimaryLeafMaxRows = columnbatch.MaxBatchRows
 )
 
-// ColumnarPrimaryLeafBuilder owns reusable scratch buffers for encoding "VCSB"
+// ColumnarPrimaryLeafBuilder owns reusable scratch buffers for encoding "VCLF"
 // typed columnar primary leaves without steady-state heap allocations.
 type ColumnarPrimaryLeafBuilder struct {
 	payload   []byte
@@ -71,7 +70,7 @@ func validateStrictSortedKeys(keys [][]byte, maxRows int, label string) error {
 }
 
 // BuildColumnarPrimaryLeafPayload encodes sorted primary keys and their aligned
-// typed columnar batch into a canonical version-1 "VCSB" primary leaf payload.
+// typed columnar batch into a canonical "VCLF" primary leaf payload.
 // The returned slice borrows builder's internal buffer until the next build.
 func BuildColumnarPrimaryLeafPayload(
 	keys [][]byte,
@@ -117,8 +116,7 @@ func (builder *ColumnarPrimaryLeafBuilder) buildPayload(keyBlock []byte, batch *
 	}
 	p := builder.payload
 	copy(p[0:4], columnarPrimaryMagic)
-	p[4] = ColumnarPrimaryLeafVersion
-	p[5] = 0 // flags
+	binary.LittleEndian.PutUint16(p[4:6], 0)
 	binary.LittleEndian.PutUint16(p[6:8], uint16(len(batch.Cols)))
 	binary.LittleEndian.PutUint32(p[8:12], uint32(rows))
 	binary.LittleEndian.PutUint32(p[12:16], uint32(len(keyBlock)))
@@ -230,12 +228,12 @@ func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeaf
 	return sealColumnarPayload(dst, h, payload)
 }
 
-// ColumnarPrimaryLeafView is a zero-copy immutable view over a validated "VCSB"
+// ColumnarPrimaryLeafView is a zero-copy immutable view over a validated "VCLF"
 // typed columnar PagePrimaryLeaf (standard or wide WSK1/overflow).
 type ColumnarPrimaryLeafView struct {
 	page               []byte
 	header             CommonPrimaryLeafHeader
-	flags              uint8
+	flags              uint16
 	rows               int
 	cols               int
 	keyBlock           []byte
@@ -264,9 +262,9 @@ func validateColumnarSelector(
 	return nil
 }
 
-// OpenColumnarPrimaryLeaf validates and opens a "VCSB" primary leaf from raw
+// OpenColumnarPrimaryLeaf validates and opens a "VCLF" primary leaf from raw
 // page bytes, verifying page CRC32C, page identity/bounds, columnar header,
-// strict key-block ordering/bounds, and embedded VCSB stripe CRC32C/bounds.
+// strict key-block ordering/bounds, and embedded VCSD stripe CRC32C/bounds.
 func OpenColumnarPrimaryLeaf(
 	src []byte,
 	storeID [16]byte,
@@ -294,7 +292,7 @@ func OpenColumnarPrimaryLeaf(
 	return view, nil
 }
 
-// ValidateColumnarPrimaryLeafLoaded validates an already CRC-verified "VCSB"
+// ValidateColumnarPrimaryLeafLoaded validates an already CRC-verified "VCLF"
 // primary leaf payload during PageCache admission without re-hashing the outer page.
 func ValidateColumnarPrimaryLeafLoaded(
 	pageHeader PageHeader,
@@ -316,7 +314,7 @@ func ValidateColumnarPrimaryLeafLoaded(
 	return err
 }
 
-// AdmittedCachedColumnarPrimaryLeaf opens a "VCSB" leaf payload whose enclosing
+// AdmittedCachedColumnarPrimaryLeaf opens a "VCLF" leaf payload whose enclosing
 // page was already checksum- and structure-validated by PageCache admission.
 // It performs zero allocations and skips redundant full-page/stripe re-hashing.
 func AdmittedCachedColumnarPrimaryLeaf(
@@ -372,10 +370,7 @@ func openColumnarPrimaryLeafPayload(
 	if string(payload[0:4]) != columnarPrimaryMagic {
 		return corrupt("magic")
 	}
-	if payload[4] != ColumnarPrimaryLeafVersion {
-		return corrupt("version")
-	}
-	if payload[5] != 0 {
+	if binary.LittleEndian.Uint16(payload[4:6]) != 0 {
 		return openColumnarWideLeafPayload(payload, pageHeader, bucket, fullValidate)
 	}
 	colCount := int(binary.LittleEndian.Uint16(payload[6:8]))

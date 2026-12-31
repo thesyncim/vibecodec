@@ -472,7 +472,7 @@ func TestColumnarWideLeafExternalOverflow(t *testing.T) {
 
 	// Non-zero reserved bytes in overflow ref must fail closed.
 	corrupt := append([]byte(nil), page...)
-	// VCSB header (24 bytes) + PageRef reserved byte offset 29
+	// VCLF header (24 bytes) + PageRef reserved byte offset 29
 	corrupt[columnarleaf.PageHeaderSize+24+29] = 1
 	if _, err := columnarleaf.OpenColumnarWideLeafView(corrupt, storeID, 12, ref, 4, bounds); !errors.Is(err, columnarleaf.ErrCommonPrimaryLeafCorrupt) {
 		t.Fatalf("expected corrupt on non-zero ref reserved byte, got %v", err)
@@ -606,13 +606,13 @@ func TestOrdinalLeaf(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, flags := range []byte{columnbatch.LeafFlagOrdinalKeys, columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagOrdinalKeys | columnbatch.LeafFlagKeysOverflow, 255} {
-			payload[5] = flags
+		for _, flags := range []uint16{columnbatch.LeafFlagOrdinalKeys, columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagOrdinalKeys | columnbatch.LeafFlagKeysOverflow, 255} {
+			binary.LittleEndian.PutUint16(payload[4:6], flags)
 			if _, ok := columnarleaf.AdmittedCachedColumnarWideLeaf(ph, payload, id, 9); ok {
 				t.Fatalf("flags %x", flags)
 			}
 		}
-		payload[5] = columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagOrdinalKeys
+		binary.LittleEndian.PutUint16(payload[4:6], columnbatch.LeafFlagWideSkip|columnbatch.LeafFlagOrdinalKeys)
 		binary.BigEndian.PutUint64(payload[24:], math.MaxUint64)
 		if _, ok := columnarleaf.AdmittedCachedColumnarWideLeaf(ph, payload, id, 9); ok {
 			t.Fatal("admitted wrapping run")

@@ -5,7 +5,7 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 ## Guarantees
 
 - **Go 1.27+, zero CGO**: builds cleanly across `linux/amd64` (`GOEXPERIMENT=simd`), `linux/arm64`, `linux/386`, `windows/amd64`, `windows/arm64`, `windows/386`, and `darwin/arm64`.
-- **Zero `unsafe` in repository source**: all batch storage, SWAR bitset filters, radix hash joins/aggregations, FSST symbol tables, `VCSB` stripe codecs, and `BKI1` backup streams are bounds-safe pure Go.
+- **Zero `unsafe` in repository source**: all batch storage, SWAR bitset filters, radix hash joins/aggregations, FSST symbol tables, `VCSD` stripe codecs, and `BKI1` backup streams are bounds-safe pure Go.
 - **GC-invisible layout**: flat scalar slices (`[]int64`, `[]float64`, `[]uint64`, `[]uint8`, `[]uint32`, `[]byte`) with packed `Arena` refs (`(off << 24) | len`) — zero Go pointers per row or cell.
 - **Zero steady-state allocations**: pooled `Batch`/`StripeEncoder` instances (poison-aware via `vibekit/bufpoison`), shared Castagnoli CRC-32C (`vibekit/crc32c`), reusable `pipe` scratch structs, reusable `backupimage.Codec`/stream buffers, and tiered off-heap slab stripe buffers (`vibemem.TieredSlab`).
 - **Hardware SIMD with bit-identical scalar fallbacks**: optional Go 1.27 `GOEXPERIMENT=simd` (`simd/archsimd`) kernels on `arm64` (NEON) and `amd64` (AVX2 runtime-gated).
@@ -14,7 +14,7 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 
 | Package | Purpose |
 | :--- | :--- |
-| [`columnbatch`](columnbatch/) | GC-invisible vectorized batches (`MaxBatchRows = 4096`, `WideBatch` up to `65536`), `VCSB` stripe/leaf header and restart-anchor front-coded key-block codec, `WSK1`/`VTT1` inline skip metadata, 11 encodings, direct compressed-domain filters/aggregates/joins/text matching, SIMD/SWAR kernels, FOR/Delta bit-packing, and `vibemem.TieredSlab` stripe leasing |
+| [`columnbatch`](columnbatch/) | GC-invisible vectorized batches (`MaxBatchRows = 4096`, `WideBatch` up to `65536`), `VCSD` stripe and `VCLF` leaf headers and restart-anchor front-coded key-block codec, `WSK1`/`VTT1` inline skip metadata, 11 encodings, direct compressed-domain filters/aggregates/joins/text matching, SIMD/SWAR kernels, FOR/Delta bit-packing, and `vibemem.TieredSlab` stripe leasing |
 | [`colview`](colview/) | Pure-stdlib, zero-allocation typed slice view contract (`ColView`, `TableView`, `TableReader`) and 32-bit-safe null bitmap helpers |
 | [`pipe`](pipe/) | Pointer-free compressed-domain execution operators (FOR-delta blocks, RLE aggregates/grouping, dict-code filters/joins/grouping, functional-dependency filters) and 256-way radix-partitioned SWAR hash joins and group-by aggregations |
 | [`backupimage`](backupimage/) | Authenticated `BKI1` streaming backup image codec (`pierrec/lz4/v4` + Castagnoli CRC-32C), framed `Delta` LZ4 block packer/appender/inflater, and `VSP1` split-archive window/ack/chain verification codecs |
@@ -33,7 +33,7 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 | [`vcs1`](vcs1/) | `VST1` columnar statistics block codec (equi-depth histograms, MCVs, HyperLogLog NDV, cross-column correlation metadata) with Castagnoli CRC-32C framing |
 | [`vli1`](vli1/) | Lightweight linear piece model and SWAR ASCII-decimal parser (`ParseASCIIDecimal8SWAR`) with branchless/SIMD upper-bound search and read-only model accessors |
 | [`tablet`](tablet/) | Pure-Go, zero-`unsafe` tablet page-codec and routing suite: `SJPAGE00` framing + Castagnoli CRC-32C trailers + SipHash-1-3 `KeyHashBytes`, `AMLAB000` front-coded `TabletAnchorMap` with `ApplyBatch`, `STRROOT0`/`PagePrimaryAnchor` `SegmentedTabletRouter` with fence geometry planning, 2-/3-level `GlobalTabletCatalog` node/tablet/locator/anchor codecs & admission validators, and persistent COW `ResidentPrimaryRouter` B-tree (`vli1`-accelerated, radix bucket index, seqlock leaf cells, O(1) `ResidentPrimaryRankView`) |
-| [`columnarleaf`](columnarleaf/) | Pure-Go, zero-`unsafe` `VCSB` columnar primary leaf codecs and zero-copy views: standard and wide `WSK1`/`VTT1` skip-indexed leaves (inline or `PageOverflow`-backed), eight-byte ordinal runs with O(1) lookup and restart-anchor key blocks with O(log N) `FindKey`, `EncodeAppended`, `RestampColumnarPrimaryLeafPage`, and `WideBlockSkipView` range/LIKE/token pruning |
+| [`columnarleaf`](columnarleaf/) | Pure-Go, zero-`unsafe` `VCLF` columnar primary leaf codecs and zero-copy views: standard and wide `WSK1`/`VTT1` skip-indexed leaves (inline or `PageOverflow`-backed), eight-byte ordinal runs with O(1) lookup and restart-anchor key blocks with O(log N) `FindKey`, `EncodeAppended`, `RestampColumnarPrimaryLeafPage`, and `WideBlockSkipView` range/LIKE/token pruning |
 | [`topk`](topk/) | Pure-Go, zero-`unsafe`, zero-warm-alloc dynamic threshold-propagating, zone-map block-skipping Top-K engine over `colview` columns with exact PG16 ordering (`ASC`/`DESC`, `NULLS FIRST`/`LAST`, `-0.0 == +0.0`, `NaN > +Inf`, `rowID` tie-break) and late-materialized payload rows |
 | [`vli2`](vli2/) | `VLI2` multi-level Piecewise Geometric Model (PGM) learned index builder and zero-copy CRC-32C validated read view |
 | [`vkl1`](vkl1/) | Exported pointer-free (`noscan`) ephemeral 3-point leaf block locator (`LeafModel`, `LocateFrontBlock`, `LocateAlphaBlock`) for front-coded and alphabet-packed key streams with restart-block galloping verification |
@@ -54,7 +54,7 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 Internal support package:
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.
 
-## Encoding Matrix (`VCSB` version 2)
+## Encoding Matrix (`VCSD`)
 
 | Encoding | ID | Best For |
 | :--- | :---: | :--- |
@@ -70,7 +70,7 @@ Internal support package:
 | `EncFSST` | 10 | Pure-Go bounds-safe Fast Static Symbol Table text compression |
 | `EncTemplate` | 11 | Semi-structured text and log lines (up to 16 templates, 16 typed slots) |
 
-The [stripe directory](docs/architecture.md#vcsb-stripe-wire-format) stores one 12-byte entry per column. A reader can validate the prefix and fetch individual columns with independent CRC32C checks. Full decoders and compressed operators use the same entries.
+The [stripe directory](docs/architecture.md#vcsd-stripe-wire-format) stores one 12-byte entry per column. A reader can validate the prefix and fetch individual columns with independent CRC32C checks. Full decoders and compressed operators use the same entries.
 
 ## Quickstart
 

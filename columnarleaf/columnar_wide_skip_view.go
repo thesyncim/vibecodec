@@ -12,7 +12,7 @@ import (
 )
 
 // WideBlockSkipView is a zero-copy, CRC32C-validated immutable view over an
-// inline WSK1 skip trailer inside a wide "VCSB" leaf.
+// inline WSK1 skip trailer inside a wide "VCLF" leaf.
 type WideBlockSkipView struct {
 	raw      []byte
 	colCount int

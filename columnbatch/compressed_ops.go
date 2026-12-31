@@ -96,7 +96,7 @@ func (sc *CompressedOpScratch) ensureHashTab(minSlots int) []uint64 {
 	return sc.hashTab
 }
 
-// stripeColInfo locates a single column inside a validated standard or wide VCSB stripe.
+// stripeColInfo locates a single column inside a validated standard or wide VCSD stripe.
 type stripeColInfo struct {
 	rows     int
 	colType  ColType
@@ -167,7 +167,7 @@ func colInfoFromSpan(src []byte, sp *stripeColSpan, rows int) (stripeColInfo, er
 	return ci, nil
 }
 
-// locateStripeCol validates the VCSB header, CRC32C, and column framing, returning
+// locateStripeCol validates the VCSD header, CRC32C, and column framing, returning
 // the parsed metadata and payload slice for colIdx without heap allocations.
 func locateStripeCol(src []byte, colIdx int) (stripeColInfo, error) {
 	var out stripeColInfo
@@ -205,7 +205,7 @@ func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error
 	return nil
 }
 
-// VerifiedStripe caches validated VCSB header, backing slice, and column
+// VerifiedStripe caches validated VCSD header, backing slice, and column
 // metadata after checksum validation so multi-predicate, decode, and join
 // operators validate each immutable stripe exactly once.
 type VerifiedStripe struct {
@@ -214,7 +214,7 @@ type VerifiedStripe struct {
 	cols []stripeColInfo
 }
 
-// OpenVerifiedStripe validates magic, version, flags, bounds, column framing,
+// OpenVerifiedStripe validates magic, bounds, column framing,
 // and CRC32C once, populating dst for zero-CRC reuse across predicates, decode,
 // and joins.
 func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
@@ -640,7 +640,7 @@ func (vs *VerifiedStripe) MatchTextLikeRange(colIdx int, pattern string, caseIns
 	return vs.cols[colIdx].matchTextLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 }
 
-// StripeColEncodings validates the VCSB stripe header and CRC32C once and fills
+// StripeColEncodings validates the VCSD stripe header and CRC32C once and fills
 // dst[k] with the Encoding of column colIdxs[k] (zero heap allocations).
 func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
 	if len(colIdxs) == 0 {
