@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibecodec/internal/pool"
@@ -193,16 +194,16 @@ func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows
 		}
 	}
 
-	var hdr [StripeHeaderSize]byte
+	start := len(dst)
+	size := directorySize(len(cols))
+	// Reserve the entire prefix once. Each entry is filled after its payload.
+	dst = slices.Grow(dst, size)[:start+size]
+	hdr := dst[start : start+StripeHeaderSize]
 	copy(hdr[0:4], StripeMagic[:])
 	hdr[4] = StripeVersion
 	hdr[5] = 0 // flags
 	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(cols)))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
-	start := len(dst)
-	dst = append(dst, hdr[:]...)
-	dst = append(dst, make([]byte, len(cols)*stripeEntrySize)...)
-
 	for i := range cols {
 		var err error
 		dst, err = e.encodeColumn(dst, &cols[i], rows, start, i)
@@ -211,7 +212,7 @@ func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows
 		}
 	}
 
-	crc := directoryCRC(dst[start : start+directorySize(len(cols))])
+	crc := directoryCRC(dst[start : start+size])
 	binary.LittleEndian.PutUint32(dst[start+12:start+16], crc)
 	return dst, nil
 }

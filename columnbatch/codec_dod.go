@@ -64,82 +64,6 @@ func (w *dodBitWriter) flush() {
 	}
 }
 
-// dodBitReader reads compact variable-length prefix codes with strict bounds checking.
-type dodBitReader struct {
-	data    []byte
-	pos     int
-	acc     uint64
-	accBits uint
-}
-
-func newDoDBitReader(data []byte) dodBitReader {
-	return dodBitReader{data: data}
-}
-
-func (r *dodBitReader) refill() {
-	for r.accBits <= 56 && r.pos < len(r.data) {
-		r.acc |= uint64(r.data[r.pos]) << r.accBits
-		r.pos++
-		r.accBits += 8
-	}
-}
-
-func (r *dodBitReader) readBit() (uint64, bool) {
-	if r.accBits == 0 {
-		if r.pos >= len(r.data) {
-			return 0, false
-		}
-		r.acc = uint64(r.data[r.pos])
-		r.pos++
-		r.accBits = 8
-	}
-	b := r.acc & 1
-	r.acc >>= 1
-	r.accBits--
-	return b, true
-}
-
-func (r *dodBitReader) readBits(n uint) (uint64, bool) {
-	if n == 0 {
-		return 0, true
-	}
-	r.refill()
-	if r.accBits >= n {
-		mask := ^uint64(0)
-		if n < 64 {
-			mask = (uint64(1) << n) - 1
-		}
-		v := r.acc & mask
-		r.acc >>= n
-		r.accBits -= n
-		return v, true
-	}
-	// Handle n == 64 when accBits was not aligned to 8.
-	got := r.acc
-	gotBits := r.accBits
-	r.acc = 0
-	r.accBits = 0
-	for gotBits < n {
-		if r.pos >= len(r.data) {
-			return 0, false
-		}
-		need := n - gotBits
-		b := uint64(r.data[r.pos])
-		r.pos++
-		if need >= 8 {
-			got |= b << gotBits
-			gotBits += 8
-		} else {
-			mask := (uint64(1) << need) - 1
-			got |= (b & mask) << gotBits
-			r.acc = b >> need
-			r.accBits = 8 - need
-			return got, true
-		}
-	}
-	return got, true
-}
-
 func zigzagEncode64(s int64) uint64 {
 	return (uint64(s) << 1) ^ uint64(s>>63)
 }
@@ -179,50 +103,6 @@ func (w *dodBitWriter) writeDoDCode(d2 uint64) {
 	}
 	w.writeBits(0b1111, 4)
 	w.writeBits(d2, 64)
-}
-
-func (r *dodBitReader) readDoDCode() (uint64, bool) {
-	b0, ok := r.readBit()
-	if !ok {
-		return 0, false
-	}
-	if b0 == 0 {
-		return 0, true
-	}
-	b1, ok := r.readBit()
-	if !ok {
-		return 0, false
-	}
-	if b1 == 0 {
-		u, ok := r.readBits(7)
-		if !ok {
-			return 0, false
-		}
-		return uint64(zigzagDecode64(u)) + 1, true
-	}
-	b2, ok := r.readBit()
-	if !ok {
-		return 0, false
-	}
-	if b2 == 0 {
-		u, ok := r.readBits(10)
-		if !ok {
-			return 0, false
-		}
-		return uint64(zigzagDecode64(u)), true
-	}
-	b3, ok := r.readBit()
-	if !ok {
-		return 0, false
-	}
-	if b3 == 0 {
-		u, ok := r.readBits(14)
-		if !ok {
-			return 0, false
-		}
-		return uint64(zigzagDecode64(u)), true
-	}
-	return r.readBits(64)
 }
 
 // dodBlockNullMask returns the 64-bit null mask for mini-block b (1 = NULL).

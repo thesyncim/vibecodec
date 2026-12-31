@@ -26,17 +26,6 @@ func mustOpenVerified(t testing.TB, raw []byte) VerifiedStripe {
 	return vs
 }
 
-func setNull(col *Column, r int) {
-	col.hasNulls = true
-	nw := NullWords(col.Rows)
-	if len(col.Nulls) < nw {
-		ns := make([]uint64, nw)
-		copy(ns, col.Nulls)
-		col.Nulls = ns
-	}
-	col.Nulls[r>>6] |= uint64(1) << (uint(r) & 63)
-}
-
 func makeForceEncInt64(enc Encoding, rows int, nullEvery int) ([]int64, []bool) {
 	vals := make([]int64, rows)
 	nulls := make([]bool, rows)
