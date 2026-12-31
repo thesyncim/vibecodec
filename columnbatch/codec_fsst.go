@@ -847,6 +847,7 @@ func (col *Column) decodeFSSTRow(rows, rowIdx int, data []byte) error {
 	}
 	col.Arena = arena
 	col.resizeRefs(1)
+	col.resizeNulls(1)
 	col.Refs[0] = PackRef(0, len(arena))
 	col.Rows = 1
 	return nil

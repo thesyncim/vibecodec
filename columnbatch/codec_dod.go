@@ -696,6 +696,7 @@ func (col *Column) decodeDoDRow(rows, rowIdx int, data []byte) error {
 		return err
 	}
 	col.resizeI64(1)
+	col.resizeNulls(1)
 	col.I64[0] = tmp[rowIdx&63]
 	col.Rows = 1
 	return nil

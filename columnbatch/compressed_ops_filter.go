@@ -497,12 +497,6 @@ func (ci *stripeColInfo) filterFloat64Range(
 	if hasLo && hasHi && lo > hi {
 		return dst, true, nil
 	}
-	if hasLo && math.IsInf(lo, 1) {
-		return dst, true, nil
-	}
-	if hasHi && math.IsInf(hi, -1) {
-		return dst, true, nil
-	}
 
 	matchF64 := func(v float64) bool {
 		if math.IsNaN(v) {

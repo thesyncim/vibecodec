@@ -401,12 +401,14 @@ func (batch *Batch) decodeALPRow(col *Column, rows, rowIdx int, data []byte) err
 	}
 	if v, ok := m.exceptionAt(rowIdx); ok {
 		col.resizeF64(1)
+		col.resizeNulls(1)
 		col.F64[0] = v
 		col.Rows = 1
 		return nil
 	}
 
 	col.resizeF64(1)
+	col.resizeNulls(1)
 	if m.mode == 0 {
 		u := unpackBitWidthAt(m.packed, rowIdx, m.bw)
 		col.F64[0] = alpDequantize(int64(uint64(m.minM)+u), m.exp, m.fac)

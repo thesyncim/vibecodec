@@ -101,6 +101,7 @@ func (col *Column) decodeSelectedNumericCommon(
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				setVal(i, 0)
 				continue
 			}
 			setVal(i, binary.LittleEndian.Uint64(data[r*8:r*8+8]))
@@ -114,6 +115,7 @@ func (col *Column) decodeSelectedNumericCommon(
 		for i, rU32 := range sel {
 			if selRowIsNull(hasNulls, nullData, int(rU32)) {
 				col.markSelNull(i)
+				setVal(i, 0)
 				continue
 			}
 			setVal(i, v)
@@ -136,6 +138,7 @@ func (col *Column) decodeSelectedNumericCommon(
 			for si < n && int(sel[si]) < runEnd {
 				if selRowIsNull(hasNulls, nullData, int(sel[si])) {
 					col.markSelNull(si)
+					setVal(si, 0)
 				} else {
 					setVal(si, val)
 				}
@@ -249,6 +252,7 @@ func (col *Column) decodeSelectedInt64(enc Encoding, rows int, sel []uint32, has
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				dst[i] = 0
 				continue
 			}
 			code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
@@ -276,6 +280,7 @@ func (col *Column) decodeSelectedInt64(enc Encoding, rows int, sel []uint32, has
 				r := int(rU32)
 				if selRowIsNull(hasNulls, nullData, r) {
 					col.markSelNull(i)
+					dst[i] = 0
 					continue
 				}
 				dst[i] = int64(base + unpackBitWidthAt(packed, r, bw))
@@ -300,6 +305,7 @@ func (col *Column) decodeSelectedInt64(enc Encoding, rows int, sel []uint32, has
 				}
 				if selRowIsNull(hasNulls, nullData, r) {
 					col.markSelNull(i)
+					dst[i] = 0
 					continue
 				}
 				dst[i] = int64(curV)
@@ -318,6 +324,7 @@ func (col *Column) decodeSelectedInt64(enc Encoding, rows int, sel []uint32, has
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				dst[i] = 0
 				continue
 			}
 			b := r >> 6
@@ -371,6 +378,7 @@ func (col *Column) decodeSelectedFloat64(enc Encoding, rows int, sel []uint32, h
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				dst[i] = 0
 				continue
 			}
 			code := unpackBitWidthAt(data[valsEnd:], r, bw)
@@ -391,6 +399,7 @@ func (col *Column) decodeSelectedFloat64(enc Encoding, rows int, sel []uint32, h
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				dst[i] = 0
 				continue
 			}
 			off := r * keep
@@ -528,6 +537,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				col.Refs[i] = 0
 				continue
 			}
 			appendCell(i, rawArena[offs[r]:offs[r+1]])
@@ -542,6 +552,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 		for i, rU32 := range sel {
 			if selRowIsNull(hasNulls, nullData, int(rU32)) {
 				col.markSelNull(i)
+				col.Refs[i] = 0
 				continue
 			}
 			col.Refs[i] = constRef
@@ -556,6 +567,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				col.Refs[i] = 0
 				continue
 			}
 			code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
@@ -587,6 +599,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 				for si < n && int(sel[si]) < runEnd {
 					if selRowIsNull(hasNulls, nullData, int(sel[si])) {
 						col.markSelNull(si)
+						col.Refs[si] = 0
 					} else {
 						col.Refs[si] = runRef
 					}
@@ -607,6 +620,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 			r := int(rU32)
 			if selRowIsNull(hasNulls, nullData, r) {
 				col.markSelNull(i)
+				col.Refs[i] = 0
 				continue
 			}
 			start := len(arena)
@@ -688,8 +702,11 @@ func DecodeWideStripeChunkWithScratchInto(
 }
 
 func validateSelection(sel []uint32, rows int) error {
+	if len(sel) > MaxBatchRows {
+		return ErrBoundsExceeded
+	}
 	for i, r := range sel {
-		if r >= uint32(rows) || i > 0 && r < sel[i-1] {
+		if r >= uint32(rows) || i > 0 && r <= sel[i-1] {
 			return ErrBoundsExceeded
 		}
 	}
