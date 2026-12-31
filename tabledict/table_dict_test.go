@@ -137,6 +137,19 @@ func TestTableDictFailClosed(t *testing.T) {
 	if _, err := DecodeTableDict(bad, false); err != ErrTableDictCorrupt {
 		t.Fatalf("corrupt: got %v want ErrTableDictCorrupt", err)
 	}
+	var d TableDict
+	if err := d.Decode(encoded, false); err != nil {
+		t.Fatal(err)
+	}
+	if !d.TemplateMayHaveKey(0, []byte("a")) {
+		t.Fatal("expected template key hit before failed decode")
+	}
+	if err := d.Decode(bad, false); err != ErrTableDictCorrupt {
+		t.Fatalf("corrupt reuse: got %v want ErrTableDictCorrupt", err)
+	}
+	if len(d.keys.bloom) != 0 || len(d.keys.exact) != 0 || len(d.keys.span) != 0 || len(d.keys.ends) != 0 || len(d.keys.data) != 0 {
+		t.Fatalf("failed Decode left stale key index: %+v", d.keys)
+	}
 }
 
 func TestTableDictZeroAllocsWarm(t *testing.T) {

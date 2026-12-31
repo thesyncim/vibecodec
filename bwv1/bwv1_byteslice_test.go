@@ -124,6 +124,39 @@ func TestBWV1ParityAndEdges(t *testing.T) {
 	}
 }
 
+func TestBWV1CountAcc1NoWrap(t *testing.T) {
+	// Interleave emitPair and emitMask blocks so steps0 resets while steps1
+	// remains at 126, then again at 248 (exceeding uint8 max 255 if unguarded).
+	const blocks = 190
+	const n = blocks * 64
+	vals := make([]int64, n)
+	for i := range vals {
+		vals[i] = math.MaxInt64
+	}
+	// Block 63 triggers 4 emitMask calls when steps0=steps1=126 -> steps0=3, steps1=126.
+	// Block 125 triggers 4 emitMask calls when steps0=125, steps1=248 -> steps0=2, steps1=248.
+	// Remaining blocks advance steps1 past 255.
+	vals[63*64] = 0
+	vals[125*64] = 0
+	buf, err := EncodeBWV1Int64(nil, vals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := OpenBWV1View(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := n - 2
+	got, _ := col.CountInt64(BWV1OpGT, 0, 0)
+	if got != want {
+		t.Fatalf("CountInt64(GT, 0) = %d, want %d", got, want)
+	}
+	idx, _ := col.FilterInt64Into(nil, BWV1OpGT, 0, 0)
+	if len(idx) != want {
+		t.Fatalf("len(FilterInt64Into(GT, 0)) = %d, want %d", len(idx), want)
+	}
+}
+
 func TestBWV1FailClosedCorruption(t *testing.T) {
 	vals := []int64{10, 20, 30, 40, 50}
 	buf, err := EncodeBWV1Int64(nil, vals)

@@ -56,11 +56,14 @@ func openCompactStreamWithDict(src []byte, dict *tabledict.TableDict) (compactSt
 	corrupt := func(what string) (compactStreamView, error) {
 		return compactStreamView{}, fmt.Errorf("%w: compact stream %s", ErrCorrupt, what)
 	}
+	if len(src) < compactStreamHeader {
+		return corrupt("header")
+	}
+	if binary.LittleEndian.Uint32(src[4:]) > uint32(MaxStripeRows) {
+		return corrupt("row count")
+	}
 	v, ok := admittedCompactStreamWithDict(src, dict)
 	if !ok {
-		if len(src) < compactStreamHeader {
-			return corrupt("header")
-		}
 		return corrupt("section bounds")
 	}
 	if v.kind >= compactStreamKindLimit {
@@ -95,9 +98,13 @@ func admittedCompactStreamWithDict(src []byte, dict *tabledict.TableDict) (compa
 	if total == 0 {
 		return compactStreamView{}, false
 	}
+	count := binary.LittleEndian.Uint32(src[4:])
+	if count > uint32(MaxStripeRows) {
+		return compactStreamView{}, false
+	}
 	return compactStreamView{
 		kind: src[0], width: src[1],
-		count: int(binary.LittleEndian.Uint32(src[4:])), dictCount: dictCount,
+		count: int(count), dictCount: dictCount,
 		dictDir:  src[compactStreamHeader:dirEnd],
 		dictData: src[dirEnd:dataStart],
 		data:     src[dataStart:total], encoded: total,
@@ -123,6 +130,9 @@ func (v *compactStreamView) dictionaryEntry(id int) ([]byte, bool) {
 func (v compactStreamView) validate() error {
 	corrupt := func(what string) error {
 		return fmt.Errorf("%w: compact stream %s", ErrCorrupt, what)
+	}
+	if v.count < 0 || v.count > MaxStripeRows {
+		return corrupt("row count")
 	}
 	bitsBytes := func(prefix, width int) (int, bool) {
 		if width < 0 || width > 64 {

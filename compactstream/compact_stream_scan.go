@@ -3,6 +3,7 @@ package compactstream
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibecodec/structural"
@@ -72,7 +73,8 @@ func (v compactStreamView) countIntegerEqual(needle int64) (matched int, support
 		delta := uint64(needle) - uint64(base)
 		if v.width < 64 {
 			limit := uint64(1) << v.width
-			if needle < base || delta >= limit {
+			wrapped := v.width > 0 && base > math.MaxInt64-int64(limit-1)
+			if (!wrapped && needle < base) || delta >= limit {
 				// An impossible packed value preserves the full encoded-row scan
 				// for an out-of-range predicate without a separate branch per row.
 				delta = limit

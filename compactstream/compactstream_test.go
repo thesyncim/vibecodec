@@ -2,8 +2,10 @@ package compactstream_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
 
@@ -258,6 +260,52 @@ func TestCorruptFailClosed(t *testing.T) {
 	} {
 		if _, err := compactstream.Open(bad); !errors.Is(err, compactstream.ErrCorrupt) {
 			t.Fatalf("Open(%x) = %v, want ErrCorrupt", bad, err)
+		}
+	}
+
+	// Oversized row counts (including 32-bit negative wrap 0xFFFFFFFF) fail closed.
+	for _, count := range []uint32{compactstream.MaxStripeRows + 1, math.MaxUint32} {
+		var hdr [12 + 8]byte
+		hdr[0] = compactstream.KindFOR
+		hdr[1] = 0
+		binary.LittleEndian.PutUint32(hdr[4:8], count)
+		binary.LittleEndian.PutUint16(hdr[10:12], 8)
+		if _, err := compactstream.Open(hdr[:]); !errors.Is(err, compactstream.ErrCorrupt) {
+			t.Fatalf("Open(count=%d) = %v, want ErrCorrupt", count, err)
+		}
+	}
+}
+
+func TestCountIntegerEqualWrappedFOR(t *testing.T) {
+	// width=4, base=MaxInt64-5: delta=10 wraps to MinInt64+4.
+	base := int64(math.MaxInt64 - 5)
+	var raw [12 + 8 + 2]byte
+	raw[0] = compactstream.KindFOR
+	raw[1] = 4
+	binary.LittleEndian.PutUint32(raw[4:8], 4)
+	binary.LittleEndian.PutUint16(raw[10:12], 10)
+	binary.LittleEndian.PutUint64(raw[12:20], uint64(base))
+	// Deltas: 0, 10, 10, 5 packed 4-bit little-endian.
+	raw[20] = 0 | (10 << 4)
+	raw[21] = 10 | (5 << 4)
+
+	v, err := compactstream.Open(raw[:])
+	if err != nil {
+		t.Fatalf("Open wrapped FOR: %v", err)
+	}
+	for _, tc := range []struct {
+		needle int64
+		want   int
+	}{
+		{base, 1},
+		{int64(uint64(base) + 5), 1},
+		{int64(uint64(base) + 10), 2}, // wrapped negative value (< base)
+		{int64(uint64(base) + 15), 0},
+		{0, 0},
+	} {
+		got, ok := v.IntegerEqual(tc.needle)
+		if !ok || got != tc.want {
+			t.Fatalf("IntegerEqual(%d) = (%d, %v), want (%d, true)", tc.needle, got, ok, tc.want)
 		}
 	}
 }

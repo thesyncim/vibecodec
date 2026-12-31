@@ -107,6 +107,7 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 	if len(rows) == 0 {
 		return nil, false
 	}
+	dstStart := len(dst)
 	totalRaw := 0
 	nonEmpty := 0
 	for _, r := range rows {
@@ -180,7 +181,7 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 	}
 	sc.compBuf = compBuf
 	if aborted {
-		return dst[:0], false
+		return dst[:dstStart], false
 	}
 
 	// Header + symbol table + offsets + compressed bytes.
@@ -443,6 +444,8 @@ func (dst *fsstCachedDecoder) populate(symHdr, lens []byte, symCnt int, hdrHash 
 		}
 		symBytes = symBytes[l:]
 	}
+	clear(dst.syms[symCnt:])
+	clear(dst.lens[symCnt:])
 }
 
 func parseFSSTDecoderHeader(body []byte, rowCount int) (symHdr, lens []byte, symCnt int, offsets rawOffsetIndex, data []byte, handled bool, err error) {

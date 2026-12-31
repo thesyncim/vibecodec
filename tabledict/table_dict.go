@@ -545,6 +545,7 @@ func (dst *TableDict) Decode(encoded []byte, buildEncoders bool) (retErr error) 
 			dst.tplData = nil
 			dst.tplEnds = dst.tplEnds[:0]
 			clear(dst.tplHash)
+			dst.keys.reset()
 			dst.fsstData = nil
 			dst.fsstEnds = dst.fsstEnds[:0]
 			clear(dst.fsstDecs)
