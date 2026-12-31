@@ -206,7 +206,9 @@ func (s *Scratch) EncodeShapeWithRankContext(
 	return s.encodeShapeWithRankContext(values, ranks, leafRows, rankContext, rankView)
 }
 
-// FinishDictionary finalizes the dictionary candidate measured into scratch slot 0.
+// FinishDictionary consumes the most recent successful dictionary measurement
+// once. Pass the same unchanged values and emit the encoding before reusing s
+// or releasing the input spellings. The packed IDs reuse the census storage.
 func (s *Scratch) FinishDictionary(values [][]byte) Encoding {
 	return s.finishDictionary(values)
 }

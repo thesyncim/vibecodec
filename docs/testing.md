@@ -67,3 +67,16 @@ Every push and pull request runs:
 Run `go test ./compactstream ./compactprimary -run 'TestStructuralLeaseLifetime|TestUnionClearBorrowed' -bench StructuralRejection -benchmem`
 to check output stability across lease reuse, rejected encodes, retired
 row references and variable-length tuple tails.
+
+## Checkpoint scratch
+
+```sh
+go test ./compactstream -run 'Test(DictionaryPackedCensus|Checkpoint|Shape)' -count=10
+go test ./compactstream -run '^$' -bench '^BenchmarkCheckpoint' -benchmem -cpu=2 -benchtime=250ms -count=8
+```
+
+The dictionary tests compare packed bytes and decoded spellings across
+width changes, short scans and hash epoch wrap. The shape tests exercise
+mixed types, a moved base, truncated data and a full reference directory.
+Cold benchmarks include workspace growth. Warm tests assert that the same
+shapes fit after reset.

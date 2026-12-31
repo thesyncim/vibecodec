@@ -181,3 +181,10 @@ M4 Max with four Go processors, the median of five 250 ms samples went
 from 196,643 B and three allocations to 0 B and zero allocations per
 rejected trial. A pool miss still constructs a workspace. See the
 [API guide](docs/api.md#compact-encoder-lifetimes) for release points.
+
+For 768 rows on Apple M4 Max (Go 1.27, two processors, eight 250 ms samples),
+the cold dictionary benchmark with 32 spellings went from 39,648 bytes
+in eight allocations to 38,912 in five. The two-integer-column shape went
+from 24,656 bytes in six allocations to 18,432 in two. Repeated trials
+with retained capacity report zero allocations per operation. See
+[the benchmark commands](docs/testing.md#checkpoint-scratch).

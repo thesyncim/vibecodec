@@ -478,3 +478,15 @@ Keep one writer per scratch. Consume each winning encoding with
 Call `compactprimary.UnionScratch.ClearBorrowed` after the last union encode,
 including a failed attempt. Both detach input rows, hints and dictionaries
 while retaining owned capacity. Bytes emitted into caller storage stay valid.
+
+`Scratch.FinishDictionary` consumes one successful `MeasureDictionary`
+or `MeasureDictionaryWithLimit` result. Pass the original, unmodified
+values once. The result borrows the input spellings and the packed ID
+prefix of the measurement storage. Emit it before the next measurement,
+scratch reuse or release of the rows. Discard an unsuccessful measurement.
+
+Reset `VCCShapeScratch` at each shape boundary. Visit holes in order and
+emit each winning trial before starting the next. The workspace owns
+decoded scalar values for independent bases. A dependent dictionary still
+borrows the original spellings. Reset releases the bases and retains bounded
+scalar capacity for the next shape.

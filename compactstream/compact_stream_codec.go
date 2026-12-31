@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibecodec/structuralfsst"
 	"github.com/thesyncim/vibecodec/tabledict"
 	"github.com/thesyncim/vibedb-corpus/zonemap"
+	"github.com/thesyncim/vibemem/memlife"
 	"github.com/thesyncim/vibemem/scratchlease"
 )
 
@@ -94,9 +95,7 @@ type compactStreamScratch struct {
 	candidates       [8]compactStreamEncoding
 	data             [8][]byte
 	dict             [8][][]byte
-	dictRowIDs       []uint32
-	dictOrder        []uint32
-	dictRemap        []uint32
+	dictRows         []byte
 	alphabet         [8][]byte
 	integers         []int64
 	dates            []int32
@@ -142,6 +141,7 @@ func (s *Scratch) ClearBorrowed() {
 	s.fsstHintBody = nil
 	s.tableDict = nil
 	clear(s.candidates[:])
+	s.dictRows = memlife.ReuseBytes(s.dictRows, 4*MaxStripeRows)
 	for i, rows := range s.dict {
 		clear(rows[:cap(rows)])
 		s.dict[i] = rows[:0]
