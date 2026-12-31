@@ -17,7 +17,7 @@ type StripeDirectory struct {
 func (d StripeDirectory) Rows() int    { return d.rows }
 func (d StripeDirectory) NumCols() int { return d.cols }
 
-func directorySize(n int) int { return StripeHeaderSize + n*stripeEntrySize }
+func directorySize(n int) int { return StripeHeaderSize + n*StripeEntrySize }
 
 // StripeDirectorySize checks the fixed header before allocating a prefix.
 func StripeDirectorySize(header []byte) (int, error) {
@@ -47,9 +47,9 @@ func stripeSpan(prefix []byte, i int) stripeColSpan {
 	if i == 0 {
 		start = directorySize(int(binary.LittleEndian.Uint32(prefix[4:])))
 	} else {
-		start = int(binary.LittleEndian.Uint32(prefix[pos-stripeEntrySize:]))
+		start = int(binary.LittleEndian.Uint32(prefix[pos-StripeEntrySize:]))
 	}
-	e := prefix[pos : pos+stripeEntrySize]
+	e := prefix[pos : pos+StripeEntrySize]
 	meta := binary.LittleEndian.Uint16(e[8:])
 	nameEnd := start + int(meta&511)
 	return stripeColSpan{nameStart: start, nameEnd: nameEnd, payloadStart: nameEnd,

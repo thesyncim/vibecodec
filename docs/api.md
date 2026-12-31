@@ -22,6 +22,7 @@ Import path: `github.com/thesyncim/vibecodec/columnbatch`
 - `WideBatch`: up to `MaxWideStripeRows` rows (`Reset`, `ResetSchema`)
 - `StripeEncoder`: reusable stripe encoder (`EncodeBatch`, `EncodeWideStripe`, `ResetScratch`)
 - `StripeBufLease`: `vibemem.TieredSlab`-backed buffer lease (`Bytes`, `IsOffHeap`, `Release`)
+- A caller with a known column count can reserve `StripeHeaderSize + columns * StripeEntrySize` bytes for the directory. Validate the actual header before reading the entries.
 - `StripeDirectorySize` accepts a `StripeHeaderSize` prefix. Pass the resulting prefix and total stripe length to `OpenStripeDirectory`. Keep that prefix immutable. `StripeDirectory.DecodeChunkInto` checks each requested span and permits reusing the read buffer between calls.
 - `VerifiedStripe`: pre-validated stripe handle (`OpenVerifiedStripe`, `NumCols`, `ColEncoding`, `FilterInt64Range`, `FilterFloat64Range`, `FilterDictEq`, `FilterDictRange`, `MatchTextEq`, `MatchTextLikeRange`)
 - `CompressedOpScratch`: reusable scratch for compressed-domain ops

@@ -35,6 +35,7 @@ Key benchmark suites include:
 - `columnbatch/swar_filter_bitset_test.go` — `BenchmarkSWARFilterPackedBitset_4096`
 - `columnbatch/stripe_row_decode_test.go` — `BenchmarkDecodeRowProjectedVsFull4096`
 - `columnbatch/compressed_ops_test.go` — `BenchmarkNewCodecsVsLZ4`, `BenchmarkMatchEncodedTextLikeLongPattern`
+- `columnbatch/codec_text_compressed_test.go` — `BenchmarkFSSTColumnDecode` decodes 4,096 UUID strings into a reusable column. The tail test checks all symbol widths and tight arena capacities.
 - `columnbatch/codec_turbo_test.go` — `BenchmarkCodecTurbo`
 - `colview/view_test.go` — `BenchmarkColViewInt64Scan`
 - `pipe/compressed_domain_exec_test.go`, `pipe/compressed_exec_test.go`, `pipe/radix_hash_test.go`, `pipe/radix_hash_fast_test.go` — compressed-domain and radix SWAR benchmarks

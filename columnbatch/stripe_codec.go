@@ -11,8 +11,9 @@ const (
 	StripeMagic = "VCSD"
 
 	// StripeHeaderSize is the fixed prefix required to read the directory size.
-	StripeHeaderSize        = 16
-	stripeEntrySize         = 12
+	StripeHeaderSize = 16
+	// StripeEntrySize is the size of one VCSD directory entry, in bytes.
+	StripeEntrySize         = 12
 	stripeMaxColName        = 256
 	stripeMaxArenaSize      = 64 << 20 // 64 MiB fail-closed cap per column
 	maxDictEntries          = 2048

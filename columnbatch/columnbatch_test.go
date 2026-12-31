@@ -525,7 +525,7 @@ func buildCraftedStripe(rows uint32, cols ...craftedCol) []byte {
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(cols)))
 	buf = binary.LittleEndian.AppendUint32(buf, rows)
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // CRC placeholder
-	buf = append(buf, make([]byte, len(cols)*stripeEntrySize)...)
+	buf = append(buf, make([]byte, len(cols)*StripeEntrySize)...)
 	for i, c := range cols {
 		start := len(buf)
 		buf = append(buf, c.name...)

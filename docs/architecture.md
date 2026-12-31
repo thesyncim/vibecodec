@@ -74,7 +74,7 @@ Each column stripe selects among 11 encodings (`Encoding`):
 | `EncLZ4` | 7 | LZ4 block compression via `github.com/pierrec/lz4/v4` |
 | `EncDoD` | 8 | Delta-of-Delta encoding for regular integer/timestamp series |
 | `EncALP` | 9 | Adaptive Lossless Floating-Point encoding with exception patching |
-| `EncFSST` | 10 | Pure-Go, bounds-safe Fast Static Symbol Table string compression |
+| `EncFSST` | 10 | Fast Static Symbol Table string compression. Full-column decoding uses padded eight-byte symbols in stack scratch and exact-length copies at the destination boundary. |
 | `EncTemplate` | 11 | Structural template extraction (up to 16 templates, 16 typed slots) for semi-structured text/logs |
 
 ## Compressed-Domain Execution

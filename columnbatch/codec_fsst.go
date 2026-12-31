@@ -775,8 +775,15 @@ func (col *Column) decodeFSST(rows int, data []byte) error {
 	col.DictRefs = col.DictRefs[:0]
 	col.DictCodes = col.DictCodes[:0]
 	col.resizeRefs(rows)
+	// Expand codes into one machine word per symbol on the stack. A zero
+	// length marks an unused code. The escape code is handled separately.
+	var symbols [256][fsstMaxSymLen]byte
+	var lengths [256]uint8
+	copy(lengths[:], v.symLens)
+	for c := range v.symCount {
+		copy(symbols[c][:], v.symBytes(uint8(c)))
+	}
 	arena := col.Arena[:0]
-	totalLen := uint64(0)
 	for i := 0; i < rows; i++ {
 		start := len(arena)
 		if col.IsNull(i) {
@@ -804,22 +811,29 @@ func (col *Column) decodeFSST(rows int, data []byte) error {
 				if p >= len(codes) {
 					return ErrCorruptStream
 				}
-				totalLen++
-				if totalLen > stripeMaxArenaSize {
+				if len(arena) == stripeMaxArenaSize {
 					return ErrBoundsExceeded
 				}
 				arena = append(arena, codes[p])
 				continue
 			}
-			if int(c) >= v.symCount {
+			n := int(lengths[c])
+			if n == 0 {
 				return ErrCorruptStream
 			}
-			sb := v.symBytes(c)
-			totalLen += uint64(len(sb))
-			if totalLen > stripeMaxArenaSize {
+			pos := len(arena)
+			if n > stripeMaxArenaSize-pos {
 				return ErrBoundsExceeded
 			}
-			arena = append(arena, sb...)
+			// A full word store avoids a variable-size copy per code. The
+			// following symbol overwrites the padding. At the arena boundary
+			// append only the exact symbol so a short tail never forces growth.
+			if cap(arena)-pos >= fsstMaxSymLen {
+				*(*[fsstMaxSymLen]byte)(arena[pos : pos+fsstMaxSymLen]) = symbols[c]
+				arena = arena[:pos+n]
+			} else {
+				arena = append(arena, symbols[c][:n]...)
+			}
 		}
 		cellLen := len(arena) - start
 		if cellLen > MaxCellLen {
