@@ -500,7 +500,7 @@ func TestStripeFailClosedCorruption(t *testing.T) {
 	for _, unsupportedVer := range []uint8{0, StripeVersion + 1, 99} {
 		badVer := slices.Clone(encoded)
 		badVer[4] = unsupportedVer
-		binary.LittleEndian.PutUint32(badVer[12:16], computeStripeCRC(badVer))
+		binary.LittleEndian.PutUint32(badVer[12:16], directoryCRC(badVer[:directorySize(int(binary.LittleEndian.Uint16(badVer[6:])))]))
 		if err := DecodeBatchInto(dst, badVer); !errors.Is(err, ErrBadVersion) {
 			t.Fatalf("version %d: expected ErrBadVersion, got %v", unsupportedVer, err)
 		}
@@ -514,7 +514,7 @@ func TestStripeFailClosedCorruption(t *testing.T) {
 
 	tooManyRows := slices.Clone(encoded)
 	binary.LittleEndian.PutUint32(tooManyRows[8:12], MaxBatchRows+1)
-	binary.LittleEndian.PutUint32(tooManyRows[12:16], computeStripeCRC(tooManyRows))
+	binary.LittleEndian.PutUint32(tooManyRows[12:16], directoryCRC(tooManyRows[:directorySize(int(binary.LittleEndian.Uint16(tooManyRows[6:])))]))
 	if err := DecodeBatchInto(dst, tooManyRows); !errors.Is(err, ErrBoundsExceeded) {
 		t.Fatalf("expected ErrBoundsExceeded, got %v", err)
 	}
@@ -535,14 +535,14 @@ func buildCraftedStripe(rows uint32, cols ...craftedCol) []byte {
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(cols)))
 	buf = binary.LittleEndian.AppendUint32(buf, rows)
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // CRC placeholder
-	for _, c := range cols {
-		buf = binary.LittleEndian.AppendUint16(buf, uint16(len(c.name)))
+	buf = append(buf, make([]byte, len(cols)*stripeEntrySize)...)
+	for i, c := range cols {
+		start := len(buf)
 		buf = append(buf, c.name...)
-		buf = append(buf, uint8(c.colType), uint8(c.enc), c.flags, byte(c.scale))
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(c.payload)))
 		buf = append(buf, c.payload...)
+		putStripeEntry(buf[directorySize(i):], len(buf), c.colType, c.enc, c.flags, c.scale, buf[start:], len(c.name))
 	}
-	binary.LittleEndian.PutUint32(buf[12:16], computeStripeCRC(buf))
+	binary.LittleEndian.PutUint32(buf[12:16], directoryCRC(buf[:directorySize(len(cols))]))
 	return buf
 }
 

@@ -79,3 +79,29 @@ func ExampleEncodeKeyBlockInto() {
 	// Output:
 	// row=1 ok=true
 }
+
+func ExampleOpenStripeDirectory() {
+	var b columnbatch.Batch
+	b.ResetSchema(columnbatch.ColSpec{Name: "id", Type: columnbatch.TypeInt64})
+	b.Cols[0].AppendInt64(42)
+	b.Rows = 1
+	stripe, err := columnbatch.EncodeBatch(nil, &b)
+	if err != nil {
+		panic(err)
+	}
+	size, err := columnbatch.StripeDirectorySize(stripe[:columnbatch.StripeHeaderSize])
+	if err != nil {
+		panic(err)
+	}
+	dir, err := columnbatch.OpenStripeDirectory(stripe[:size], len(stripe))
+	if err != nil {
+		panic(err)
+	}
+	var dst columnbatch.Batch
+	err = dir.DecodeChunkInto(&dst, 0, 1, []int{0}, nil, func(off, n int) ([]byte, error) { return stripe[off : off+n], nil })
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(dst.Cols[0].I64[0])
+	// Output: 42
+}

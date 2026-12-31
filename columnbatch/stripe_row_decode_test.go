@@ -13,14 +13,9 @@ import (
 func inspectStripeColEncodings(t *testing.T, src []byte) []Encoding {
 	t.Helper()
 	numCols := int(binary.LittleEndian.Uint16(src[6:8]))
-	pos := stripeHeaderSize
 	encs := make([]Encoding, numCols)
 	for i := range numCols {
-		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-		pos += 2 + nameLen
-		encs[i] = Encoding(src[pos+1])
-		payloadLen := int(binary.LittleEndian.Uint32(src[pos+4 : pos+8]))
-		pos += 8 + payloadLen
+		encs[i] = stripeSpan(src, i).enc
 	}
 	return encs
 }

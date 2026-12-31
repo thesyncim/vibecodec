@@ -4,15 +4,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-
-	"github.com/thesyncim/vibekit/crc32c"
 )
 
 // Columnar stripe format constants.
 const (
-	StripeVersion uint8 = 1
+	StripeVersion uint8 = 2
 
-	stripeHeaderSize        = 16
+	// StripeHeaderSize is the fixed prefix required to read the directory size.
+	StripeHeaderSize        = 16
+	stripeEntrySize         = 12
 	stripeMaxColName        = 256
 	stripeMaxArenaSize      = 64 << 20 // 64 MiB fail-closed cap per column
 	maxDictEntries          = 2048
@@ -101,35 +101,18 @@ type stripeColSpan struct {
 	payloadEnd   int
 }
 
-func computeStripeCRC(buf []byte) uint32 {
-	h := crc32c.Checksum(buf[:12])
-	return crc32c.Update(h, buf[stripeHeaderSize:])
-}
-
-// ValidateStripe validates a canonical VCSB stripe header, CRC32C checksum,
-// and every column header/length bound without allocating a Batch.
+// ValidateStripe checks the directory and all column checksums.
 func ValidateStripe(src []byte) (numCols, numRows int, err error) {
-	return validateStripeHeaderAndCols(src, false)
+	return parseStripeHeader(src, false, true)
 }
 
-// ValidateWideStripe validates a unified VCSB stripe (flags == 0, <= MaxWideStripeRows).
+// ValidateWideStripe also accepts up to MaxWideStripeRows rows.
 func ValidateWideStripe(src []byte) (numCols, numRows int, err error) {
-	return validateStripeHeaderAndCols(src, true)
-}
-
-func parseStripeHeader(src []byte, allowWide, verifyCRC bool) (numCols, numRows int, err error) {
-	numCols, numRows, err = stripeDimensions(src, allowWide)
-	if err != nil {
-		return 0, 0, err
-	}
-	if verifyCRC && computeStripeCRC(src) != binary.LittleEndian.Uint32(src[12:16]) {
-		return 0, 0, ErrBadCRC
-	}
-	return numCols, numRows, nil
+	return parseStripeHeader(src, true, true)
 }
 
 func stripeDimensions(src []byte, allowWide bool) (numCols, numRows int, err error) {
-	if len(src) < stripeHeaderSize {
+	if len(src) < StripeHeaderSize {
 		return 0, 0, ErrCorruptStream
 	}
 	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
@@ -154,102 +137,20 @@ func stripeDimensions(src []byte, allowWide bool) (numCols, numRows int, err err
 	return int(colsU16), int(rowsU32), nil
 }
 
-func parseStripeColSpan(src []byte, pos int) (stripeColSpan, int, error) {
-	if len(src)-pos < 2 {
-		return stripeColSpan{}, 0, ErrCorruptStream
-	}
-	nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-	pos += 2
-	if nameLen > stripeMaxColName || nameLen+8 > len(src)-pos {
-		return stripeColSpan{}, 0, ErrCorruptStream
-	}
-	nameStart := pos
-	nameEnd := pos + nameLen
-	pos = nameEnd
-
-	colType := ColType(src[pos])
-	enc := Encoding(src[pos+1])
-	colFlags := src[pos+2]
-	scale := int8(src[pos+3])
-	payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
-	pos += 8
-
-	if !colType.Valid() {
-		return stripeColSpan{}, 0, ErrInvalidColumn
-	}
-	if !enc.valid() {
-		return stripeColSpan{}, 0, ErrInvalidEncoding
-	}
-	if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
-		return stripeColSpan{}, 0, ErrBadFlags
-	}
-	remaining := uint64(len(src) - pos)
-	if uint64(payloadLenU32) > remaining {
-		return stripeColSpan{}, 0, ErrCorruptStream
-	}
-	payloadStart := pos
-	payloadEnd := pos + int(payloadLenU32)
-	return stripeColSpan{
-		nameStart:    nameStart,
-		nameEnd:      nameEnd,
-		colType:      colType,
-		enc:          enc,
-		colFlags:     colFlags,
-		scale:        scale,
-		payloadStart: payloadStart,
-		payloadEnd:   payloadEnd,
-	}, payloadEnd, nil
-}
-
-func validateStripeHeaderAndCols(src []byte, allowWide bool) (numCols, numRows int, err error) {
-	numCols, numRows, err = parseStripeHeader(src, allowWide, true)
-	if err != nil {
-		return 0, 0, err
-	}
-	if err := parseStripeColSpans(src, numCols, nil); err != nil {
-		return 0, 0, err
-	}
-	return numCols, numRows, nil
-}
-
-// parseStripeColSpans validates the entire stripe after the header. A nil
-// spans slice requests validation only, without building a projection index.
-func parseStripeColSpans(src []byte, numCols int, spans []stripeColSpan) error {
-	pos := stripeHeaderSize
-	for i := range numCols {
-		sp, next, err := parseStripeColSpan(src, pos)
-		if err != nil {
-			return err
-		}
-		if spans != nil {
-			spans[i] = sp
-		}
-		pos = next
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
-	}
-	return nil
-}
-
-// MatchesStripeSchema reports whether the encoded VCSB stripe in src has the
-// exact same column count, column types, and decimal scales as b, without
-// decoding any column payload (0 allocs/op).
+// MatchesStripeSchema compares the physical types and scales of an admitted stripe.
 func MatchesStripeSchema(src []byte, b *Batch) bool {
 	if b == nil {
 		return false
 	}
-	numCols, _, err := stripeDimensions(src, true)
-	if err != nil || numCols != len(b.Cols) {
+	n, _, err := parseStripeHeader(src, true, false)
+	if err != nil || n != len(b.Cols) {
 		return false
 	}
-	pos := stripeHeaderSize
-	for i := range numCols {
-		sp, next, err := parseStripeColSpan(src, pos)
-		if err != nil || sp.colType != b.Cols[i].Type || sp.scale != b.Cols[i].Scale {
+	for i := range n {
+		sp := stripeSpan(src, i)
+		if sp.colType != b.Cols[i].Type || sp.scale != b.Cols[i].Scale {
 			return false
 		}
-		pos = next
 	}
-	return pos == len(src)
+	return true
 }

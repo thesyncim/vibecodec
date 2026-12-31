@@ -2,6 +2,7 @@ package columnarleaf_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -373,7 +374,7 @@ func TestColumnarWideLeafInlineAndSkip(t *testing.T) {
 	}
 	storeID, hdr, _, bounds := testLeafFixture(9, 4096, 5)
 	dst := make([]byte, columnarleaf.CommonPrimaryLeafMaxExtentBytes)
-	page, fitted, err := columnarleaf.BuildColumnarWideLeafInline(dst, hdr, keyBlock, stripeData, skipMeta, wb.Rows, len(wb.Cols), &wbBuilder)
+	page, fitted, err := columnarleaf.BuildColumnarWideLeafInline(dst, hdr, columnarleaf.WideKeys{Data: keyBlock}, stripeData, skipMeta, wb.Rows, len(wb.Cols), &wbBuilder)
 	if err != nil || !fitted {
 		t.Fatalf("BuildColumnarWideLeafInline: fitted=%v err=%v", fitted, err)
 	}
@@ -435,7 +436,7 @@ func TestColumnarWideLeafExternalOverflow(t *testing.T) {
 	dst := make([]byte, columnarleaf.CommonPrimaryLeafMaxExtentBytes)
 	page, err := columnarleaf.BuildColumnarWideLeafExternal(
 		dst, hdr, wb.Rows, len(wb.Cols),
-		nil, true, keys[0], keys[len(keys)-1], keyRef, 1234,
+		columnarleaf.WideKeys{}, true, keys[0], keys[len(keys)-1], keyRef, 1234,
 		nil, true, stripeRef, 5678,
 		skipMeta, &wbBuilder,
 	)
@@ -549,4 +550,72 @@ func ExampleEncodeBestColumnarPrimaryLeaf() {
 	row, found := view.FindKey([]byte("k2"))
 	fmt.Printf("rows=%d found=%v row=%d\n", view.Len(), found, row)
 	// Output: rows=2 found=true row=1
+}
+
+func TestOrdinalLeaf(t *testing.T) {
+	_, wb := makeSampleWideBatch(8)
+	stripe, err := columnbatch.EncodeWideStripe(nil, wb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var builder columnarleaf.ColumnarWideLeafBuilder
+	skip, err := columnarleaf.BuildColumnarWideSkipMetaInto(nil, wb, nil, &builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, h, _, bounds := testLeafFixture(9, 4096, 5)
+	dst := make([]byte, columnarleaf.CommonPrimaryLeafMaxExtentBytes)
+	for _, base := range []uint64{0, 100, math.MaxUint64 - 7, math.MaxUint64 - 6} {
+		keys := columnarleaf.WideKeys{Data: binary.BigEndian.AppendUint64(nil, base), Ordinal: true}
+		page, fit, err := columnarleaf.BuildColumnarWideLeafInline(dst, h, keys, stripe, skip, 8, len(wb.Cols), &builder)
+		if base > math.MaxUint64-7 {
+			if err == nil {
+				t.Fatal("accepted wrapping run")
+			}
+			continue
+		}
+		if !fit || err != nil {
+			t.Fatal(err)
+		}
+		_, _, ref, _ := testLeafFixture(9, uint32(len(page)), 5)
+		v, err := columnarleaf.OpenColumnarWideLeafView(page, id, 9, ref, 5, bounds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, ok := v.FirstKey()
+		if !ok || !bytes.Equal(first, keys.Data) || cap(first) != 8 {
+			t.Fatal("first")
+		}
+		all, _, ok := v.DecodeKeysInto(nil, nil)
+		if !ok || len(all) != 8 {
+			t.Fatal("keys")
+		}
+		for i, key := range all {
+			rank, ok := v.FindKey(key)
+			got, valid := v.AppendKey(nil, i)
+			if !ok || rank != i || !valid || !bytes.Equal(got, key) || binary.BigEndian.Uint64(key) != base+uint64(i) {
+				t.Fatal(i)
+			}
+		}
+		for _, key := range [][]byte{first[:7], append(bytes.Clone(first), 0), binary.BigEndian.AppendUint64(nil, base-1), binary.BigEndian.AppendUint64(nil, base+8)} {
+			if _, ok := v.FindKey(key); ok {
+				t.Fatalf("matched %x", key)
+			}
+		}
+		ph, payload, err := columnarleaf.OpenPage(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, flags := range []byte{columnbatch.LeafFlagOrdinalKeys, columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagOrdinalKeys | columnbatch.LeafFlagKeysOverflow, 255} {
+			payload[5] = flags
+			if _, ok := columnarleaf.AdmittedCachedColumnarWideLeaf(ph, payload, id, 9); ok {
+				t.Fatalf("flags %x", flags)
+			}
+		}
+		payload[5] = columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagOrdinalKeys
+		binary.BigEndian.PutUint64(payload[24:], math.MaxUint64)
+		if _, ok := columnarleaf.AdmittedCachedColumnarWideLeaf(ph, payload, id, 9); ok {
+			t.Fatal("admitted wrapping run")
+		}
+	}
 }

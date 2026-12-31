@@ -166,29 +166,13 @@ func TestUnicodeFoldAndLikeEscapeNeverFalseNegative(t *testing.T) {
 func TestDecodeSelectedRowsRawBytesRejectsOverflowAndOOB(t *testing.T) {
 	buildRawBytesStripe := func(len0, len1 uint32, arena []byte) []byte {
 		payloadLen := 4 + 2*4 + len(arena)
-		buf := make([]byte, stripeHeaderSize+2+1+8+payloadLen)
-		copy(buf[0:4], StripeMagic[:])
-		buf[4] = StripeVersion
-		buf[5] = 0
-		binary.LittleEndian.PutUint16(buf[6:8], 1)
-		binary.LittleEndian.PutUint32(buf[8:12], 2)
-		pos := stripeHeaderSize
-		binary.LittleEndian.PutUint16(buf[pos:pos+2], 1)
-		pos += 2
-		buf[pos] = 's'
-		pos++
-		buf[pos] = byte(TypeBytes)
-		buf[pos+1] = byte(EncRaw)
-		buf[pos+2] = colFlagAllValid
-		buf[pos+3] = 0
-		binary.LittleEndian.PutUint32(buf[pos+4:pos+8], uint32(payloadLen))
-		pos += 8
+		buf := make([]byte, payloadLen)
+		pos := 0
 		binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(arena)))
 		binary.LittleEndian.PutUint32(buf[pos+4:pos+8], len0)
 		binary.LittleEndian.PutUint32(buf[pos+8:pos+12], len1)
 		copy(buf[pos+12:], arena)
-		binary.LittleEndian.PutUint32(buf[12:16], computeStripeCRC(buf))
-		return buf
+		return buildBenchStripe(TypeBytes, 2, EncRaw, buf)
 	}
 
 	var dst Batch

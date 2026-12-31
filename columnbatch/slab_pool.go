@@ -115,7 +115,7 @@ func estimateStripeCap(b *Batch) int {
 	if b == nil {
 		return stripeSlabTier0Bytes
 	}
-	total := stripeHeaderSize
+	total := StripeHeaderSize
 	for i := range b.Cols {
 		c := &b.Cols[i]
 		total += 64 + len(c.Name) + len(c.Arena)

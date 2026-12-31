@@ -11,7 +11,7 @@ const (
 	// LeafMagic identifies a framed VCSB primary-leaf payload.
 	LeafMagic = "VCSB"
 	// LeafVersion is the wire version of the VCSB primary-leaf payload header.
-	LeafVersion = uint8(1)
+	LeafVersion = uint8(2)
 	// LeafHeaderBytes is the fixed byte length of a VCSB primary-leaf header:
 	// magic(4) + ver(1) + flags(1) + colCount(2) + rowCount(4) + keySecLen(4) +
 	// stripeSecLen(4) + skipLen(4).
@@ -23,11 +23,12 @@ const (
 	// MaxWideStripeBytes caps an uncompressed VCSB wide stripe payload.
 	MaxWideStripeBytes = 4 << 20
 
-	// Additive flag bits on VCSB primary-leaf header byte 5. Legacy v1 leaves have 0.
+	// VCSB primary-leaf flags in header byte 5.
 	LeafFlagWideSkip       uint8 = 1 << 0
 	LeafFlagStripeOverflow uint8 = 1 << 1
 	LeafFlagKeysOverflow   uint8 = 1 << 2
-	LeafFlagKnown                = LeafFlagWideSkip | LeafFlagStripeOverflow | LeafFlagKeysOverflow
+	LeafFlagOrdinalKeys    uint8 = 1 << 3
+	LeafFlagKnown                = LeafFlagWideSkip | LeafFlagStripeOverflow | LeafFlagKeysOverflow | LeafFlagOrdinalKeys
 )
 
 var (
@@ -36,6 +37,12 @@ var (
 	// ErrLeafCorrupt reports a malformed VCSB primary-leaf payload header.
 	ErrLeafCorrupt = errors.New("columnbatch: corrupt VCSB leaf header")
 )
+
+// ValidLeafFlags checks the supported primary-leaf section combinations.
+func ValidLeafFlags(flags uint8) bool {
+	return flags == 0 || flags&^LeafFlagKnown == 0 && flags&LeafFlagWideSkip != 0 &&
+		flags&(LeafFlagOrdinalKeys|LeafFlagKeysOverflow) != LeafFlagOrdinalKeys|LeafFlagKeysOverflow
+}
 
 // LeafHeader holds the decoded 24-byte VCSB primary-leaf payload header.
 type LeafHeader struct {
@@ -50,7 +57,7 @@ type LeafHeader struct {
 
 // EncodeLeafHeader writes h into dst[:LeafHeaderBytes].
 func EncodeLeafHeader(dst []byte, h LeafHeader) error {
-	if len(dst) < LeafHeaderBytes || h.Flags&^LeafFlagKnown != 0 {
+	if len(dst) < LeafHeaderBytes || h.Version != LeafVersion || !ValidLeafFlags(h.Flags) {
 		return ErrLeafCorrupt
 	}
 	copy(dst[0:4], LeafMagic)
@@ -69,7 +76,7 @@ func ParseLeafHeader(src []byte) (LeafHeader, error) {
 	if len(src) < LeafHeaderBytes {
 		return LeafHeader{}, fmt.Errorf("%w: short header", ErrLeafCorrupt)
 	}
-	if string(src[0:4]) != LeafMagic || src[4] != LeafVersion || src[5]&^LeafFlagKnown != 0 {
+	if string(src[0:4]) != LeafMagic || src[4] != LeafVersion || !ValidLeafFlags(src[5]) {
 		return LeafHeader{}, fmt.Errorf("%w: magic/version/flags", ErrLeafCorrupt)
 	}
 	return LeafHeader{

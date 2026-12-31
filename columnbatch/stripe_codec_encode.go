@@ -152,7 +152,7 @@ func (e *StripeEncoder) EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 }
 
 // EncodeWideStripe encodes a WideBatch (up to MaxWideStripeRows = 65536 rows)
-// into a unified VCSB stripe (StripeVersion = 1, flags = 0). Standard Batch
+// into a unified VCSB stripe (flags = 0). Standard Batch
 // decoders enforce rows <= MaxBatchRows and fail closed with ErrBoundsExceeded.
 func EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, error) {
 	enc := stripeEncoderPool.Get()
@@ -193,7 +193,7 @@ func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows
 		}
 	}
 
-	var hdr [stripeHeaderSize]byte
+	var hdr [StripeHeaderSize]byte
 	copy(hdr[0:4], StripeMagic[:])
 	hdr[4] = StripeVersion
 	hdr[5] = 0 // flags
@@ -201,21 +201,22 @@ func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
 	start := len(dst)
 	dst = append(dst, hdr[:]...)
+	dst = append(dst, make([]byte, len(cols)*stripeEntrySize)...)
 
 	for i := range cols {
 		var err error
-		dst, err = e.encodeColumn(dst, &cols[i], rows)
+		dst, err = e.encodeColumn(dst, &cols[i], rows, start, i)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	crc := computeStripeCRC(dst[start:])
+	crc := directoryCRC(dst[start : start+directorySize(len(cols))])
 	binary.LittleEndian.PutUint32(dst[start+12:start+16], crc)
 	return dst, nil
 }
 
-func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows int) ([]byte, error) {
+func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows, start, index int) ([]byte, error) {
 	nullCount := col.NullCount()
 	var colFlags uint8
 	if rows == 0 || nullCount == 0 {
@@ -224,16 +225,8 @@ func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows int) ([]byte,
 		colFlags = colFlagAllNull
 	}
 
-	// Reserve space for column header; we'll patch encoding and payloadLen after writing payload.
-	nameLen := len(col.Name)
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(nameLen))
+	spanStart := len(dst)
 	dst = append(dst, col.Name...)
-	encPos := len(dst) + 1
-	dst = append(dst, uint8(col.Type), 0 /*encoding*/, colFlags, byte(col.Scale))
-	lenPos := len(dst)
-	dst = binary.LittleEndian.AppendUint32(dst, 0 /*payloadLen*/)
-
-	payloadStart := len(dst)
 
 	// Write null bitset only if neither allValid nor allNull.
 	if colFlags == 0 {
@@ -247,29 +240,18 @@ func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows int) ([]byte,
 		}
 	}
 
-	if rows == 0 || colFlags == colFlagAllNull {
-		payloadLen := len(dst) - payloadStart
-		if uint64(payloadLen) > math.MaxUint32 {
-			return nil, ErrBoundsExceeded
+	enc := EncAllNull
+	if rows > 0 && colFlags != colFlagAllNull {
+		var err error
+		dst, enc, err = e.encodeColumnData(dst, col, rows)
+		if err != nil {
+			return nil, err
 		}
-		dst[encPos] = uint8(EncAllNull)
-		binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(payloadLen))
-		return dst, nil
 	}
-
-	var enc Encoding
-	var err error
-	dst, enc, err = e.encodeColumnData(dst, col, rows)
-	if err != nil {
-		return nil, err
-	}
-
-	payloadLen := len(dst) - payloadStart
-	if uint64(payloadLen) > math.MaxUint32 {
+	if uint64(len(dst)-start) > math.MaxUint32 {
 		return nil, ErrBoundsExceeded
 	}
-	dst[encPos] = uint8(enc)
-	binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(payloadLen))
+	putStripeEntry(dst[start+directorySize(index):], len(dst)-start, col.Type, enc, colFlags, col.Scale, dst[spanStart:], len(col.Name))
 	return dst, nil
 }
 

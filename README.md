@@ -33,7 +33,7 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 | [`vcs1`](vcs1/) | `VST1` columnar statistics block codec (equi-depth histograms, MCVs, HyperLogLog NDV, cross-column correlation metadata) with Castagnoli CRC-32C framing |
 | [`vli1`](vli1/) | Lightweight linear piece model and SWAR ASCII-decimal parser (`ParseASCIIDecimal8SWAR`) with branchless/SIMD upper-bound search and read-only model accessors |
 | [`tablet`](tablet/) | Pure-Go, zero-`unsafe` tablet page-codec and routing suite: `SJPAGE00` framing + Castagnoli CRC-32C trailers + SipHash-1-3 `KeyHashBytes`, `AMLAB000` front-coded `TabletAnchorMap` with `ApplyBatch`, `STRROOT0`/`PagePrimaryAnchor` `SegmentedTabletRouter` with fence geometry planning, 2-/3-level `GlobalTabletCatalog` node/tablet/locator/anchor codecs & admission validators, and persistent COW `ResidentPrimaryRouter` B-tree (`vli1`-accelerated, radix bucket index, seqlock leaf cells, O(1) `ResidentPrimaryRankView`) |
-| [`columnarleaf`](columnarleaf/) | Pure-Go, zero-`unsafe` `VCSB` columnar primary leaf codecs and zero-copy views: legacy v1 and wide `WSK1`/`VTT1` skip-indexed leaves (inline or `PageOverflow`-backed), restart-anchor front-coded key blocks with O(log N) `FindKey`, `EncodeAppended`, `RestampColumnarPrimaryLeafPage`, and `WideBlockSkipView` range/LIKE/token pruning |
+| [`columnarleaf`](columnarleaf/) | Pure-Go, zero-`unsafe` `VCSB` columnar primary leaf codecs and zero-copy views: standard and wide `WSK1`/`VTT1` skip-indexed leaves (inline or `PageOverflow`-backed), eight-byte ordinal runs with O(1) lookup and restart-anchor key blocks with O(log N) `FindKey`, `EncodeAppended`, `RestampColumnarPrimaryLeafPage`, and `WideBlockSkipView` range/LIKE/token pruning |
 | [`topk`](topk/) | Pure-Go, zero-`unsafe`, zero-warm-alloc dynamic threshold-propagating, zone-map block-skipping Top-K engine over `colview` columns with exact PG16 ordering (`ASC`/`DESC`, `NULLS FIRST`/`LAST`, `-0.0 == +0.0`, `NaN > +Inf`, `rowID` tie-break) and late-materialized payload rows |
 | [`vli2`](vli2/) | `VLI2` multi-level Piecewise Geometric Model (PGM) learned index builder and zero-copy CRC-32C validated read view |
 | [`vkl1`](vkl1/) | Exported pointer-free (`noscan`) ephemeral 3-point leaf block locator (`LeafModel`, `LocateFrontBlock`, `LocateAlphaBlock`) for front-coded and alphabet-packed key streams with restart-block galloping verification |
@@ -54,7 +54,7 @@ Pure-Go, zero-CGO SIMD columnar batch execution, compression codecs (`rans`, `al
 Internal support package:
 - `internal/pool` — bounded, poison-aware typed `sync.Pool` wrapper and slice reuse helpers backed by `vibekit/bufpoison`.
 
-## Encoding Matrix (`VCSB` v1)
+## Encoding Matrix (`VCSB` version 2)
 
 | Encoding | ID | Best For |
 | :--- | :---: | :--- |
@@ -69,6 +69,8 @@ Internal support package:
 | `EncALP` | 9 | Lossless floating-point values with exception patching |
 | `EncFSST` | 10 | Pure-Go bounds-safe Fast Static Symbol Table text compression |
 | `EncTemplate` | 11 | Semi-structured text and log lines (up to 16 templates, 16 typed slots) |
+
+The [stripe directory](docs/architecture.md#vcsb-stripe-wire-format) stores one 12-byte entry per column. A reader can validate the prefix and fetch individual columns with independent CRC32C checks. Full decoders and compressed operators use the same entries.
 
 ## Quickstart
 

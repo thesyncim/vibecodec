@@ -35,11 +35,21 @@ Every `Column` stores values in flat scalar slices (`[]int64`, `[]float64`, `[]u
 
 ## VCSB Stripe Wire Format
 
-`VCSB` (version `StripeVersion = 1`) uses a 16-byte header (`stripeHeaderSize = 16`):
+The 16-byte stripe header contains the magic `VCSB`, version 2, zero flags,
+a little-endian uint16 column count, a uint32 row count and a uint32 CRC32C.
+The checksum covers bytes 0 through 11 followed by the directory.
 
-- Bytes `0..3`: magic `VCSB` (`StripeMagic`)
-- Bytes `4..11`: version, flags, column count, row count
-- Bytes `12..15`: Castagnoli CRC-32C checksum computed via `github.com/thesyncim/vibekit/crc32c` over bytes `0..11` concatenated with bytes `16..end`
+Each 12-byte little-endian entry holds the absolute exclusive end offset
+(uint32), CRC32C of name plus payload (uint32), packed metadata (uint16),
+encoding (uint8) and scale (int8). Metadata bits 0–8 store name length,
+9–10 store validity flags, 11–13 store type and 14–15 must be zero.
+Column spans begin immediately after the directory. Each span starts at
+the preceding end and the last end must equal the stripe length.
+
+A version 2 primary leaf uses the 24-byte leaf header. Bit 3 denotes a
+dense key run in a wide leaf. Its entire key section is the eight-byte
+big-endian base. Row i has key base + i. Runs must be nonempty and cannot
+wrap or use external keys. Other keys use sorted restart blocks.
 
 Bounds enforced on decode/validate (`ErrBoundsExceeded` / `ErrCorruptStream`):
 

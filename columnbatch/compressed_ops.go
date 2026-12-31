@@ -167,19 +167,6 @@ func colInfoFromSpan(src []byte, sp *stripeColSpan, rows int) (stripeColInfo, er
 	return ci, nil
 }
 
-// parseStripeColEntry parses and validates one column frame starting at pos.
-func parseStripeColEntry(src []byte, pos, rows int) (stripeColInfo, int, error) {
-	sp, next, err := parseStripeColSpan(src, pos)
-	if err != nil {
-		return stripeColInfo{}, 0, err
-	}
-	ci, err := colInfoFromSpan(src, &sp, rows)
-	if err != nil {
-		return ci, 0, err
-	}
-	return ci, next, nil
-}
-
 // locateStripeCol validates the VCSB header, CRC32C, and column framing, returning
 // the parsed metadata and payload slice for colIdx without heap allocations.
 func locateStripeCol(src []byte, colIdx int) (stripeColInfo, error) {
@@ -194,21 +181,8 @@ func locateStripeCol(src []byte, colIdx int) (stripeColInfo, error) {
 	if colIdx >= numCols {
 		return out, ErrBoundsExceeded
 	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		ci, nextPos, err := parseStripeColEntry(src, pos, rows)
-		if err != nil {
-			return out, err
-		}
-		if i == colIdx {
-			out = ci
-		}
-		pos = nextPos
-	}
-	if pos != len(src) {
-		return out, ErrCorruptStream
-	}
-	return out, nil
+	sp := stripeSpan(src, colIdx)
+	return colInfoFromSpan(src, &sp, rows)
 }
 
 func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error {
@@ -221,33 +195,23 @@ func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error
 			return ErrBoundsExceeded
 		}
 	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		ci, nextPos, err := parseStripeColEntry(src, pos, rows)
+	for k, idx := range colIdxs {
+		sp := stripeSpan(src, idx)
+		dst[k], err = colInfoFromSpan(src, &sp, rows)
 		if err != nil {
 			return err
 		}
-		for k, target := range colIdxs {
-			if target == i {
-				dst[k] = ci
-			}
-		}
-		pos = nextPos
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
 	}
 	return nil
 }
 
 // VerifiedStripe caches validated VCSB header, backing slice, and column
-// metadata/spans after ONE CRC32C check so multi-predicate, decode, and join
+// metadata after checksum validation so multi-predicate, decode, and join
 // operators validate each immutable stripe exactly once.
 type VerifiedStripe struct {
-	src   []byte
-	rows  int
-	cols  []stripeColInfo
-	spans []stripeColSpan
+	src  []byte
+	rows int
+	cols []stripeColInfo
 }
 
 // OpenVerifiedStripe validates magic, version, flags, bounds, column framing,
@@ -262,23 +226,13 @@ func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
 		return err
 	}
 	dst.cols = growScratch(dst.cols, numCols)
-	dst.spans = growScratch(dst.spans, numCols)
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		sp, next, err := parseStripeColSpan(src, pos)
-		if err != nil {
-			return err
-		}
+	for i := range numCols {
+		sp := stripeSpan(src, i)
 		ci, err := colInfoFromSpan(src, &sp, rows)
 		if err != nil {
 			return err
 		}
-		dst.spans[i] = sp
 		dst.cols[i] = ci
-		pos = next
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
 	}
 	dst.src = src
 	dst.rows = rows
@@ -695,7 +649,7 @@ func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
 	if len(dst) < len(colIdxs) {
 		return ErrBoundsExceeded
 	}
-	numCols, rows, err := parseStripeHeader(src, true, true)
+	numCols, _, err := parseStripeHeader(src, true, true)
 	if err != nil {
 		return err
 	}
@@ -704,21 +658,8 @@ func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
 			return ErrBoundsExceeded
 		}
 	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		ci, nextPos, err := parseStripeColEntry(src, pos, rows)
-		if err != nil {
-			return err
-		}
-		for k, target := range colIdxs {
-			if target == i {
-				dst[k] = ci.enc
-			}
-		}
-		pos = nextPos
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
+	for k, idx := range colIdxs {
+		dst[k] = stripeSpan(src, idx).enc
 	}
 	return nil
 }

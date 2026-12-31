@@ -35,24 +35,19 @@ func DecodeSelectedRowsInto(
 	if err != nil {
 		return err
 	}
-	var stack [64]stripeColSpan
-	spans := growScratch(stack[:], numCols)
-	if err := parseStripeColSpans(src, numCols, spans); err != nil {
-		return err
-	}
-
 	dst.prepareDecode(len(sel), outCols)
-	return dst.decodeSelection(src, spans, numRows, sel, projCols, sc)
+	return dst.decodeSelection(src, numRows, sel, projCols, sc)
 }
 
-func (dst *Batch) decodeSelection(src []byte, spans []stripeColSpan, numRows int, sel []uint32, projCols []int, sc *CompressedOpScratch) error {
+func (dst *Batch) decodeSelection(src []byte, numRows int, sel []uint32, projCols []int, sc *CompressedOpScratch) error {
 	nSel := len(sel)
 	for i := range dst.Cols {
 		idx := i
 		if projCols != nil {
 			idx = projCols[i]
 		}
-		sp := &spans[idx]
+		span := stripeSpan(src, idx)
+		sp := &span
 		col := &dst.Cols[i]
 		col.setStripeMetadata(src, sp)
 		col.Reset()
@@ -645,12 +640,12 @@ func (vs *VerifiedStripe) DecodeSelectedRowsInto(
 	if err := validateSelection(sel, vs.rows); err != nil {
 		return err
 	}
-	outCols, err := projectionSize(projCols, len(vs.spans))
+	outCols, err := projectionSize(projCols, len(vs.cols))
 	if err != nil {
 		return err
 	}
 	dst.prepareDecode(len(sel), outCols)
-	return dst.decodeSelection(vs.src, vs.spans, vs.rows, sel, projCols, sc)
+	return dst.decodeSelection(vs.src, vs.rows, sel, projCols, sc)
 }
 
 // DecodeWideChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)
@@ -668,7 +663,7 @@ func (vs *VerifiedStripe) DecodeWideChunkWithScratchInto(
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return dst.decodeWideChunkWithSpans(vs.src, vs.spans, vs.rows, rowStart, rowCount, cols, &sc.wideBatch, &sc.wideCol)
+	return dst.decodeChunk(vs.src, len(vs.cols), vs.rows, rowStart, rowCount, cols, &sc.wideBatch, &sc.wideCol)
 }
 
 // DecodeWideStripeChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)
