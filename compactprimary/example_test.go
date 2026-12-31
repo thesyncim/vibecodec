@@ -32,6 +32,7 @@ func ExampleUnionScratch_EncodeUnionObjects() {
 	}
 	var scratch compactprimary.UnionScratch
 	raw, flags, err := scratch.EncodeUnionObjects(nil, docs, nil)
+	scratch.ClearBorrowed()
 	if err != nil {
 		panic(err)
 	}

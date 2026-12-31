@@ -698,7 +698,7 @@ const (
 )
 
 func tryEncodeUUIDs(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, bool) {
-	if len(rows) == 0 {
+	if len(rows) == 0 || len(rows[0]) != 36 {
 		return nil, false
 	}
 	rawLen := len(rows) * 16

@@ -63,11 +63,10 @@ type RankLayout interface {
 }
 
 func (s *compactStreamScratch) tryEncodeStructuralVRT1(values [][]byte, limit int) (compactStreamEncoding, bool) {
-	if s.structural == nil {
-		s.structural = new(structural.StructuralScratch)
-	}
+	sc := acquireStructural()
+	defer releaseStructural(sc)
 	dst, rows, ok := structural.TryEncodeVRT1(
-		s.structuralBuf[:0], values, limit, s.skipFSST, s.structural, s.structuralRows,
+		s.structuralBuf[:0], values, limit, s.skipFSST, sc, s.structuralRows,
 	)
 	s.structuralBuf = dst
 	s.structuralRows = rows
