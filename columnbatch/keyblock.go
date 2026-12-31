@@ -183,7 +183,7 @@ func readRestartKey(data []byte, block, minOff int) (head []byte, next int, ok b
 		return nil, 0, false
 	}
 	off := int(binary.LittleEndian.Uint32(data[block*4:]))
-	if off < minOff || off >= len(data) {
+	if off < minOff || off >= len(data) || block > 0 && off <= int(binary.LittleEndian.Uint32(data[(block-1)*4:])) {
 		return nil, 0, false
 	}
 	klen, n := binary.Uvarint(data[off:])
@@ -192,7 +192,7 @@ func readRestartKey(data []byte, block, minOff int) (head []byte, next int, ok b
 	}
 	start := off + n
 	end := start + int(klen)
-	return data[start:end], end, true
+	return data[start:end:end], end, true
 }
 
 // ValidateKeyBlock strictly verifies framing, restart offsets, key bounds, and
@@ -263,27 +263,31 @@ func FirstKeyInBlock(data []byte, rows int) ([]byte, bool) {
 	return head, ok
 }
 
-// FindKeyInBlock performs an O(log N) binary search over restart anchors
-// followed by a bounded front-coded scan (at most 15 entries) with 0 heap allocs.
-func FindKeyInBlock(data []byte, rows int, key []byte) (int, bool) {
-	if rows <= 0 || len(key) == 0 {
-		return 0, false
+// SeekKeyBlock returns the lower bound of key and whether it is an exact
+// match. ok is false on malformed framing encountered along the search path.
+// Use ValidateKeyBlock for full admission before repeated lookups.
+func SeekKeyBlock(data []byte, rows int, key []byte) (rank int, found, ok bool) {
+	if rows == 0 {
+		return 0, false, len(data) == 0
 	}
-	numBlocks := (rows + KeyRestartInterval - 1) / KeyRestartInterval
-	tableBytes := numBlocks * 4
-	if tableBytes > len(data) {
-		return 0, false
+	if rows < 0 || rows > MaxWideStripeRows {
+		return 0, false, false
 	}
-	lo, hi := 0, numBlocks
+	blocks := (rows + KeyRestartInterval - 1) / KeyRestartInterval
+	table := blocks * 4
+	if table > len(data) || int(binary.LittleEndian.Uint32(data)) != table {
+		return 0, false, false
+	}
+	lo, hi := 0, blocks
 	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		head, _, ok := readRestartKey(data, mid, tableBytes)
-		if !ok {
-			return 0, false
+		mid := (lo + hi) / 2
+		anchor, _, valid := readRestartKey(data, mid, table)
+		if !valid {
+			return 0, false, false
 		}
-		cmp := bytes.Compare(head, key)
+		cmp := bytes.Compare(anchor, key)
 		if cmp == 0 {
-			return mid * KeyRestartInterval, true
+			return mid * KeyRestartInterval, true, true
 		}
 		if cmp < 0 {
 			lo = mid + 1
@@ -292,37 +296,46 @@ func FindKeyInBlock(data []byte, rows int, key []byte) (int, bool) {
 		}
 	}
 	if lo == 0 {
-		return 0, false
+		return 0, false, true
 	}
 	block := lo - 1
-	rowStart := block * KeyRestartInterval
-	rowEnd := min(rowStart+KeyRestartInterval, rows)
-	if rowStart+1 >= rowEnd {
-		return 0, false
+	end := len(data)
+	if lo < blocks {
+		end = int(binary.LittleEndian.Uint32(data[lo*4:]))
+		if end <= table || end >= len(data) {
+			return 0, false, false
+		}
 	}
-	head, cursor, ok := readRestartKey(data, block, tableBytes)
-	if !ok {
-		return 0, false
+	head, cursor, valid := readRestartKey(data[:end], block, table)
+	if !valid {
+		return 0, false, false
 	}
 	var scratch [MaxLeafKeyBytes]byte
 	candidate := append(scratch[:0], head...)
-	for row := rowStart + 1; row < rowEnd; row++ {
-		shared, suffixLen, next, ok := DecodeFrontKeyDelta(data, cursor, len(candidate))
-		if !ok {
-			return 0, false
+	limit := min(lo*KeyRestartInterval, rows)
+	rank = limit
+	for row := block*KeyRestartInterval + 1; row < limit; row++ {
+		shared, n, pos, valid := DecodeFrontKeyDelta(data[:end], cursor, len(candidate))
+		if !valid || n == 0 {
+			return 0, false, false
 		}
-		cursor = next
-		candidate = append(candidate[:shared], data[cursor:cursor+suffixLen]...)
-		cursor += suffixLen
-		cmp := bytes.Compare(candidate, key)
-		if cmp == 0 {
-			return row, true
+		suffix := data[pos : pos+n]
+		// Equal prefixes cancel in the strict-order check.
+		if bytes.Compare(candidate[shared:], suffix) >= 0 {
+			return 0, false, false
 		}
-		if cmp > 0 {
-			return 0, false
+		candidate = append(candidate[:shared], suffix...)
+		cursor = pos + n
+		if rank == limit {
+			if cmp := bytes.Compare(candidate, key); cmp >= 0 {
+				rank, found = row, cmp == 0
+			}
 		}
 	}
-	return 0, false
+	if cursor != end {
+		return 0, false, false
+	}
+	return rank, found, true
 }
 
 // AppendKeyFromBlock appends the key at row to dst.

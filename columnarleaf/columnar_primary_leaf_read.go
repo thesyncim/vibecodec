@@ -97,7 +97,11 @@ func (v *ColumnarPrimaryLeafView) FindKey(key []byte) (int, bool) {
 		}
 		return int(idx), true
 	}
-	return columnbatch.FindKeyInBlock(v.keyBlock, v.rows, key)
+	rank, found, ok := columnbatch.SeekKeyBlock(v.keyBlock, v.rows, key)
+	if !ok || !found {
+		return 0, false
+	}
+	return rank, true
 }
 
 // AppendKey appends the physical key at row to dst.

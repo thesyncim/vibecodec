@@ -74,8 +74,8 @@ func ExampleEncodeKeyBlockInto() {
 	if err != nil {
 		panic(err)
 	}
-	row, ok := columnbatch.FindKeyInBlock(block, len(keys), []byte("k-002"))
-	fmt.Printf("row=%d ok=%v\n", row, ok)
+	row, ok, valid := columnbatch.SeekKeyBlock(block, len(keys), []byte("k-002"))
+	fmt.Printf("row=%d ok=%v\n", row, ok && valid)
 	// Output:
 	// row=1 ok=true
 }

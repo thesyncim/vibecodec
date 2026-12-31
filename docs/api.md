@@ -65,7 +65,7 @@ Import path: `github.com/thesyncim/vibecodec/columnbatch`
 ### VCSB Leaf Header, Key Block & WSK1 Skip Metadata
 
 - Leaf header: `LeafMagic` (`"VCSB"`), `LeafVersion` (`2`), `LeafHeaderBytes` (`24`), `KeyRestartInterval` (`16`), `MaxLeafKeyBytes` (`256`), `MaxWideStripeBytes` (`4 MiB`), `LeafFlagWideSkip`, `LeafFlagStripeOverflow`, `LeafFlagKeysOverflow`, `LeafFlagOrdinalKeys`, `ValidLeafFlags`, `LeafFlagKnown`, `ErrLeafCorrupt`, `ErrKeyBlockCorrupt`, `LeafHeader`, `EncodeLeafHeader`, `ParseLeafHeader`
-- Key block: `EncodeKeyBlockInto`, `EncodeKeyBlock`, `AppendKeyBlockEntry`, `DecodeFrontKeyDelta`, `ValidateKeyBlock`, `FirstKeyInBlock`, `FindKeyInBlock`, `AppendKeyFromBlock`, `DecodeKeyBlockInto`
+- Key block: `EncodeKeyBlockInto`, `EncodeKeyBlock`, `AppendKeyBlockEntry`, `DecodeFrontKeyDelta`, `ValidateKeyBlock`, `FirstKeyInBlock`, `SeekKeyBlock`, `AppendKeyFromBlock`, `DecodeKeyBlockInto`
 - WSK1 skip & embedded VTT1: `WideSkipMagic` (`"WSK1"`), `WideSkipVersion` (`1`), `WideSkipHeaderBytes` (`12`), `WideSkipMaxBoundBytes` (`64`), `WideSkipMaxInlineVTT1BytesPerCol` (`8 KiB`), `WideSkipMaxTotalBytes` (`56 KiB`), `WideSkipFlag*`, `ErrWideSkipCorrupt`, `WideSkipBuilder` (`BuildMetaInto`, `Reset`), `StripWideSkipVTT1Into`, `WideSkipView` (`OpenWideSkipView`, `Raw`, `Valid`, `ColCount`, `Int64Bounds`, `CanSkipInt64Range`, `CanSkipFloat64Range`, `CanSkipBoolEq`, `BytesMinMax`, `CanSkipBytesRange`, `CanSkipBytesEq`, `CanSkipLike`, `CanSkipTokens`, `HasVTT1`)
 
 ---
