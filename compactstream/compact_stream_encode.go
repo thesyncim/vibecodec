@@ -17,15 +17,20 @@ func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit
 	// column. Reserve space for every row only when hashing starts.
 	dictionary := slices.Grow(s.dict[0][:0], min(len(values), compactDictionaryHashThreshold))
 	s.dict[0] = dictionary
-	rowIDs := slices.Grow(s.dictRowIDs[:0], len(values))[:len(values)]
-	s.dictRowIDs = rowIDs
+	// One four-byte census ID per row. Finish packs the winning IDs
+	// in place, so this allocation also owns the emitted bytes.
+	if cap(s.dictRows) < 4*len(values) {
+		s.dictRows = make([]byte, 4*len(values))
+	}
+	rowIDs := s.dictRows[:4*len(values)]
+	s.dictRows = rowIDs
 	dictionaryBytes := 0
 	hashed := false
 	nValues := len(values)
 	for row, value := range values {
 		if hashed {
 			id, found := s.dictionaryFindOrInsert(value, uint32(len(dictionary)))
-			rowIDs[row] = id
+			binary.LittleEndian.PutUint32(rowIDs[row*4:], id)
 			if found {
 				continue
 			}
@@ -43,7 +48,7 @@ func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit
 		found := false
 		for id, existing := range dictionary {
 			if len(existing) == len(value) && bytes.Equal(existing, value) {
-				rowIDs[row] = uint32(id)
+				binary.LittleEndian.PutUint32(rowIDs[row*4:], uint32(id))
 				found = true
 				break
 			}
@@ -54,7 +59,7 @@ func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit
 		id := uint32(len(dictionary))
 		dictionary = append(dictionary, value)
 		s.dict[0] = dictionary
-		rowIDs[row] = id
+		binary.LittleEndian.PutUint32(rowIDs[row*4:], id)
 		dictionaryBytes += len(value)
 		if len(dictionary) == compactDictionaryHashThreshold {
 			if compactStreamHeader+2*len(dictionary)+dictionaryBytes+(nValues*bits.Len(uint(len(dictionary)-1))+7)/8 > limit {
@@ -77,26 +82,25 @@ func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit
 
 // Keep one source row per spelling. Sorting row numbers lets us rebuild
 // the dictionary directly from the input without a second array of pointers.
-func (s *compactStreamScratch) sortDictionary(values [][]byte, rowIDs []uint32) []uint32 {
+func (s *compactStreamScratch) sortDictionary(values [][]byte, order, remap []uint32) {
 	dictionary := s.dict[0]
-	order := slices.Grow(s.dictOrder[:0], len(dictionary))
-	for row, id := range rowIDs {
+	n := 0
+	for row := range values {
 		// The census assigns IDs in order of first occurrence.
-		if int(id) == len(order) {
-			order = append(order, uint32(row))
-			if len(order) == len(dictionary) {
+		if binary.LittleEndian.Uint32(s.dictRows[4*row:]) == uint32(n) {
+			order[n] = uint32(row)
+			n++
+			if n == len(dictionary) {
 				break
 			}
 		}
 	}
 	slices.SortFunc(order, func(a, b uint32) int { return bytes.Compare(values[a], values[b]) })
-	remap := slices.Grow(s.dictRemap[:0], len(dictionary))[:len(dictionary)]
 	for newID, row := range order {
 		dictionary[newID] = values[row]
-		remap[rowIDs[row]] = uint32(newID)
+		id := binary.LittleEndian.Uint32(s.dictRows[4*int(row):])
+		remap[id] = uint32(newID)
 	}
-	s.dictOrder, s.dictRemap = order, remap
-	return remap
 }
 
 func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEncoding {
@@ -104,42 +108,37 @@ func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEn
 	nDict := len(dictionary)
 	width := bits.Len(uint(max(0, nDict-1)))
 	dataBytes := (len(values)*width + 7) / 8
-	data := slices.Grow(s.data[0][:0], dataBytes)[:dataBytes]
+	data := s.dictRows[:dataBytes:dataBytes]
 	if nDict <= 1 {
-		clear(data)
-		s.data[0] = data
 		return compactStreamEncoding{
 			kind: compactStreamDictionary, width: uint8(width), count: len(values),
 			data: data, dict: dictionary,
 		}
 	}
-	rowIDs := s.dictRowIDs[:len(values)]
-	remap := s.sortDictionary(values, rowIDs)
+	// The census is complete. Its probe table has at least twice as
+	// many slots as rows and the next census advances the stamp epoch.
+	// Short linear scans never needed a table.
+	var small [2 * compactDictionaryHashThreshold]uint32
+	work := small[:]
+	if nDict >= compactDictionaryHashThreshold {
+		work = s.dictionaryTable
+	}
+	remap := work[:nDict:nDict]
+	s.sortDictionary(values, work[nDict:2*nDict:2*nDict], remap)
 	var reservoir uint64
 	bufferedBits, packedAt := 0, 0
-	for _, oldID := range rowIDs {
+	// Each iteration reads four bytes before emitting at most four,
+	// so the output prefix never reaches the unread census IDs.
+	for row := range values {
+		oldID := binary.LittleEndian.Uint32(s.dictRows[4*row:])
 		reservoir |= uint64(remap[oldID]) << uint(bufferedBits)
 		bufferedBits += width
-		if bufferedBits >= 56 && packedAt+8 <= len(data) {
-			binary.LittleEndian.PutUint64(data[packedAt:], reservoir)
-			flushBytes := bufferedBits >> 3
-			packedAt += flushBytes
-			reservoir >>= uint(flushBytes << 3)
-			bufferedBits &= 7
-		} else {
-			for bufferedBits >= 8 {
-				data[packedAt] = byte(reservoir)
-				packedAt++
-				reservoir >>= 8
-				bufferedBits -= 8
-			}
+		for bufferedBits >= 8 {
+			data[packedAt] = byte(reservoir)
+			packedAt++
+			reservoir >>= 8
+			bufferedBits -= 8
 		}
-	}
-	for bufferedBits >= 8 {
-		data[packedAt] = byte(reservoir)
-		packedAt++
-		reservoir >>= 8
-		bufferedBits -= 8
 	}
 	if bufferedBits != 0 {
 		data[packedAt] = byte(reservoir)
@@ -148,7 +147,6 @@ func (s *compactStreamScratch) finishDictionary(values [][]byte) compactStreamEn
 	if packedAt != dataBytes {
 		panic("compact dictionary bit-pack sizing drift")
 	}
-	s.data[0] = data
 	return compactStreamEncoding{
 		kind: compactStreamDictionary, width: uint8(width), count: len(values),
 		data: data, dict: dictionary,

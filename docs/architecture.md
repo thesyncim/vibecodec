@@ -145,3 +145,19 @@ tables and about 256 KiB each of dynamic buffers. A miss constructs one
 workspace. Oversize entries leave the pool after use. Release drops FSST
 sample views and the borrowed hint. Tuple tails reuse the training sample,
 compressed bytes and lengths across calls.
+
+## Compact checkpoint columns
+
+The dictionary census assigns IDs in first-occurrence order. Once the
+census closes, the hash slots hold the row permutation and its inverse.
+Short dictionaries use fixed local storage. The next census advances
+the hash epoch before probing again. Packing reads a four-byte ID before
+writing at most four bytes into the consumed prefix. The emitted order
+and bit layout are unchanged.
+
+Each of the 16 cross-column reference slots stores a type, offset, row
+count and dictionary size. Dates and integers share a scalar buffer with
+distinct type checks. Dictionary IDs use a second buffer. Offsets survive
+growth. Only independent columns commit a prefix. A failed trial or a
+winning cross-reference leaves the tail free for the next hole. Each
+buffer holds at most 16 × 4,096 values and belongs to one encoder.

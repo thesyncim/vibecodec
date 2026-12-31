@@ -4,28 +4,25 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibemem/memlife"
 )
 
-// vccShapeScratch holds reusable per-shape buffers for inline cross-column
-// encoding across leaves so warm builds allocate 0 B/op.
+// Only independent holes can serve as bases. Offsets survive growth of
+// the two flat buffers without keeping retired backing arrays alive.
+// The wire limits the directory to 16 holes of at most 4,096 rows each.
+type vccBase struct {
+	start     uint32
+	rows      uint16
+	dictCount uint16
+	date      bool
+}
+
 type vccShapeScratch struct {
-	intHoles   []uint16
-	intVals    [][]int64
-	intFlat    []int64
-	intFlatUse int
+	bases   [vccMaxRefHoles]vccBase
+	numbers []int64
+	codes   []uint32
 
-	dateHoles   []uint16
-	dateVals    [][]int64
-	dateFlat    []int64
-	dateFlatUse int
-
-	dictHoles   []uint16
-	dictCounts  []int
-	dictIDs     [][]uint32
-	dictFlat    []uint32
-	dictFlatUse int
-
-	deltas       []uint64
 	fdCounts     []uint32
 	fdWinner     []uint32
 	fdBestWinner []uint32
@@ -33,41 +30,34 @@ type vccShapeScratch struct {
 	deltaBuf     []byte
 }
 
-func (s *vccShapeScratch) reset() {
-	s.intHoles = s.intHoles[:0]
-	s.intVals = s.intVals[:0]
-	s.intFlatUse = 0
+const maxShapeValues = vccMaxRefHoles * MaxStripeRows
 
-	s.dateHoles = s.dateHoles[:0]
-	s.dateVals = s.dateVals[:0]
-	s.dateFlatUse = 0
-
-	s.dictHoles = s.dictHoles[:0]
-	s.dictCounts = s.dictCounts[:0]
-	s.dictIDs = s.dictIDs[:0]
-	s.dictFlatUse = 0
-}
-
-func vccAllocFlat[T any](flat *[]T, use *int, n int) []T {
-	need := *use + n
-	if cap(*flat) < need {
-		*flat = make([]T, need)
-	} else {
-		*flat = (*flat)[:need]
+// Grow only the committed prefix. A generic append can overshoot the
+// retention bound on the last hole and force a new allocation every shape.
+func reserveShapeTail[T int64 | uint32](prefix []T, rows int) []T {
+	need := len(prefix) + rows
+	if need <= cap(prefix) {
+		return prefix
 	}
-	out := (*flat)[*use:need]
-	*use = need
-	return out
+	dst := make([]T, len(prefix), min(maxShapeValues, max(need, 2*cap(prefix))))
+	copy(dst, prefix)
+	return dst
 }
 
-func (s *vccShapeScratch) allocIntSlice(n int) []int64 {
-	return vccAllocFlat(&s.intFlat, &s.intFlatUse, n)
+func (s *vccShapeScratch) reset() {
+	clear(s.bases[:])
+	s.numbers = memlife.ReuseCap(s.numbers, maxShapeValues)
+	s.codes = memlife.ReuseCap(s.codes, maxShapeValues)
 }
-func (s *vccShapeScratch) allocDateSlice(n int) []int64 {
-	return vccAllocFlat(&s.dateFlat, &s.dateFlatUse, n)
+
+func (b vccBase) numbers(s *vccShapeScratch) []int64 {
+	end := int(b.start) + int(b.rows)
+	return s.numbers[b.start:end:end]
 }
-func (s *vccShapeScratch) allocDictSlice(n int) []uint32 {
-	return vccAllocFlat(&s.dictFlat, &s.dictFlatUse, n)
+
+func (b vccBase) codes(s *vccShapeScratch) []uint32 {
+	end := int(b.start) + int(b.rows)
+	return s.codes[b.start:end:end]
 }
 
 // isVCCIntBaseKind reports stream kinds eligible as a base/target for cross-column int delta.
@@ -84,7 +74,7 @@ func decodeStreamIntValuesInto(dst []int64, e compactStreamEncoding) bool {
 	}
 	switch e.kind {
 	case compactStreamFOR:
-		if len(e.data) < 8 {
+		if e.width > 64 || len(e.data) < 8+vccPackedBytes(n, e.width) {
 			return false
 		}
 		base := int64(binary.LittleEndian.Uint64(e.data))
@@ -111,7 +101,7 @@ func decodeStreamIntValuesInto(dst []int64, e compactStreamEncoding) bool {
 					return false
 				}
 				cursor = int(binary.LittleEndian.Uint32(e.data[at:]))
-				if len(e.data)-cursor < 8 {
+				if cursor < 0 || len(e.data)-cursor < 8 {
 					return false
 				}
 				val = int64(binary.LittleEndian.Uint64(e.data[cursor:]))
@@ -139,12 +129,15 @@ func decodeStreamIntValuesInto(dst []int64, e compactStreamEncoding) bool {
 					return false
 				}
 				cursor = int(binary.LittleEndian.Uint32(e.data[at:]))
-				if len(e.data)-cursor < 9 {
+				if cursor < 0 || len(e.data)-cursor < 9 {
 					return false
 				}
 				val = int64(binary.LittleEndian.Uint64(e.data[cursor:]))
 				w = int(e.data[cursor+8])
 				cursor += 9
+				if w > 64 || len(e.data)-cursor < vccPackedBytes(min(compactStreamRestart, n-i)-1, uint8(w)) {
+					return false
+				}
 			} else {
 				within := i%compactStreamRestart - 1
 				u := compactReadBits(e.data[cursor:], within*w, w)
@@ -159,7 +152,7 @@ func decodeStreamIntValuesInto(dst []int64, e compactStreamEncoding) bool {
 
 // decodeStreamDateValuesInto extracts day ordinals from a compactStreamDate encoding.
 func decodeStreamDateValuesInto(dst []int64, e compactStreamEncoding) bool {
-	if e.kind != compactStreamDate || len(e.data) < 4 || len(dst) < e.count {
+	if e.kind != compactStreamDate || e.width > 32 || len(e.data) < 4+vccPackedBytes(e.count, e.width) || len(dst) < e.count {
 		return false
 	}
 	base := int64(int32(binary.LittleEndian.Uint32(e.data)))
@@ -177,7 +170,7 @@ func decodeStreamDateValuesInto(dst []int64, e compactStreamEncoding) bool {
 
 // decodeStreamDictIDsInto extracts dictionary code IDs from a compactStreamDictionary encoding.
 func decodeStreamDictIDsInto(dst []uint32, e compactStreamEncoding) bool {
-	if e.kind != compactStreamDictionary || len(e.dict) == 0 || len(dst) < e.count {
+	if e.kind != compactStreamDictionary || len(e.dict) == 0 || e.width > 16 || len(e.data) < vccPackedBytes(e.count, e.width) || len(dst) < e.count {
 		return false
 	}
 	w := int(e.width)
@@ -186,6 +179,9 @@ func decodeStreamDictIDsInto(dst []uint32, e compactStreamEncoding) bool {
 			dst[i] = 0
 		} else {
 			dst[i] = uint32(compactReadBits(e.data, i*w, w))
+			if int(dst[i]) >= len(e.dict) {
+				return false
+			}
 		}
 	}
 	return true
@@ -200,23 +196,18 @@ func vccCrossDeltaPackedBytes(rows int, bw uint8) int {
 // strictly smallest compactStreamCrossDelta encoding when it beats indepBytes.
 func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 	colVals []int64,
-	refHoles []uint16,
-	refVals [][]int64,
+	hole int,
 	isDate bool,
 	indepBytes int,
 ) (compactStreamEncoding, bool) {
 	n := len(colVals)
-	if n < vccMinShapeRows || n > MaxStripeRows || len(refHoles) == 0 {
+	if n < vccMinShapeRows || n > MaxStripeRows || hole == 0 {
 		return compactStreamEncoding{}, false
 	}
 	maxPayload := indepBytes - compactStreamHeader - 1 // strictly smaller total encoded bytes
 	if maxPayload < vccCrossDeltaHdrBytes {
 		return compactStreamEncoding{}, false
 	}
-	if cap(s.deltas) < n {
-		s.deltas = make([]uint64, n)
-	}
-	deltas := s.deltas[:n]
 	maxExc := n / 4
 	maxBWCap := uint8(64)
 	if isDate {
@@ -233,7 +224,6 @@ func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 		var hist [65]int
 		for i := range n {
 			u := uint64((colVals[i] - colA[i]) - baseD)
-			deltas[i] = u
 			hist[bits.Len64(u)]++
 		}
 		above := n
@@ -253,14 +243,11 @@ func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 		}
 	}
 
-	for rIdx, refHole := range refHoles {
-		if refHole >= vccMaxRefHoles {
+	for rIdx, ref := range s.bases[:hole] {
+		if int(ref.rows) != n || ref.dictCount != 0 || ref.date != isDate {
 			continue
 		}
-		colA := refVals[rIdx]
-		if len(colA) != n {
-			continue
-		}
+		colA := ref.numbers(s)
 		minD := colVals[0] - colA[0]
 		for i := 1; i < n; i++ {
 			if d := colVals[i] - colA[i]; d < minD {
@@ -300,8 +287,8 @@ func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 	}
 
 	// Materialize winning cross-delta payload into reusable s.deltaBuf.
-	colA := refVals[bestRef]
-	refHole := refHoles[bestRef]
+	colA := s.bases[bestRef].numbers(s)
+	refHole := uint16(bestRef)
 	packedLen := vccCrossDeltaPackedBytes(n, bestBW)
 	s.deltaBuf = slices.Grow(s.deltaBuf[:0], bestBytes)[:bestBytes]
 	clear(s.deltaBuf[:bestBytes])
@@ -352,6 +339,7 @@ func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 // returns a compactStreamCrossFD encoding reusing indep's dictionary slice ONLY
 // when total serialized bytes are strictly smaller than indepBytes.
 func (s *vccShapeScratch) tryEncodeCompactCrossFD(
+	hole int,
 	indep compactStreamEncoding,
 	colIDs []uint32,
 	indepBytes int,
@@ -359,7 +347,7 @@ func (s *vccShapeScratch) tryEncodeCompactCrossFD(
 	n := len(colIDs)
 	colDictCount := len(indep.dict)
 	if n < vccMinShapeRows || n > MaxStripeRows ||
-		colDictCount == 0 || colDictCount > 65535 || len(s.dictHoles) == 0 {
+		colDictCount == 0 || colDictCount > 65535 || hole == 0 {
 		return compactStreamEncoding{}, false
 	}
 	dictHeaderBytes := compactStreamHeader + colDictCount*2
@@ -383,22 +371,16 @@ func (s *vccShapeScratch) tryEncodeCompactCrossFD(
 	bestBytes := maxPayload + 1
 	bestExcCount := 0
 
-	for rIdx, refHole := range s.dictHoles {
-		if refHole >= vccMaxRefHoles {
+	for rIdx, ref := range s.bases[:hole] {
+		if ref.dictCount == 0 || int(ref.rows) != n {
 			continue
 		}
-		refDictCount := s.dictCounts[rIdx]
-		if refDictCount <= 0 || refDictCount > 65535 {
-			continue
-		}
+		refDictCount := int(ref.dictCount)
 		// Reject if map table alone can't beat independent encoding.
 		if vccCrossFDHdrBytes+refDictCount*mapWidth >= bestBytes {
 			continue
 		}
-		refIDs := s.dictIDs[rIdx]
-		if len(refIDs) != n {
-			continue
-		}
+		refIDs := ref.codes(s)
 		// For each refCode, find its modal (most frequent) colB dict code.
 		excCount, ok := s.computeFDModalMap(refIDs, colIDs, refDictCount, colDictCount, maxExc)
 		if !ok {
@@ -417,9 +399,9 @@ func (s *vccShapeScratch) tryEncodeCompactCrossFD(
 		return compactStreamEncoding{}, false
 	}
 
-	refHole := s.dictHoles[bestRef]
-	refDictCount := s.dictCounts[bestRef]
-	refIDs := s.dictIDs[bestRef]
+	refHole := uint16(bestRef)
+	refDictCount := int(s.bases[bestRef].dictCount)
+	refIDs := s.bases[bestRef].codes(s)
 	bestWinner := s.fdBestWinner[:refDictCount]
 
 	s.fdBuf = slices.Grow(s.fdBuf[:0], bestBytes)[:bestBytes]
@@ -479,7 +461,7 @@ func (s *vccShapeScratch) computeFDModalMap(refIDs, colIDs []uint32, refC, colC,
 		winner[a] = sentinel
 	}
 	var counts []uint32
-	tableLen := refC * colC
+	tableLen := uint64(refC) * uint64(colC)
 	for i, a := range refIDs {
 		b := colIDs[i]
 		if int(a) >= refC || int(b) >= colC {
@@ -500,7 +482,7 @@ func (s *vccShapeScratch) computeFDModalMap(refIDs, colIDs []uint32, refC, colC,
 		if maxExc == 0 || tableLen > 65536 {
 			return 0, false
 		}
-		if cap(s.fdCounts) < tableLen {
+		if uint64(cap(s.fdCounts)) < tableLen {
 			s.fdCounts = make([]uint32, tableLen)
 		}
 		counts = s.fdCounts[:tableLen]
@@ -545,46 +527,42 @@ func (s *vccShapeScratch) computeFDModalMap(refIDs, colIDs []uint32, refC, colC,
 // replaced by a strictly smaller compactStreamCrossDelta or compactStreamCrossFD.
 // Leaves indep untouched and records eligible base holes into s.
 func (s *vccShapeScratch) maybeEncodeShapeVCC1(hole int, indep compactStreamEncoding) (compactStreamEncoding, bool) {
-	if hole >= vccMaxRefHoles {
+	n := indep.count
+	if hole < 0 || hole >= len(s.bases) || n < vccMinShapeRows || n > MaxStripeRows || s.bases[hole].rows != 0 {
 		return indep, false
 	}
-	indepBytes := indep.encodedBytes()
+	// The trial owns only the tail. A rejected decode or a successful
+	// cross-reference leaves that space available for the next column.
 	switch {
-	case isVCCIntBaseKind(indep.kind):
-		colVals := s.allocIntSlice(indep.count)
-		if !decodeStreamIntValuesInto(colVals, indep) {
+	case isVCCIntBaseKind(indep.kind), indep.kind == compactStreamDate:
+		start := len(s.numbers)
+		s.numbers = reserveShapeTail(s.numbers, n)
+		values := s.numbers[start : start+n : start+n]
+		date := indep.kind == compactStreamDate
+		if date {
+			if !decodeStreamDateValuesInto(values, indep) {
+				return indep, false
+			}
+		} else if !decodeStreamIntValuesInto(values, indep) {
 			return indep, false
 		}
-		enc, used := s.tryEncodeCompactCrossDelta(colVals, s.intHoles, s.intVals, false, indepBytes)
-		if used {
+		if enc, used := s.tryEncodeCompactCrossDelta(values, hole, date, indep.encodedBytes()); used {
 			return enc, true
 		}
-		// Only record independent base streams (non-recursive acyclic DAG).
-		s.intHoles = append(s.intHoles, uint16(hole))
-		s.intVals = append(s.intVals, colVals)
-	case indep.kind == compactStreamDate:
-		colVals := s.allocDateSlice(indep.count)
-		if !decodeStreamDateValuesInto(colVals, indep) {
+		s.numbers = s.numbers[:start+n]
+		s.bases[hole] = vccBase{start: uint32(start), rows: uint16(n), date: date}
+	case indep.kind == compactStreamDictionary && len(indep.dict) > 0 && len(indep.dict) <= 65535:
+		start := len(s.codes)
+		s.codes = reserveShapeTail(s.codes, n)
+		ids := s.codes[start : start+n : start+n]
+		if !decodeStreamDictIDsInto(ids, indep) {
 			return indep, false
 		}
-		enc, used := s.tryEncodeCompactCrossDelta(colVals, s.dateHoles, s.dateVals, true, indepBytes)
-		if used {
+		if enc, used := s.tryEncodeCompactCrossFD(hole, indep, ids, indep.encodedBytes()); used {
 			return enc, true
 		}
-		s.dateHoles = append(s.dateHoles, uint16(hole))
-		s.dateVals = append(s.dateVals, colVals)
-	case indep.kind == compactStreamDictionary && len(indep.dict) > 0:
-		colIDs := s.allocDictSlice(indep.count)
-		if !decodeStreamDictIDsInto(colIDs, indep) {
-			return indep, false
-		}
-		enc, used := s.tryEncodeCompactCrossFD(indep, colIDs, indepBytes)
-		if used {
-			return enc, true
-		}
-		s.dictHoles = append(s.dictHoles, uint16(hole))
-		s.dictCounts = append(s.dictCounts, len(indep.dict))
-		s.dictIDs = append(s.dictIDs, colIDs)
+		s.codes = s.codes[:start+n]
+		s.bases[hole] = vccBase{start: uint32(start), rows: uint16(n), dictCount: uint16(len(indep.dict))}
 	}
 	return indep, false
 }
