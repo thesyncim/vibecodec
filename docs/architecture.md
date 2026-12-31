@@ -81,6 +81,7 @@ Each column stripe selects among 11 encodings (`Encoding`):
 
 `columnbatch` supports executing predicates, aggregations, projections, and dictionary joins directly on verified `VCSD` stripes without full batch materialization:
 
+- Template row and column decoders borrow one exclusive workspace until the last byte is copied into the destination. The memory library keeps up to eight idle workspaces, each with at most 4 MiB of owned payload across visible and hidden slots, residuals and decode buffers. A larger input can grow a workspace for the duration of a call. Returning it discards excess capacity.
 - `OpenVerifiedStripe` checks framing and checksums once. Each read indexes the original 12-byte directory entry directly. Independent handles share only immutable stripe bytes. Packed integer and dictionary range filters use a bounded 512-row window when scratch lacks a full vector.
 - Range filters: `FilterInt64Range`, `FilterFloat64Range` (also standalone `FilterEncodedInt64Range`, `FilterEncodedFloat64Range`).
 - Dictionary & text filters: `FilterDictEq`, `FilterDictRange`, `FilterEncodedDictLike`, `MatchTextEq`, `MatchTextLike`, `MatchTextLikeRange` (uses `github.com/thesyncim/vibejson/x/byteview` for zero-alloc string-to-byte views).

@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibecodec/internal/pool"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 // EncTemplate stores literal fragments interleaved with typed slot columns.
@@ -716,7 +717,10 @@ func (col *Column) appendTemplateValue(dst []byte, row int) ([]byte, error) {
 	return appendTemplateBytes(dst, col.Bytes(row))
 }
 
-const tplDecodeScratchMaxBytes = 512 << 10
+// One wide byte slot can need both the decompressed bytes and a decoded
+// arena plus references. Bound retained payload independently of the number
+// of goroutines, including slots hidden by a narrower template.
+const tplDecodeScratchMaxBytes = 4 << 20
 
 type tplDecodeScratch struct {
 	batch  Batch
@@ -724,7 +728,22 @@ type tplDecodeScratch struct {
 	cols   []Column
 }
 
-var tplDecodeScratchPool = pool.NewPool[tplDecodeScratch](nil, (*tplDecodeScratch).reset)
+var tplDecodeScratchPool scratchlease.Pool[tplDecodeScratch]
+
+// A decoder holds the workspace exclusively until it has copied the last
+// value into the output column. No slot or residual escapes that interval.
+func acquireTemplateScratch() *tplDecodeScratch {
+	if sc := tplDecodeScratchPool.Get(); sc != nil {
+		return sc
+	}
+	return new(tplDecodeScratch)
+}
+
+func (sc *tplDecodeScratch) release() {
+	if sc.reset() {
+		tplDecodeScratchPool.Put(sc)
+	}
+}
 
 func columnOwnedBytes(c *Column) int {
 	return cap(c.Arena) + cap(c.Kinds) + 4*cap(c.DictCodes) +
@@ -748,6 +767,10 @@ func (sc *tplDecodeScratch) reset() bool {
 	for i := range sc.cols {
 		c := &sc.cols[i]
 		total += columnOwnedBytes(c)
+		if total > tplDecodeScratchMaxBytes {
+			*sc = tplDecodeScratch{}
+			return false
+		}
 		c.Name = ""
 		c.detachView()
 		c.Reset()
@@ -785,8 +808,8 @@ func (batch *Batch) decodeTemplateColumn(col *Column, rows int, data []byte) err
 	for t := range v.numTemplates {
 		totalSlots += v.tpls[t].numSlots
 	}
-	sc := tplDecodeScratchPool.Get()
-	defer tplDecodeScratchPool.Put(sc)
+	sc := acquireTemplateScratch()
+	defer sc.release()
 	if cap(sc.cols) < totalSlots {
 		sc.cols = make([]Column, totalSlots)
 	} else {
@@ -930,8 +953,8 @@ func (col *Column) decodeTemplateRow(colFlags uint8, nullBytes []byte, rows, row
 	}
 	col.DictRefs = col.DictRefs[:0]
 	col.DictCodes = col.DictCodes[:0]
-	sc := tplDecodeScratchPool.Get()
-	defer tplDecodeScratchPool.Put(sc)
+	sc := acquireTemplateScratch()
+	defer sc.release()
 	sc.resCol.Reset()
 	arena, err := v.appendRow(col.Arena[:0], id, subIdx, &sc.batch, &sc.resCol)
 	if err != nil {
