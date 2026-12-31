@@ -276,6 +276,8 @@ func (c *Column) ViewBytesWide(refs []uint64, arena []byte, nulls []uint64, hasN
 	c.Rows = len(refs)
 	c.Refs = refs[:len(refs):len(refs)]
 	c.Arena = arena[:len(arena):len(arena)]
+	c.DictRefs = nil
+	c.DictCodes = nil
 	c.Nulls = nulls[:len(nulls):len(nulls)]
 	c.hasNulls = hasNulls
 	c.borrowed = true

@@ -782,6 +782,7 @@ func (batch *Batch) decodeDictBytesRow(col *Column, rows, rowIdx int, data []byt
 	col.resizeArena(len(s))
 	copy(col.Arena, s)
 	col.resizeRefs(1)
+	col.resizeNulls(1)
 	col.Refs[0] = PackRef(0, len(s))
 	col.DictRefs = col.DictRefs[:0]
 	col.DictCodes = col.DictCodes[:0]
@@ -799,6 +800,7 @@ func (col *Column) decodeDictInt64Row(rows, rowIdx int, data []byte) error {
 		return ErrCorruptStream
 	}
 	col.resizeI64(1)
+	col.resizeNulls(1)
 	col.I64[0] = v.valueAt(int(code))
 	col.Rows = 1
 	return nil
