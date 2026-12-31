@@ -77,7 +77,7 @@ func bwv1EvalDispatch(
 		acc1 = acc1.Sub(r1)
 		steps0++
 		steps1++
-		if steps0 == 127 {
+		if steps0 == 127 || steps1 == 127 {
 			flushAcc(acc0)
 			flushAcc(acc1)
 			acc0, acc1 = archsimd.Uint8x16{}, archsimd.Uint8x16{}

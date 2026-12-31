@@ -269,3 +269,65 @@ func TestSWARFilterPackedBW1OversizedTail(t *testing.T) {
 		t.Fatalf("swarFilterPackedBitset OOB: len=%d handled=%v err=%v", len(got0), handled, err)
 	}
 }
+
+func TestDecodeSelectedRowsNullPaddingAndRLERunBounds(t *testing.T) {
+	var sc CompressedOpScratch
+	sel := []uint32{0}
+
+	// Non-zero unused padding bit (bit 5 for rows=5) in null bitmap must fail.
+	nullPayload := make([]byte, 8+8)
+	binary.LittleEndian.PutUint64(nullPayload[:8], 1<<5)
+	col := Column{Type: TypeInt64}
+	if err := col.decodeSelectedRows(EncConst, 0, 5, sel, nullPayload, &sc); !errors.Is(err, ErrCorruptStream) {
+		t.Fatalf("decodeSelectedRows null padding: got %v, want ErrCorruptStream", err)
+	}
+
+	// Numeric EncRLE: trailing invalid run after sel is exhausted must fail.
+	numBuf := make([]byte, 4+2*10)
+	binary.LittleEndian.PutUint32(numBuf[0:4], 2)
+	binary.LittleEndian.PutUint16(numBuf[4:6], 2)   // covers rows 0..1 (satisfies sel={0})
+	binary.LittleEndian.PutUint16(numBuf[14:16], 0) // invalid zero-length trailing run
+	if err := col.decodeSelectedInt64(EncRLE, 4, sel, false, nil, numBuf); !errors.Is(err, ErrCorruptStream) {
+		t.Fatalf("decodeSelectedInt64 RLE trailing zero run: got %v, want ErrCorruptStream", err)
+	}
+	// Short total run sum (curRow=2 != rows=4).
+	binary.LittleEndian.PutUint16(numBuf[14:16], 1)
+	if err := col.decodeSelectedInt64(EncRLE, 4, sel, false, nil, numBuf); !errors.Is(err, ErrCorruptStream) {
+		t.Fatalf("decodeSelectedInt64 RLE short run sum: got %v, want ErrCorruptStream", err)
+	}
+
+	// Bool EncRLE: short total run sum and zero-length trailing run.
+	bcol := Column{Type: TypeBool}
+	boolBuf := make([]byte, 5+2*2)
+	boolBuf[0] = 1
+	binary.LittleEndian.PutUint32(boolBuf[1:5], 2)
+	binary.LittleEndian.PutUint16(boolBuf[5:7], 2)
+	binary.LittleEndian.PutUint16(boolBuf[7:9], 0)
+	if err := bcol.decodeSelectedBool(EncRLE, 4, sel, false, nil, boolBuf); !errors.Is(err, ErrCorruptStream) {
+		t.Fatalf("decodeSelectedBool RLE trailing zero run: got %v, want ErrCorruptStream", err)
+	}
+	binary.LittleEndian.PutUint16(boolBuf[7:9], 1)
+	if err := bcol.decodeSelectedBool(EncRLE, 4, sel, false, nil, boolBuf); !errors.Is(err, ErrCorruptStream) {
+		t.Fatalf("decodeSelectedBool RLE short run sum: got %v, want ErrCorruptStream", err)
+	}
+
+	// Bytes EncRLE: short total run sum and zero-length trailing run.
+	scol := Column{Type: TypeBytes}
+	var bytesBuf []byte
+	bytesBuf = binary.LittleEndian.AppendUint16(bytesBuf, 1) // dictCount=1
+	bytesBuf = binary.LittleEndian.AppendUint32(bytesBuf, 1) // arenaLen=1
+	bytesBuf = binary.LittleEndian.AppendUint16(bytesBuf, 1) // entry 0 len=1
+	bytesBuf = append(bytesBuf, 'x')                         // arena
+	bytesBuf = binary.LittleEndian.AppendUint32(bytesBuf, 2) // runs=2
+	bytesBuf = binary.LittleEndian.AppendUint16(bytesBuf, 2) // run 0 len=2
+	bytesBuf = binary.LittleEndian.AppendUint16(bytesBuf, 0) // code=0
+	bytesBuf = binary.LittleEndian.AppendUint16(bytesBuf, 0) // run 1 len=0 (invalid)
+	bytesBuf = binary.LittleEndian.AppendUint16(bytesBuf, 0) // code=0
+	if err := scol.decodeSelectedBytes(EncRLE, 4, sel, false, nil, bytesBuf, &sc); !errors.Is(err, ErrCorruptStream) {
+		t.Fatalf("decodeSelectedBytes RLE trailing zero run: got %v, want ErrCorruptStream", err)
+	}
+	binary.LittleEndian.PutUint16(bytesBuf[len(bytesBuf)-4:len(bytesBuf)-2], 1)
+	if err := scol.decodeSelectedBytes(EncRLE, 4, sel, false, nil, bytesBuf, &sc); !errors.Is(err, ErrCorruptStream) {
+		t.Fatalf("decodeSelectedBytes RLE short run sum: got %v, want ErrCorruptStream", err)
+	}
+}

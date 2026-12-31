@@ -122,7 +122,7 @@ func (col *Column) decodeSelectedNumericCommon(
 			return true, ErrCorruptStream
 		}
 		curRow, off, si := 0, 4, 0
-		for r := 0; r < runs && si < n; r++ {
+		for r := 0; r < runs; r++ {
 			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
 			if runLen == 0 || curRow+runLen > rows {
 				return true, ErrCorruptStream
@@ -141,7 +141,7 @@ func (col *Column) decodeSelectedNumericCommon(
 			}
 			curRow = runEnd
 		}
-		if si < n {
+		if curRow != rows || si < n {
 			return true, ErrCorruptStream
 		}
 		return true, nil
@@ -177,6 +177,13 @@ func (col *Column) decodeSelectedRows(
 		nullBytes := NullWords(rows) * 8
 		if len(data) < nullBytes {
 			return ErrCorruptStream
+		}
+		if (rows & 63) != 0 {
+			last := binary.LittleEndian.Uint64(data[nullBytes-8 : nullBytes])
+			mask := (uint64(1) << uint(rows&63)) - 1
+			if last&^mask != 0 {
+				return ErrCorruptStream
+			}
 		}
 		nullData = data[:nullBytes]
 		data = data[nullBytes:]
@@ -460,7 +467,7 @@ func (col *Column) decodeSelectedBool(enc Encoding, rows int, sel []uint32, hasN
 			return ErrCorruptStream
 		}
 		bit, curRow, off, si := data[0], 0, 5, 0
-		for r := 0; r < int(runsU32) && si < n; r++ {
+		for r := 0; r < int(runsU32); r++ {
 			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
 			off += 2
 			if runLen == 0 || curRow+runLen > rows {
@@ -478,7 +485,7 @@ func (col *Column) decodeSelectedBool(enc Encoding, rows int, sel []uint32, hasN
 			curRow = runEnd
 			bit ^= 1
 		}
-		if si < n {
+		if curRow != rows || si < n {
 			return ErrCorruptStream
 		}
 		return nil
@@ -578,7 +585,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 			return err
 		}
 		curRow, off, si := 0, 0, 0
-		for r := 0; r < runs && si < n; r++ {
+		for r := 0; r < runs; r++ {
 			runLen := int(binary.LittleEndian.Uint16(rData[off : off+2]))
 			code := uint32(binary.LittleEndian.Uint16(rData[off+2 : off+4]))
 			off += 4
@@ -586,7 +593,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 				return ErrCorruptStream
 			}
 			runEnd := curRow + runLen
-			if int(sel[si]) < runEnd {
+			if si < n && int(sel[si]) < runEnd {
 				s := rleBytesEntryAt(lens, rArena, offs, int(code))
 				start := len(arena)
 				arena = append(arena, s...)
@@ -603,7 +610,7 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 			}
 			curRow = runEnd
 		}
-		if si < n {
+		if curRow != rows || si < n {
 			return ErrCorruptStream
 		}
 	case EncFSST:

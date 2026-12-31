@@ -52,6 +52,36 @@ func TestFSSTSymbolTableBoundaries(t *testing.T) {
 	}
 }
 
+func TestFSSTCachedDecoderPopulateClearsTail(t *testing.T) {
+	var dec fsstCachedDecoder
+	hdr3 := []byte{3, 1, 1, 1, 'a', 'b', 'c'}
+	dec.populate(hdr3, hdr3[1:4], 3, 11)
+	hdr1 := []byte{1, 1, 'z'}
+	dec.populate(hdr1, hdr1[1:2], 1, 22)
+	for i := 1; i < len(dec.syms); i++ {
+		if dec.syms[i] != 0 || dec.lens[i] != 0 {
+			t.Fatalf("stale symbol at %d: sym=%#x len=%d", i, dec.syms[i], dec.lens[i])
+		}
+	}
+}
+
+func TestTryEncodeFSSTBoundedPreservesPrefixOnAbort(t *testing.T) {
+	rows := make([][]byte, 32)
+	for i := range rows {
+		rows[i] = []byte(fmt.Sprintf("service/region/us-east-1/resource/consensus-log-%04d", i))
+	}
+	prefix := []byte("KEEP:")
+	var sc fsstScratch
+	// Large enough to pass minPossible check, small enough to abort during row encoding.
+	out, ok := tryEncodeFSSTBounded(append([]byte(nil), prefix...), rows, 128, &sc)
+	if ok {
+		t.Fatal("expected budget abort")
+	}
+	if !bytes.Equal(out, prefix) {
+		t.Fatalf("prefix corrupted on abort: got %q, want %q", out, prefix)
+	}
+}
+
 func TestStructuralFSSTDecoderCacheParityAndZeroAllocs(t *testing.T) {
 	encA, rowsA := buildTestFSSTEncoded(t, "alpha", 128)
 	encB, rowsB := buildTestFSSTEncoded(t, "beta-other", 128)
