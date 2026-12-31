@@ -63,3 +63,7 @@ Every push and pull request runs:
    - `GOOS=linux GOARCH=386 go build ./...`
    - `GOOS=windows GOARCH=386 go build ./...`
    - `GOOS=windows GOARCH=amd64 go build ./...`
+
+Run `go test ./compactstream ./compactprimary -run 'TestStructuralLeaseLifetime|TestUnionClearBorrowed' -bench StructuralRejection -benchmem`
+to check output stability across lease reuse, rejected encodes, retired
+row references and variable-length tuple tails.

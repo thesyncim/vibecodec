@@ -289,8 +289,7 @@ func TryEncodeVRT1(dst []byte, values [][]byte, limit int, skipFSST bool, sc *St
 		// Try FSST on variable tails if total tail bytes warrant a symbol table.
 		usedFSST := false
 		if rawTailTotal >= 64 && !skipFSST {
-			sample := structuralfsst.BuildSampleInto(nil, tailRows)
-			tbl := sc.fsst.TrainTable(sample)
+			tbl := sc.fsst.TrainTable(tailRows)
 			if tbl.Count() > 0 {
 				cand := sc.candBuf[:0]
 				cand = append(cand, byte(tbl.Count()))
@@ -303,13 +302,14 @@ func TryEncodeVRT1(dst []byte, values [][]byte, limit int, skipFSST bool, sc *St
 					binary.LittleEndian.PutUint64(symBuf[:], tbl.Val(code))
 					cand = append(cand, symBuf[:l]...)
 				}
-				var encData []byte
-				compLens := make([]int, n)
+				encData := sc.fsst.CompBuf()
+				compLens := sc.fsst.GrowCompLens(n)
 				for i := range n {
 					before := len(encData)
 					encData = tbl.EncodeRow(encData, tailRows[i])
 					compLens[i] = len(encData) - before
 				}
+				sc.fsst.SetCompBuf(encData)
 				cand = encodeRawOffsetsFromLens(cand, compLens)
 				cand = append(cand, encData...)
 				sc.candBuf = cand

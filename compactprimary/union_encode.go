@@ -58,6 +58,21 @@ type UnionScratch struct {
 	stream       compactstream.Scratch
 }
 
+// ClearBorrowed drops input and dictionary views after the last union
+// stream has been emitted. It also clears slots beyond a shorter retry.
+func (u *UnionScratch) ClearBorrowed() {
+	clear(u.keys[:cap(u.keys)])
+	u.keys = u.keys[:0]
+	for _, rows := range [...][][]byte{u.denseValues, u.kvCountsRaw, u.kvKeysRaw, u.kvValsRaw} {
+		clear(rows[:cap(rows)])
+	}
+	u.denseValues = u.denseValues[:0]
+	u.kvCountsRaw = u.kvCountsRaw[:0]
+	u.kvKeysRaw = u.kvKeysRaw[:0]
+	u.kvValsRaw = u.kvValsRaw[:0]
+	u.stream.ClearBorrowed()
+}
+
 func resetUnionBuckets(buf []int32, entries int) []int32 {
 	size := 16
 	target := entries*2 + 16

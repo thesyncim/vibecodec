@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibecodec/structuralfsst"
 	"github.com/thesyncim/vibecodec/tabledict"
 	"github.com/thesyncim/vibedb-corpus/zonemap"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
 
 // Compact scalar streams are the independently decodable columns inside the
@@ -108,13 +109,45 @@ type compactStreamScratch struct {
 	noStructural     bool
 	skipFSST         bool
 	skipHighCardDict bool
-	fsstHintView     any
 	fsstHintBody     []byte
 	structuralBuf    []byte
 	structuralRows   [][]byte
-	structural       *structural.StructuralScratch
 	tableDict        *tabledict.TableDict
 	tableDictScratch *tabledict.TableDictScratch
+}
+
+// The FSST tables alone take about 192 KiB. Only a structural trial
+// needs them. A winner always lives in the stream's structuralBuf,
+// independent of the trial lease, including VRT1 and ALP candidates.
+var structuralTrials scratchlease.Pool[structural.StructuralScratch]
+
+func acquireStructural() *structural.StructuralScratch {
+	if sc := structuralTrials.Get(); sc != nil {
+		return sc
+	}
+	return new(structural.StructuralScratch)
+}
+
+func releaseStructural(sc *structural.StructuralScratch) {
+	sc.ClearBorrowed()
+	if sc.RetainedBytes() <= 256<<10 {
+		structuralTrials.Put(sc)
+	}
+}
+
+// ClearBorrowed ends the lifetime of all encodings returned by s. Call
+// after emitting the last winner, including on failure. Keep owned buffers
+// and policy, dropping the table dictionary, hint and retired row views.
+func (s *Scratch) ClearBorrowed() {
+	s.fsstHintBody = nil
+	s.tableDict = nil
+	clear(s.candidates[:])
+	for i, rows := range s.dict {
+		clear(rows[:cap(rows)])
+		s.dict[i] = rows[:0]
+	}
+	clear(s.structuralRows[:cap(s.structuralRows)])
+	s.structuralRows = s.structuralRows[:0]
 }
 
 func (e compactStreamEncoding) encodedBytes() int {
@@ -386,9 +419,8 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 		}
 		rows[i] = v[1 : len(v)-1]
 	}
-	if s.structural == nil {
-		s.structural = new(structural.StructuralScratch)
-	}
+	sc := acquireStructural()
+	defer releaseStructural(sc)
 	bestLen := maxPayload
 	bestKind := structural.StructuralRaw
 	dst := s.structuralBuf[:0]
@@ -400,8 +432,8 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 		{structural.StructuralUUID, structural.TryEncodeUUIDs},
 		{structural.StructuralIP, structural.TryEncodeIPs},
 	} {
-		if enc, ok := cand.fn(s.structural.CandBuf()[:0], rows, s.structural); ok {
-			s.structural.SetCandBuf(enc)
+		if enc, ok := cand.fn(sc.CandBuf()[:0], rows, sc); ok {
+			sc.SetCandBuf(enc)
 			if len(enc) < bestLen {
 				dst = append(dst[:0], enc...)
 				bestLen = len(enc)
@@ -410,8 +442,8 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 		}
 	}
 	if bestKind == structural.StructuralRaw && allowDictFSST {
-		candBuf, dictID, dictOK := s.tableDict.PickFSSTID(rows, s.structural.CandBuf()[:0])
-		s.structural.SetCandBuf(candBuf)
+		candBuf, dictID, dictOK := s.tableDict.PickFSSTID(rows, sc.CandBuf()[:0])
+		sc.SetCandBuf(candBuf)
 		if dictOK {
 			if s.tableDictScratch == nil {
 				s.tableDictScratch = new(tabledict.TableDictScratch)
@@ -430,10 +462,9 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 	}
 	if bestKind == structural.StructuralRaw && !s.skipFSST {
 		if len(s.fsstHintBody) > 0 {
-			s.structural.FSST().SetHintBody(s.fsstHintBody)
+			sc.FSST().SetHintBody(s.fsstHintBody)
 		}
-		enc, ok := structuralfsst.EncodeBoundedInto(dst[:0], rows, bestLen, s.structural.FSST())
-		s.structural.FSST().SetHintBody(nil)
+		enc, ok := structuralfsst.EncodeBoundedInto(dst[:0], rows, bestLen, sc.FSST())
 		if enc != nil {
 			dst = enc
 		}
@@ -460,10 +491,9 @@ func (s *compactStreamScratch) tryEncodeStructuralALP(values [][]byte, limit int
 	if maxPayload <= structural.HeaderLen+alp.HeaderLen {
 		return compactStreamEncoding{}, false
 	}
-	if s.structural == nil {
-		s.structural = new(structural.StructuralScratch)
-	}
-	enc, ok := structural.TryEncodeALP(s.structuralBuf[:0], values, s.structural.ALP())
+	sc := acquireStructural()
+	defer releaseStructural(sc)
+	enc, ok := structural.TryEncodeALP(s.structuralBuf[:0], values, sc.ALP())
 	s.structuralBuf = enc
 	if !ok || len(enc) >= maxPayload || len(enc) > int(^uint16(0)) {
 		return compactStreamEncoding{}, false

@@ -172,3 +172,12 @@ go test -run=^$ -fuzz=FuzzValidateAndDecodeStripe -fuzztime=2s ./columnbatch
 ## License
 
 [MIT](LICENSE)
+
+### Compact stream scratch
+
+`BenchmarkStructuralRejection` tests a new two-row string planner with
+caller-provided row slots, FSST disabled and a warm trial pool. On Apple
+M4 Max with four Go processors, the median of five 250 ms samples went
+from 196,643 B and three allocations to 0 B and zero allocations per
+rejected trial. A pool miss still constructs a workspace. See the
+[API guide](docs/api.md#compact-encoder-lifetimes) for release points.

@@ -135,3 +135,13 @@ Package `pipe` provides standalone, GC-invisible execution kernels that operate 
 - Package-level pools (`GetBatch`/`PutBatch`, `stripeEncoderPool`, `tplDecodeScratchPool`, `sharedStripeSlab`) are safe for concurrent use.
 - `colview.ColView` and `colview.TableView` are immutable value wrappers and safe for concurrent reads as long as callers do not mutate backing slices.
 - `vibecodec` spawns zero background goroutines.
+
+### Structural trial storage
+
+A compact stream owns its result bytes. Each structural trial exclusively
+borrows a VibeMem workspace and releases it after writing the candidate,
+including on rejection. Up to eight idle workspaces can retain the fixed
+tables and about 256 KiB each of dynamic buffers. A miss constructs one
+workspace. Oversize entries leave the pool after use. Release drops FSST
+sample views and the borrowed hint. Tuple tails reuse the training sample,
+compressed bytes and lengths across calls.
