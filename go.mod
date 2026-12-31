@@ -4,10 +4,10 @@ go 1.27
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/pierrec/lz4/v4 v4.1.28
+	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/thesyncim/vibedb-corpus v0.3.2
 	github.com/thesyncim/vibejson v0.12.1
-	github.com/thesyncim/vibekit v0.10.1
+	github.com/thesyncim/vibekit v0.11.0
 	github.com/thesyncim/vibemem v0.6.1
 )
 
