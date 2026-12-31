@@ -35,6 +35,7 @@ Key benchmark suites include:
 - `columnbatch/swar_filter_bitset_test.go` — `BenchmarkSWARFilterPackedBitset_4096`
 - `columnbatch/stripe_row_decode_test.go` — `BenchmarkDecodeRowProjectedVsFull4096`
 - `columnbatch/compressed_ops_test.go` — `BenchmarkNewCodecsVsLZ4`, `BenchmarkMatchEncodedTextLikeLongPattern`
+- `columnbatch/template_workspace_test.go` checks the aggregate workspace limit and measures `BenchmarkWideTemplateReuse` over four chunks of one 16,384-row text column. The allocation check covers two full warm scans in a single measurement.
 - `columnbatch/stripe_encoder_reuse_test.go` — `BenchmarkWideEncoderReuse` measures 128 long template rows, oversized input rejection and WSK1 construction. The tests cover borrowed columns, malformed vectors and filter window boundaries.
 - `columnbatch/codec_text_compressed_test.go` — `BenchmarkFSSTColumnDecode` decodes 4,096 UUID strings into a reusable column. The tail test checks all symbol widths and tight arena capacities.
 - `columnbatch/codec_turbo_test.go` — `BenchmarkCodecTurbo`
