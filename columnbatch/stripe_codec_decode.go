@@ -314,6 +314,7 @@ func decodeColumnRange(
 		if totalRows > 0 && colFlags != colFlagAllNull {
 			return true, ErrInvalidEncoding
 		}
+		col.zeroPayload(rowCount)
 		return true, nil
 	case EncConst:
 		if len(payload) != 8 {
