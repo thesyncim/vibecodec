@@ -163,6 +163,59 @@ func filterInt64DenseBounded(vals []int64, start, end int, loU, span uint64, dst
 	return out[:pos]
 }
 
+// Packed filters use a bounded, word-aligned window when caller scratch
+// has no full-size vector. The local view's null bitmap starts at the same
+// row as the window. Only indices added by this window need rebasing.
+const filterWindowRows = 512
+
+func (ci stripeColInfo) filterPackedFOR(packed []byte, bw int, base, lo, hi int64, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) []uint32 {
+	if sc != nil && cap(sc.i64) >= ci.rows {
+		vals := sc.i64[:ci.rows]
+		unpackFORInt64(vals, packed, base, bw)
+		return ci.filterInt64SliceRange(vals, 0, ci.rows, lo, hi, hasLo, hasHi, dst)
+	}
+	var vals [filterWindowRows]int64
+	for start := 0; start < ci.rows; start += filterWindowRows {
+		n := min(ci.rows-start, filterWindowRows)
+		unpackFORInt64(vals[:n], packed[start/8*bw:], base, bw)
+		prev := len(dst)
+		dst = ci.filterInt64SliceRange(vals[:n], 0, n, lo, hi, hasLo, hasHi, dst)
+		for i := prev; i < len(dst); i++ {
+			dst[i] += uint32(start)
+		}
+		if ci.hasNulls && start+n < ci.rows {
+			ci.nullData = ci.nullData[filterWindowRows/8:]
+		}
+	}
+	return dst
+}
+
+func (ci stripeColInfo) filterPackedCodes(packed []byte, bw, dictCount int, lo, hi uint32, dst []uint32, sc *CompressedOpScratch) ([]uint32, error) {
+	if sc != nil && cap(sc.u32) >= ci.rows {
+		codes := sc.u32[:ci.rows]
+		unpackUint32(codes, packed, bw)
+		return ci.filterCodesRangeU32(codes, ci.rows, dictCount, lo, hi, dst)
+	}
+	var codes [filterWindowRows]uint32
+	for start := 0; start < ci.rows; start += filterWindowRows {
+		n := min(ci.rows-start, filterWindowRows)
+		unpackUint32(codes[:n], packed[start/8*bw:], bw)
+		prev := len(dst)
+		var err error
+		dst, err = ci.filterCodesRangeU32(codes[:n], n, dictCount, lo, hi, dst)
+		if err != nil {
+			return dst[:0], err
+		}
+		for i := prev; i < len(dst); i++ {
+			dst[i] += uint32(start)
+		}
+		if ci.hasNulls && start+n < ci.rows {
+			ci.nullData = ci.nullData[filterWindowRows/8:]
+		}
+	}
+	return dst, nil
+}
+
 // filterCodesRangeU32 appends non-null row indices i in [0, rows) where loU <= codes[i] <= hiU,
 // returning ErrCorruptStream if any non-null code >= dictCount.
 func (ci *stripeColInfo) filterCodesRangeU32(codes []uint32, rows, dictCount int, loU, hiU uint32, dst []uint32) ([]uint32, error) {
@@ -370,14 +423,7 @@ func (ci *stripeColInfo) filterInt64Range(
 		if swarDst, handled, err := ci.swarFilterPacked(v.packed, ci.rows, v.bw, uint32(codeLo), uint32(codeHi), uint32(v.dictCount-1), dst); handled {
 			return swarDst, true, err
 		}
-		var codes []uint32
-		if sc != nil {
-			codes = sc.ensureU32(ci.rows)
-		} else {
-			codes = make([]uint32, ci.rows)
-		}
-		unpackUint32(codes, v.packed, v.bw)
-		dst, err = ci.filterCodesRangeU32(codes, ci.rows, v.dictCount, uint32(codeLo), uint32(codeHi), dst)
+		dst, err = ci.filterPackedCodes(v.packed, v.bw, v.dictCount, uint32(codeLo), uint32(codeHi), dst, sc)
 		return dst, true, err
 
 	case EncDeltaFOR:
@@ -394,12 +440,7 @@ func (ci *stripeColInfo) filterInt64Range(
 			return dst, false, ErrCorruptStream
 		}
 		if bw != 0 && bw != 1 && bw != 2 && bw != 4 && bw != 8 {
-			if sc == nil {
-				sc = &CompressedOpScratch{}
-			}
-			vals := sc.ensureI64(ci.rows)
-			unpackFORInt64(vals, packed, base, bw)
-			return ci.filterInt64SliceRange(vals, 0, ci.rows, lo, hi, hasLo, hasHi, dst), true, nil
+			return ci.filterPackedFOR(packed, bw, base, lo, hi, hasLo, hasHi, dst, sc), true, nil
 		}
 		maxU := uint64((1 << uint(bw)) - 1)
 		uLo := uint64(0)

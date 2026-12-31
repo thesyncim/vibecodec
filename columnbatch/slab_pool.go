@@ -86,7 +86,7 @@ func AcquireStripeBuf(minBytes int) StripeBufLease {
 	return StripeBufLease{heap: make([]byte, minBytes)}
 }
 
-// EncodeBatchSlab encodes b into a VCSB stripe backed by a vibemem.TieredSlab
+// EncodeBatchSlab encodes b into a VCSD stripe backed by a vibemem.TieredSlab
 // lease. The returned slice is a subslice of the lease buffer; callers must
 // call Release on the returned StripeBufLease after consuming the bytes.
 func EncodeBatchSlab(b *Batch) ([]byte, StripeBufLease, error) {
@@ -115,7 +115,7 @@ func estimateStripeCap(b *Batch) int {
 	if b == nil {
 		return stripeSlabTier0Bytes
 	}
-	total := stripeHeaderSize
+	total := StripeHeaderSize
 	for i := range b.Cols {
 		c := &b.Cols[i]
 		total += 64 + len(c.Name) + len(c.Arena)

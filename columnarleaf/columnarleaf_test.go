@@ -2,6 +2,7 @@ package columnarleaf_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -373,7 +374,7 @@ func TestColumnarWideLeafInlineAndSkip(t *testing.T) {
 	}
 	storeID, hdr, _, bounds := testLeafFixture(9, 4096, 5)
 	dst := make([]byte, columnarleaf.CommonPrimaryLeafMaxExtentBytes)
-	page, fitted, err := columnarleaf.BuildColumnarWideLeafInline(dst, hdr, keyBlock, stripeData, skipMeta, wb.Rows, len(wb.Cols), &wbBuilder)
+	page, fitted, err := columnarleaf.BuildColumnarWideLeafInline(dst, hdr, columnarleaf.WideKeys{Data: keyBlock}, stripeData, skipMeta, wb.Rows, len(wb.Cols), &wbBuilder)
 	if err != nil || !fitted {
 		t.Fatalf("BuildColumnarWideLeafInline: fitted=%v err=%v", fitted, err)
 	}
@@ -435,7 +436,7 @@ func TestColumnarWideLeafExternalOverflow(t *testing.T) {
 	dst := make([]byte, columnarleaf.CommonPrimaryLeafMaxExtentBytes)
 	page, err := columnarleaf.BuildColumnarWideLeafExternal(
 		dst, hdr, wb.Rows, len(wb.Cols),
-		nil, true, keys[0], keys[len(keys)-1], keyRef, 1234,
+		columnarleaf.WideKeys{}, true, keys[0], keys[len(keys)-1], keyRef, 1234,
 		nil, true, stripeRef, 5678,
 		skipMeta, &wbBuilder,
 	)
@@ -471,7 +472,7 @@ func TestColumnarWideLeafExternalOverflow(t *testing.T) {
 
 	// Non-zero reserved bytes in overflow ref must fail closed.
 	corrupt := append([]byte(nil), page...)
-	// VCSB header (24 bytes) + PageRef reserved byte offset 29
+	// VCLF header (24 bytes) + PageRef reserved byte offset 29
 	corrupt[columnarleaf.PageHeaderSize+24+29] = 1
 	if _, err := columnarleaf.OpenColumnarWideLeafView(corrupt, storeID, 12, ref, 4, bounds); !errors.Is(err, columnarleaf.ErrCommonPrimaryLeafCorrupt) {
 		t.Fatalf("expected corrupt on non-zero ref reserved byte, got %v", err)
@@ -549,4 +550,104 @@ func ExampleEncodeBestColumnarPrimaryLeaf() {
 	row, found := view.FindKey([]byte("k2"))
 	fmt.Printf("rows=%d found=%v row=%d\n", view.Len(), found, row)
 	// Output: rows=2 found=true row=1
+}
+
+func TestOrdinalLeaf(t *testing.T) {
+	_, wb := makeSampleWideBatch(8)
+	stripe, err := columnbatch.EncodeWideStripe(nil, wb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var builder columnarleaf.ColumnarWideLeafBuilder
+	skip, err := columnarleaf.BuildColumnarWideSkipMetaInto(nil, wb, nil, &builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, h, _, bounds := testLeafFixture(9, 4096, 5)
+	dst := make([]byte, columnarleaf.CommonPrimaryLeafMaxExtentBytes)
+	for _, base := range []uint64{0, 100, math.MaxUint64 - 7, math.MaxUint64 - 6} {
+		keys := columnarleaf.WideKeys{Data: binary.BigEndian.AppendUint64(nil, base), Ordinal: true}
+		page, fit, err := columnarleaf.BuildColumnarWideLeafInline(dst, h, keys, stripe, skip, 8, len(wb.Cols), &builder)
+		if base > math.MaxUint64-7 {
+			if err == nil {
+				t.Fatal("accepted wrapping run")
+			}
+			continue
+		}
+		if !fit || err != nil {
+			t.Fatal(err)
+		}
+		_, _, ref, _ := testLeafFixture(9, uint32(len(page)), 5)
+		v, err := columnarleaf.OpenColumnarWideLeafView(page, id, 9, ref, 5, bounds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, ok := v.FirstKey()
+		if !ok || !bytes.Equal(first, keys.Data) || cap(first) != 8 {
+			t.Fatal("first")
+		}
+		all, _, ok := v.DecodeKeysInto(nil, nil)
+		if !ok || len(all) != 8 {
+			t.Fatal("keys")
+		}
+		for i, key := range all {
+			rank, ok := v.FindKey(key)
+			got, valid := v.AppendKey(nil, i)
+			if !ok || rank != i || !valid || !bytes.Equal(got, key) || binary.BigEndian.Uint64(key) != base+uint64(i) {
+				t.Fatal(i)
+			}
+		}
+		for _, key := range [][]byte{first[:7], append(bytes.Clone(first), 0), binary.BigEndian.AppendUint64(nil, base-1), binary.BigEndian.AppendUint64(nil, base+8)} {
+			if _, ok := v.FindKey(key); ok {
+				t.Fatalf("matched %x", key)
+			}
+		}
+		ph, payload, err := columnarleaf.OpenPage(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, flags := range []uint16{columnbatch.LeafFlagOrdinalKeys, columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagOrdinalKeys | columnbatch.LeafFlagKeysOverflow, 255} {
+			binary.LittleEndian.PutUint16(payload[4:6], flags)
+			if _, ok := columnarleaf.AdmittedCachedColumnarWideLeaf(ph, payload, id, 9); ok {
+				t.Fatalf("flags %x", flags)
+			}
+		}
+		binary.LittleEndian.PutUint16(payload[4:6], columnbatch.LeafFlagWideSkip|columnbatch.LeafFlagOrdinalKeys)
+		binary.BigEndian.PutUint64(payload[24:], math.MaxUint64)
+		if _, ok := columnarleaf.AdmittedCachedColumnarWideLeaf(ph, payload, id, 9); ok {
+			t.Fatal("admitted wrapping run")
+		}
+	}
+}
+
+func TestWideLeafSkipOwnership(t *testing.T) {
+	keys, wb := makeSampleWideBatch(32)
+	var builder columnarleaf.ColumnarWideLeafBuilder
+	var meta, encoded, plain []byte
+	if a := testing.AllocsPerRun(10, func() {
+		var err error
+		encoded, err = columnarleaf.EncodeColumnarKeyBlockInto(encoded[:0], keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err = columnarleaf.BuildColumnarWideSkipMetaInto(meta[:0], wb, []int{3}, &builder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		builder.Reset()
+		plain, err = columnarleaf.StripColumnarWideSkipVTT1Into(plain[:0], meta, len(wb.Cols))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("keys and WSK1 allocated %.2f", a)
+	}
+	wb.Cols[3].Refs[0] = ^uint64(0)
+	if _, err := columnarleaf.BuildColumnarWideSkipMetaInto(nil, wb, nil, &builder); err != columnarleaf.ErrInvalidWrite {
+		t.Fatal(err)
+	}
+	meta[len(meta)-1] ^= 1
+	if _, err := columnarleaf.StripColumnarWideSkipVTT1Into(nil, meta, len(wb.Cols)); err != columnarleaf.ErrCommonPrimaryLeafCorrupt {
+		t.Fatal(err)
+	}
 }

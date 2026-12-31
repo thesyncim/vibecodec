@@ -9,14 +9,13 @@ import (
 )
 
 const (
-	columnarPrimaryMagic       = "VCSB"
-	ColumnarPrimaryLeafVersion = uint8(1)
-	columnarPrimaryHeaderBytes = 24
-	columnarKeyRestartInterval = 16
+	columnarPrimaryMagic       = columnbatch.LeafMagic
+	columnarPrimaryHeaderBytes = columnbatch.LeafHeaderBytes
+	columnarKeyRestartInterval = columnbatch.KeyRestartInterval
 	ColumnarPrimaryLeafMaxRows = columnbatch.MaxBatchRows
 )
 
-// ColumnarPrimaryLeafBuilder owns reusable scratch buffers for encoding "VCSB"
+// ColumnarPrimaryLeafBuilder owns reusable scratch buffers for encoding "VCLF"
 // typed columnar primary leaves without steady-state heap allocations.
 type ColumnarPrimaryLeafBuilder struct {
 	payload   []byte
@@ -55,23 +54,23 @@ func ColumnarPrimaryLeafExtentClass(payloadLen int) int {
 	return compactPrimaryStripeExtentClass(PageHeaderSize + payloadLen + PageTrailerSize)
 }
 
-func validateStrictSortedKeys(keys [][]byte, maxRows int, label string) error {
+func validateStrictSortedKeys(keys [][]byte, maxRows int) error {
 	if len(keys) > maxRows {
-		return fmt.Errorf("%w: %s key count %d exceeds %d", ErrInvalidWrite, label, len(keys), maxRows)
+		return ErrInvalidWrite
 	}
 	for i := range keys {
 		if len(keys[i]) == 0 || len(keys[i]) > CommonPrimaryLeafMaxKeyBytes {
-			return fmt.Errorf("%w: %s key length", ErrInvalidWrite, label)
+			return ErrInvalidWrite
 		}
 		if i > 0 && bytes.Compare(keys[i-1], keys[i]) >= 0 {
-			return fmt.Errorf("%w: %s keys not strictly sorted", ErrInvalidWrite, label)
+			return ErrInvalidWrite
 		}
 	}
 	return nil
 }
 
 // BuildColumnarPrimaryLeafPayload encodes sorted primary keys and their aligned
-// typed columnar batch into a canonical version-1 "VCSB" primary leaf payload.
+// typed columnar batch into a canonical "VCLF" primary leaf payload.
 // The returned slice borrows builder's internal buffer until the next build.
 func BuildColumnarPrimaryLeafPayload(
 	keys [][]byte,
@@ -79,20 +78,20 @@ func BuildColumnarPrimaryLeafPayload(
 	builder *ColumnarPrimaryLeafBuilder,
 ) ([]byte, error) {
 	if builder == nil || batch == nil {
-		return nil, fmt.Errorf("%w: columnar leaf input", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	rows := batch.Rows
 	if rows < 0 || rows > ColumnarPrimaryLeafMaxRows || len(keys) != rows {
-		return nil, fmt.Errorf("%w: columnar leaf row count mismatch", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	if len(batch.Cols) > columnbatch.MaxBatchCols {
-		return nil, fmt.Errorf("%w: columnar leaf col count", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
-	if err := validateStrictSortedKeys(keys, ColumnarPrimaryLeafMaxRows, "columnar leaf"); err != nil {
+	if err := validateStrictSortedKeys(keys, ColumnarPrimaryLeafMaxRows); err != nil {
 		return nil, err
 	}
 
-	keyBlock := encodeColumnarKeyBlock(builder.keyBlock[:0], keys)
+	keyBlock := columnbatch.EncodeKeyBlock(builder.keyBlock[:0], keys)
 	return builder.buildPayload(keyBlock, batch)
 }
 
@@ -117,8 +116,7 @@ func (builder *ColumnarPrimaryLeafBuilder) buildPayload(keyBlock []byte, batch *
 	}
 	p := builder.payload
 	copy(p[0:4], columnarPrimaryMagic)
-	p[4] = ColumnarPrimaryLeafVersion
-	p[5] = 0 // flags
+	binary.LittleEndian.PutUint16(p[4:6], 0)
 	binary.LittleEndian.PutUint16(p[6:8], uint16(len(batch.Cols)))
 	binary.LittleEndian.PutUint32(p[8:12], uint32(rows))
 	binary.LittleEndian.PutUint32(p[12:16], uint32(len(keyBlock)))
@@ -141,7 +139,7 @@ func EncodeBestColumnarPrimaryLeaf(
 	builder *ColumnarPrimaryLeafBuilder,
 ) ([]byte, error) {
 	if builder == nil {
-		return nil, fmt.Errorf("%w: columnar leaf builder", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	builder.size = 0
 	payloadBytes, err := BuildColumnarPrimaryLeafPayload(keys, batch, builder)
@@ -158,7 +156,7 @@ func sealColumnarPayload(dst []byte, header CommonPrimaryLeafHeader, payloadByte
 		return nil, ErrCommonPrimaryLeafFull
 	}
 	if extent > len(dst) {
-		return nil, fmt.Errorf("%w: columnar leaf destination buffer too small", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	header.PageSize = uint32(extent)
 	return encodeColumnarPrimaryLeafPayload(dst[:extent], header, payloadBytes)
@@ -175,7 +173,7 @@ func encodeColumnarPrimaryLeafPayload(
 		extent < int(physicalPageQuantum) || extent%int(physicalPageQuantum) != 0 ||
 		extent > int(MaxPhysicalPageSize) || len(dst) < extent ||
 		len(payloadBytes) > extent-PageHeaderSize-PageTrailerSize {
-		return nil, fmt.Errorf("%w: columnar leaf page", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	payload, err := InitPage(dst, PageHeader{
 		StoreID:       header.StoreID,
@@ -194,57 +192,6 @@ func encodeColumnarPrimaryLeafPayload(
 		return nil, err
 	}
 	return page, nil
-}
-
-// encodeColumnarKeyBlock encodes strictly sorted keys into a compact
-// restart-anchor front-coded binary block.
-//
-// Layout:
-//   - [0 .. numRestarts*4): uint32 LE byte offset of each restart anchor
-//   - For each restart anchor (i % 16 == 0): uvarint(len) + raw key bytes
-//   - For each non-restart key (i % 16 != 0):
-//     if sharedPrefix < 15 && suffixLen < 15: 1 byte (sharedPrefix<<4 | suffixLen) + suffix
-//     else: 0xff + uvarint(sharedPrefix) + uvarint(suffixLen) + suffix
-func encodeColumnarKeyBlock(dst []byte, keys [][]byte) []byte {
-	rows := len(keys)
-	if rows == 0 {
-		return dst[:0]
-	}
-	numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-	tableBytes := numRestarts * 4
-	if cap(dst) < tableBytes {
-		dst = make([]byte, tableBytes)
-	} else {
-		dst = dst[:tableBytes]
-		clear(dst)
-	}
-	var prev []byte
-	for i, key := range keys {
-		dst = appendColumnarKey(dst, i, prev, key)
-		prev = key
-	}
-	return dst
-}
-
-func appendColumnarKey(dst []byte, i int, prev, cur []byte) []byte {
-	if i%columnarKeyRestartInterval == 0 {
-		binary.LittleEndian.PutUint32(dst[i/columnarKeyRestartInterval*4:], uint32(len(dst)))
-		dst = binary.AppendUvarint(dst, uint64(len(cur)))
-		return append(dst, cur...)
-	}
-	shared := 0
-	for shared < min(len(prev), len(cur)) && prev[shared] == cur[shared] {
-		shared++
-	}
-	suffix := cur[shared:]
-	if shared < 15 && len(suffix) < 15 {
-		dst = append(dst, byte(shared<<4|len(suffix)))
-	} else {
-		dst = append(dst, 0xff)
-		dst = binary.AppendUvarint(dst, uint64(shared))
-		dst = binary.AppendUvarint(dst, uint64(len(suffix)))
-	}
-	return append(dst, suffix...)
 }
 
 // EncodeAppended seals the original key sequence followed by key. The
@@ -273,7 +220,7 @@ func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeaf
 	} else {
 		block = append(block, v.keyBlock...)
 	}
-	block = appendColumnarKey(block, v.rows, prev, key)
+	block = columnbatch.AppendKeyBlockEntry(block, v.rows, prev, key)
 	payload, err := b.buildPayload(block, batch)
 	if err != nil {
 		return nil, err
@@ -281,12 +228,12 @@ func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeaf
 	return sealColumnarPayload(dst, h, payload)
 }
 
-// ColumnarPrimaryLeafView is a zero-copy immutable view over a validated "VCSB"
-// typed columnar PagePrimaryLeaf (legacy v1 or wide WSK1/overflow).
+// ColumnarPrimaryLeafView is a zero-copy immutable view over a validated "VCLF"
+// typed columnar PagePrimaryLeaf (standard or wide WSK1/overflow).
 type ColumnarPrimaryLeafView struct {
 	page               []byte
 	header             CommonPrimaryLeafHeader
-	flags              uint8
+	flags              uint16
 	rows               int
 	cols               int
 	keyBlock           []byte
@@ -315,9 +262,9 @@ func validateColumnarSelector(
 	return nil
 }
 
-// OpenColumnarPrimaryLeaf validates and opens a "VCSB" primary leaf from raw
+// OpenColumnarPrimaryLeaf validates and opens a "VCLF" primary leaf from raw
 // page bytes, verifying page CRC32C, page identity/bounds, columnar header,
-// strict key-block ordering/bounds, and embedded VCSB stripe CRC32C/bounds.
+// strict key-block ordering/bounds, and embedded VCSD stripe CRC32C/bounds.
 func OpenColumnarPrimaryLeaf(
 	src []byte,
 	storeID [16]byte,
@@ -345,7 +292,7 @@ func OpenColumnarPrimaryLeaf(
 	return view, nil
 }
 
-// ValidateColumnarPrimaryLeafLoaded validates an already CRC-verified "VCSB"
+// ValidateColumnarPrimaryLeafLoaded validates an already CRC-verified "VCLF"
 // primary leaf payload during PageCache admission without re-hashing the outer page.
 func ValidateColumnarPrimaryLeafLoaded(
 	pageHeader PageHeader,
@@ -367,7 +314,7 @@ func ValidateColumnarPrimaryLeafLoaded(
 	return err
 }
 
-// AdmittedCachedColumnarPrimaryLeaf opens a "VCSB" leaf payload whose enclosing
+// AdmittedCachedColumnarPrimaryLeaf opens a "VCLF" leaf payload whose enclosing
 // page was already checksum- and structure-validated by PageCache admission.
 // It performs zero allocations and skips redundant full-page/stripe re-hashing.
 func AdmittedCachedColumnarPrimaryLeaf(
@@ -401,7 +348,7 @@ func validateInlineKeyBlockHeader(keyBlock []byte, rows int, fullValidate bool) 
 		}
 	}
 	if fullValidate {
-		if err := validateColumnarKeyBlock(keyBlock, rows); err != nil {
+		if err := columnbatch.ValidateKeyBlock(keyBlock, rows); err != nil {
 			return err.Error()
 		}
 	}
@@ -423,10 +370,7 @@ func openColumnarPrimaryLeafPayload(
 	if string(payload[0:4]) != columnarPrimaryMagic {
 		return corrupt("magic")
 	}
-	if payload[4] != ColumnarPrimaryLeafVersion {
-		return corrupt("version")
-	}
-	if payload[5] != 0 {
+	if binary.LittleEndian.Uint16(payload[4:6]) != 0 {
 		return openColumnarWideLeafPayload(payload, pageHeader, bucket, fullValidate)
 	}
 	colCount := int(binary.LittleEndian.Uint16(payload[6:8]))
@@ -474,59 +418,4 @@ func openColumnarPrimaryLeafPayload(
 		keyBlock:   keyBlock,
 		stripeData: stripeData,
 	}, nil
-}
-
-func validateColumnarKeyBlock(data []byte, rows int) error {
-	if rows == 0 {
-		if len(data) != 0 {
-			return fmt.Errorf("trailing key bytes")
-		}
-		return nil
-	}
-	numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-	tableBytes := numRestarts * 4
-	if tableBytes > len(data) {
-		return fmt.Errorf("restart table truncated")
-	}
-	var prevBuf [CommonPrimaryLeafMaxKeyBytes]byte
-	var curBuf [CommonPrimaryLeafMaxKeyBytes]byte
-	prev := prevBuf[:0]
-	cursor := tableBytes
-	for i := range rows {
-		if i%columnarKeyRestartInterval == 0 {
-			block := i / columnarKeyRestartInterval
-			off := int(binary.LittleEndian.Uint32(data[block*4:]))
-			if off != cursor || off < tableBytes || off >= len(data) {
-				return fmt.Errorf("restart offset mismatch")
-			}
-			klen, n := binary.Uvarint(data[cursor:])
-			if n <= 0 || klen == 0 || klen > CommonPrimaryLeafMaxKeyBytes || uint64(len(data)-cursor-n) < klen {
-				return fmt.Errorf("restart key bounds")
-			}
-			cursor += n
-			cur := append(curBuf[:0], data[cursor:cursor+int(klen)]...)
-			cursor += int(klen)
-			if i > 0 && bytes.Compare(prev, cur) >= 0 {
-				return fmt.Errorf("keys not strictly sorted")
-			}
-			prev = append(prevBuf[:0], cur...)
-			continue
-		}
-		shared, suffixLen, next, ok := decodeFrontKeyDelta(data, cursor, len(prev))
-		if !ok || shared+suffixLen == 0 {
-			return fmt.Errorf("key prefix/suffix bounds")
-		}
-		cursor = next
-		cur := append(curBuf[:0], prev[:shared]...)
-		cur = append(cur, data[cursor:cursor+suffixLen]...)
-		cursor += suffixLen
-		if bytes.Compare(prev, cur) >= 0 {
-			return fmt.Errorf("keys not strictly sorted")
-		}
-		prev = append(prevBuf[:0], cur...)
-	}
-	if cursor != len(data) {
-		return fmt.Errorf("trailing key bytes")
-	}
-	return nil
 }

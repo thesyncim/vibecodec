@@ -89,7 +89,7 @@ const (
 	CommonPrimaryLeafWide CommonPrimaryLeafClass = 2
 	// CommonPrimaryLeafCompact is the production compact-stripe format.
 	CommonPrimaryLeafCompact CommonPrimaryLeafClass = 6
-	// CommonPrimaryLeafColumnar is the native "VCSB" typed columnar leaf format.
+	// CommonPrimaryLeafColumnar is the native "VCLF" typed columnar leaf format.
 	CommonPrimaryLeafColumnar CommonPrimaryLeafClass = 7
 )
 

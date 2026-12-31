@@ -136,13 +136,12 @@ func TestValidateStripeRejectsInvalidEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeBatch: %v", err)
 	}
-	// Corrupt encoding byte of col 0 (stripeHeaderSize + 2(nameLen) + 1("x") + 1(type))
-	// and recompute CRC32C so only the encoding check can reject it.
-	encPos := stripeHeaderSize + 2 + 1 + 1
+	// Recompute the directory checksum to isolate encoding validation.
+	encPos := StripeHeaderSize + 10
 	for _, badEnc := range []byte{0, 255} {
 		corrupt := append([]byte(nil), encoded...)
 		corrupt[encPos] = badEnc
-		crc := computeStripeCRC(corrupt)
+		crc := directoryCRC(corrupt[:directorySize(1)])
 		corrupt[12] = byte(crc)
 		corrupt[13] = byte(crc >> 8)
 		corrupt[14] = byte(crc >> 16)

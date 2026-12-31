@@ -98,9 +98,7 @@ func (ci *stripeColInfo) matchBytesEqSimple(needle []byte, dst []uint32, sc *Com
 		if swarDst, handled, err := ci.swarFilterPacked(v.packed, rows, v.bw, target, target, uint32(v.dictCount-1), dst); handled {
 			return swarDst, true, err
 		}
-		codes := sc.ensureU32(rows)
-		unpackUint32(codes, v.packed, v.bw)
-		dst, err = ci.filterCodesRangeU32(codes, rows, v.dictCount, target, target, dst)
+		dst, err = ci.filterPackedCodes(v.packed, v.bw, v.dictCount, target, target, dst, sc)
 		return dst, true, err
 
 	default:

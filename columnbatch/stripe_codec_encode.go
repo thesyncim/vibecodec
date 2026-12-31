@@ -3,8 +3,8 @@ package columnbatch
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"math"
+	"slices"
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibecodec/internal/pool"
@@ -18,9 +18,11 @@ type dictEntry struct {
 	tail uint64 // last 8 bytes (when len >= 8)
 }
 
-// StripeEncoder owns reusable scratch buffers, an LZ4 block compressor, and
-// zero-allocation dictionary tables for encoding canonical VCSB stripes.
-// A StripeEncoder is not safe for concurrent use by multiple goroutines.
+// StripeEncoder is single-owner, reusable encoding scratch. Its zero value is
+// ready for use. Each call borrows its input until return, grows scratch on
+// demand and appends to caller-owned dst. Keep dst disjoint from the input.
+// The result survives encoder reuse until the caller overwrites its bytes.
+// Call ResetScratch when returning an encoder to a pool.
 type StripeEncoder struct {
 	rawScratch   []byte
 	lz4Scratch   []byte
@@ -38,7 +40,6 @@ type StripeEncoder struct {
 	dhOrder      []uint32
 	dhRemap      []uint32
 	dhScratch    []byte
-	tplScratch   []byte
 	rleScratch   []byte
 	fsst         *fsstEncoderScratch
 	tpl          *tplEncoderScratch
@@ -60,7 +61,6 @@ func (e *StripeEncoder) ResetScratch() {
 	e.dodScratch = pool.ReuseBytes(e.dodScratch, limit)
 	e.alpScratch = pool.ReuseBytes(e.alpScratch, limit)
 	e.dhScratch = pool.ReuseBytes(e.dhScratch, limit)
-	e.tplScratch = pool.ReuseBytes(e.tplScratch, limit)
 	e.rleScratch = pool.ReuseBytes(e.rleScratch, limit)
 	e.dictEntries = pool.ReuseCap(e.dictEntries, limit/24)
 	e.dictU64 = pool.ReuseCap(e.dictU64, limit/8)
@@ -152,7 +152,7 @@ func (e *StripeEncoder) EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 }
 
 // EncodeWideStripe encodes a WideBatch (up to MaxWideStripeRows = 65536 rows)
-// into a unified VCSB stripe (StripeVersion = 1, flags = 0). Standard Batch
+// into a unified VCSD stripe. Standard Batch
 // decoders enforce rows <= MaxBatchRows and fail closed with ErrBoundsExceeded.
 func EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, error) {
 	enc := stripeEncoderPool.Get()
@@ -170,52 +170,37 @@ func (e *StripeEncoder) EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, err
 }
 
 func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows int) ([]byte, error) {
-	if rows < 0 || rows > maxRows {
-		return nil, fmt.Errorf("%w: rows=%d", ErrInvalidBatch, rows)
+	if rows < 0 || rows > maxRows || len(cols) > MaxBatchCols {
+		return nil, ErrInvalidBatch
 	}
-	if len(cols) > MaxBatchCols {
-		return nil, fmt.Errorf("%w: cols=%d", ErrInvalidBatch, len(cols))
-	}
-	nw := NullWords(rows)
 	for i := range cols {
-		col := &cols[i]
-		if !col.Type.Valid() {
-			return nil, fmt.Errorf("%w: col %d type=%v", ErrInvalidColumn, i, col.Type)
-		}
-		if col.Rows != rows {
-			return nil, fmt.Errorf("%w: col %d rows=%d want %d", ErrInvalidColumn, i, col.Rows, rows)
-		}
-		if len(col.Name) > stripeMaxColName {
-			return nil, fmt.Errorf("%w: col %d name too long", ErrInvalidColumn, i)
-		}
-		if col.hasNulls && len(col.Nulls) < nw {
-			return nil, fmt.Errorf("%w: col %d nulls len=%d want >=%d", ErrInvalidColumn, i, len(col.Nulls), nw)
+		if !cols[i].validShape(rows) {
+			return nil, ErrInvalidColumn
 		}
 	}
 
-	var hdr [stripeHeaderSize]byte
-	copy(hdr[0:4], StripeMagic[:])
-	hdr[4] = StripeVersion
-	hdr[5] = 0 // flags
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(cols)))
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
 	start := len(dst)
-	dst = append(dst, hdr[:]...)
-
+	size := directorySize(len(cols))
+	// Reserve the entire prefix once. Each entry is filled after its payload.
+	dst = slices.Grow(dst, size)[:start+size]
+	hdr := dst[start : start+StripeHeaderSize]
+	copy(hdr[0:4], StripeMagic[:])
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(cols)))
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
 	for i := range cols {
 		var err error
-		dst, err = e.encodeColumn(dst, &cols[i], rows)
+		dst, err = e.encodeColumn(dst, &cols[i], rows, start, i)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	crc := computeStripeCRC(dst[start:])
+	crc := directoryCRC(dst[start : start+size])
 	binary.LittleEndian.PutUint32(dst[start+12:start+16], crc)
 	return dst, nil
 }
 
-func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows int) ([]byte, error) {
+func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows, start, index int) ([]byte, error) {
 	nullCount := col.NullCount()
 	var colFlags uint8
 	if rows == 0 || nullCount == 0 {
@@ -224,16 +209,8 @@ func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows int) ([]byte,
 		colFlags = colFlagAllNull
 	}
 
-	// Reserve space for column header; we'll patch encoding and payloadLen after writing payload.
-	nameLen := len(col.Name)
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(nameLen))
+	spanStart := len(dst)
 	dst = append(dst, col.Name...)
-	encPos := len(dst) + 1
-	dst = append(dst, uint8(col.Type), 0 /*encoding*/, colFlags, byte(col.Scale))
-	lenPos := len(dst)
-	dst = binary.LittleEndian.AppendUint32(dst, 0 /*payloadLen*/)
-
-	payloadStart := len(dst)
 
 	// Write null bitset only if neither allValid nor allNull.
 	if colFlags == 0 {
@@ -247,29 +224,18 @@ func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows int) ([]byte,
 		}
 	}
 
-	if rows == 0 || colFlags == colFlagAllNull {
-		payloadLen := len(dst) - payloadStart
-		if uint64(payloadLen) > math.MaxUint32 {
-			return nil, ErrBoundsExceeded
+	enc := EncAllNull
+	if rows > 0 && colFlags != colFlagAllNull {
+		var err error
+		dst, enc, err = e.encodeColumnData(dst, col, rows)
+		if err != nil {
+			return nil, err
 		}
-		dst[encPos] = uint8(EncAllNull)
-		binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(payloadLen))
-		return dst, nil
 	}
-
-	var enc Encoding
-	var err error
-	dst, enc, err = e.encodeColumnData(dst, col, rows)
-	if err != nil {
-		return nil, err
-	}
-
-	payloadLen := len(dst) - payloadStart
-	if uint64(payloadLen) > math.MaxUint32 {
+	if uint64(len(dst)-start) > math.MaxUint32 {
 		return nil, ErrBoundsExceeded
 	}
-	dst[encPos] = uint8(enc)
-	binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(payloadLen))
+	putStripeEntry(dst[start+directorySize(index):], len(dst)-start, col.Type, enc, colFlags, col.Scale, dst[spanStart:], len(col.Name))
 	return dst, nil
 }
 

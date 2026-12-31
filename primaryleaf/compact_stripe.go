@@ -1043,7 +1043,7 @@ func PrimaryLeafClassPayload(payload []byte) CommonPrimaryLeafClass {
 	if string(payload[:4]) == compactPrimaryMagic {
 		return CommonPrimaryLeafCompact
 	}
-	if string(payload[:4]) == "VCSB" {
+	if string(payload[:4]) == "VCLF" {
 		return CommonPrimaryLeafColumnar
 	}
 	if CommonPrimaryLeafClass(payload[0]) == CommonPrimaryLeafWide {

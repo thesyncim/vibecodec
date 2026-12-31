@@ -251,3 +251,66 @@ func TestEncFSSTZeroAllocWarmDecode(t *testing.T) {
 		t.Fatalf("warm DecodeBatchInto(EncFSST) allocated %.2f allocs/op, want 0", allocs)
 	}
 }
+
+func TestFSSTDecodeSymbolWidthsAndArenaTail(t *testing.T) {
+	// All nonempty symbol lengths, an escaped byte, then a short final
+	// symbol. Split across two rows to check the overlapping word stores.
+	var symbols []byte
+	data := []byte{fsstMaxSymLen}
+	for n := 1; n <= fsstMaxSymLen; n++ {
+		data = append(data, byte(n))
+		symbols = append(symbols, bytes.Repeat([]byte{byte(n)}, n)...)
+	}
+	data = append(data, symbols...)
+	data = append(data, make([]byte, 8+fsstBloomBytes)...)
+	codes := []byte{0, 1, 2, 3, 4, 5, 6, 7, fsstEscape, 0xff, 0}
+	for _, end := range []int{0, 4, len(codes), len(codes)} {
+		data = binary.LittleEndian.AppendUint32(data, uint32(end))
+	}
+	data = append(data, codes...)
+	want := append(symbols, 0xff, 1)
+	for extra := -1; extra <= fsstMaxSymLen; extra++ {
+		limit := len(want) + extra
+		backing := make([]byte, limit+1)
+		backing[limit] = 0xab
+		dst := Column{Type: TypeBytes, Rows: 2, Arena: backing[:0:limit]}
+		if err := dst.decodeFSST(2, data); err != nil {
+			t.Fatal(err)
+		}
+		if backing[limit] != 0xab || !bytes.Equal(dst.Bytes(0), want[:10]) || !bytes.Equal(dst.Bytes(1), want[10:]) {
+			t.Fatalf("capacity=%d output=%x", limit, dst.Arena)
+		}
+		if extra >= 0 && &dst.Arena[0] != &backing[0] {
+			t.Fatalf("unnecessary growth at capacity=%d", limit)
+		}
+	}
+}
+
+func BenchmarkFSSTColumnDecode(b *testing.B) {
+	const rows = 4096
+	var src, dst Column
+	src.Init(ColSpec{Type: TypeBytes})
+	for i := range rows {
+		src.AppendString(fmt.Sprintf("%08x-%04x-4%03x-8%03x-%012x", i, (i*31)&0xffff, (i*17)&0xfff, (i*13)&0xfff, uint64(i)*0x9e3779b97f4a&0xffffffffffff))
+	}
+	var enc StripeEncoder
+	data, ok := enc.tryEncodeFSST(&src, rows, math.MaxInt)
+	if !ok {
+		b.Fatal("expected FSST")
+	}
+	dst.Init(ColSpec{Type: TypeBytes})
+	dst.Rows = rows
+	if err := dst.decodeFSST(rows, data); err != nil {
+		b.Fatal(err)
+	}
+	if !bytes.Equal(dst.Arena, src.Arena) {
+		b.Fatal("incorrect decode")
+	}
+	b.SetBytes(int64(len(src.Arena)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := dst.decodeFSST(rows, data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

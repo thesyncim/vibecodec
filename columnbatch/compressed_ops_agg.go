@@ -121,13 +121,17 @@ func (vs *VerifiedStripe) AggEncodedInt64(
 	wantSum bool,
 	sc *CompressedOpScratch,
 ) (res EncodedInt64AggResult, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return res, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
+	return ci.aggInt64(sel, hasSel, wantSum, sc)
+}
+
+func (ci *stripeColInfo) aggInt64(sel []uint32, hasSel, wantSum bool, sc *CompressedOpScratch) (res EncodedInt64AggResult, ok bool, err error) {
 	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
 		return res, false, nil
 	}
@@ -202,7 +206,7 @@ func (vs *VerifiedStripe) AggEncodedInt64(
 			Counts:  sc.grpCounts,
 			Touched: sc.joinCursor[:0],
 		}
-		okD, errD := vs.AccumulateDictCodeFreq(colIdx, sel, hasSel, &fv, sc)
+		okD, errD := ci.accumulateDictCodeFreq(sel, hasSel, &fv, sc)
 		sc.grpCounts = fv.Counts
 		sc.joinCursor = fv.Touched
 		if errD != nil || !okD {
@@ -215,7 +219,7 @@ func (vs *VerifiedStripe) AggEncodedInt64(
 		return res, true, nil
 
 	case EncDeltaFOR:
-		fv, fok := vs.RawFORCol(colIdx)
+		fv, fok := ci.rawFOR()
 		if !fok {
 			return res, false, nil
 		}
@@ -297,7 +301,7 @@ func (vs *VerifiedStripe) AggEncodedInt64(
 		return res, true, nil
 
 	case EncDoD:
-		dv, dok := vs.RawDoDCol(colIdx)
+		dv, dok := ci.rawDoD()
 		if !dok {
 			return res, false, nil
 		}
@@ -463,7 +467,7 @@ func (sc *CompressedOpScratch) addBucketCount(bucket int64, delta uint64) {
 		return
 	}
 	// Small bucket counts: linear scan is faster and 0 allocs.
-	if len(sc.bucketKeys) < 64 {
+	if len(sc.bucketTab) == 0 && len(sc.bucketKeys) < 64 {
 		for i, k := range sc.bucketKeys {
 			if k == bucket {
 				sc.bucketCnts[i] += delta
@@ -707,42 +711,6 @@ type DictGroupAgg struct {
 	FloatVal float64
 }
 
-func rawFORFromColInfo(ci *stripeColInfo) (RawFORView, bool) {
-	if ci.colType != TypeInt64 || ci.enc != EncDeltaFOR || ci.allNull || len(ci.data) < 10 || ci.data[0] != 0 {
-		return RawFORView{}, false
-	}
-	bw := ci.data[1]
-	if bw > 64 {
-		return RawFORView{}, false
-	}
-	packed := ci.data[10:]
-	if len(packed) != packedByteLen(ci.rows, int(bw)) {
-		return RawFORView{}, false
-	}
-	return RawFORView{
-		Rows:     ci.rows,
-		Base:     int64(binary.LittleEndian.Uint64(ci.data[2:10])),
-		BitWidth: bw,
-		Packed:   packed,
-		HasNulls: ci.hasNulls,
-		AllNull:  ci.allNull,
-		NullData: ci.nullData,
-	}, true
-}
-
-func aggEncodedInt64Col(
-	ci *stripeColInfo,
-	sel []uint32,
-	hasSel bool,
-	wantSum bool,
-	sc *CompressedOpScratch,
-) (res EncodedInt64AggResult, ok bool, err error) {
-	var single [1]stripeColInfo
-	single[0] = *ci
-	vs := VerifiedStripe{cols: single[:]}
-	return vs.AggEncodedInt64(0, sel, hasSel, wantSum, sc)
-}
-
 func groupByEncodedDictCols(
 	gci *stripeColInfo,
 	aci *stripeColInfo,
@@ -809,7 +777,7 @@ func groupByEncodedDictCols(
 			return dst, groupView, nullGroup, false, false, true, nil
 		}
 		if aggOp >= DictAggSumInt64 && aggOp <= DictAggMaxInt64 {
-			ar, okA, errA := aggEncodedInt64Col(aci, sel, hasSel, aggOp == DictAggSumInt64, sc)
+			ar, okA, errA := aci.aggInt64(sel, hasSel, aggOp == DictAggSumInt64, sc)
 			if errA != nil {
 				return dst, groupView, nullGroup, false, false, false, errA
 			}
@@ -938,7 +906,7 @@ func groupByEncodedDictCols(
 	var forView RawFORView
 	sparseFOR := false
 	if aci.enc == EncDeltaFOR && hasSel && len(sel)*4 <= aci.rows {
-		forView, sparseFOR = rawFORFromColInfo(aci)
+		forView, sparseFOR = aci.rawFOR()
 	}
 	if !sparseFOR {
 		vals = sc.ensureI64(aci.rows)
@@ -1037,17 +1005,19 @@ func (vs *VerifiedStripe) GroupByEncodedDict(
 	dst []DictGroupAgg,
 	sc *CompressedOpScratch,
 ) (out []DictGroupAgg, groupView DictLikeView, nullGroup DictGroupAgg, hasNullGroup, overflow, ok bool, err error) {
-	if groupCol < 0 || groupCol >= len(vs.cols) {
+	if groupCol < 0 || groupCol >= vs.cols {
 		return dst[:0], groupView, nullGroup, false, false, false, ErrBoundsExceeded
 	}
 	var aci *stripeColInfo
 	if aggOp != DictAggCount || aggCol >= 0 {
-		if aggCol < 0 || aggCol >= len(vs.cols) {
+		if aggCol < 0 || aggCol >= vs.cols {
 			return dst[:0], groupView, nullGroup, false, false, false, ErrBoundsExceeded
 		}
-		aci = &vs.cols[aggCol]
+		value := vs.column(aggCol)
+		aci = &value
 	}
-	return groupByEncodedDictCols(&vs.cols[groupCol], aci, aggOp, sel, hasSel, dst, sc)
+	key := vs.column(groupCol)
+	return groupByEncodedDictCols(&key, aci, aggOp, sel, hasSel, dst, sc)
 }
 
 // GroupByEncodedDict performs COUNT/SUM/MIN/MAX directly indexed by EncDict
@@ -1536,13 +1506,13 @@ func (vs *VerifiedStripe) AggEncodedFloat64(
 	wantSum bool,
 	sc *CompressedOpScratch,
 ) (res EncodedFloat64AggResult, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return res, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeFloat64 {
 		return res, false, nil
 	}

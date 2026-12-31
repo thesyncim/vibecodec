@@ -1,15 +1,13 @@
 // Package columnarleaf provides pure-Go, zero-CGO, zero-unsafe codecs and
-// zero-copy immutable views for "VCSB" typed columnar primary leaves (legacy v1
+// zero-copy immutable views for "VCLF" typed columnar primary leaves (standard
 // and wide WSK1/VTT1 skip-indexed leaves with optional PageOverflow references)
-// and restart-anchor front-coded key blocks.
+// with ordinal and restart-anchor key sections.
 package columnarleaf
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 
-	"github.com/thesyncim/vibecodec/compactprimary"
 	"github.com/thesyncim/vibecodec/tablet"
 )
 
@@ -95,7 +93,7 @@ func OpenPage(src []byte) (PageHeader, []byte, error) {
 }
 
 // IsColumnarPrimaryLeafPage reports whether page carries a valid SJPAGE00
-// header whose payload begins with the "VCSB" columnar primary leaf magic.
+// header whose payload begins with the "VCLF" columnar primary leaf magic.
 func IsColumnarPrimaryLeafPage(page []byte) bool {
 	header, ok := tablet.DecodePageHeader(page)
 	if !ok {
@@ -212,28 +210,4 @@ func compactPrimaryStripeExtentClass(need int) int {
 	default:
 		return (need + int(physicalPageQuantum) - 1) &^ (int(physicalPageQuantum) - 1)
 	}
-}
-
-func readFrontBlockHeadChecked(data []byte, block, minCursor, maxLen int) (head []byte, cursor int, ok bool) {
-	return compactprimary.ReadFrontBlockHeadChecked(data, block, minCursor, maxLen)
-}
-
-func seekFrontBlock(data []byte, loBlock, hiBlock, minCursor, maxLen int, key []byte) (outBlock int, exact bool, ok bool) {
-	for loBlock < hiBlock {
-		midBlock := int(uint(loBlock+hiBlock) >> 1)
-		head, _, ok := readFrontBlockHeadChecked(data, midBlock, minCursor, maxLen)
-		if !ok {
-			return 0, false, false
-		}
-		cmp := bytes.Compare(head, key)
-		if cmp == 0 {
-			return midBlock, true, true
-		}
-		if cmp < 0 {
-			loBlock = midBlock + 1
-		} else {
-			hiBlock = midBlock
-		}
-	}
-	return loBlock, false, true
 }

@@ -8,39 +8,43 @@ import (
 )
 
 const (
-	// LeafMagic identifies a framed VCSB primary-leaf payload.
-	LeafMagic = "VCSB"
-	// LeafVersion is the wire version of the VCSB primary-leaf payload header.
-	LeafVersion = uint8(1)
-	// LeafHeaderBytes is the fixed byte length of a VCSB primary-leaf header:
-	// magic(4) + ver(1) + flags(1) + colCount(2) + rowCount(4) + keySecLen(4) +
+	// LeafMagic identifies a framed VCLF primary-leaf payload.
+	LeafMagic = "VCLF"
+	// LeafHeaderBytes is the fixed byte length of a VCLF primary-leaf header:
+	// magic(4) + flags(2) + colCount(2) + rowCount(4) + keySecLen(4) +
 	// stripeSecLen(4) + skipLen(4).
 	LeafHeaderBytes = 24
 	// KeyRestartInterval is the number of sorted keys between restart anchors.
 	KeyRestartInterval = 16
 	// MaxLeafKeyBytes caps the byte length of any single primary key in a key block.
 	MaxLeafKeyBytes = 256
-	// MaxWideStripeBytes caps an uncompressed VCSB wide stripe payload.
+	// MaxWideStripeBytes caps an uncompressed VCSD wide stripe payload.
 	MaxWideStripeBytes = 4 << 20
 
-	// Additive flag bits on VCSB primary-leaf header byte 5. Legacy v1 leaves have 0.
-	LeafFlagWideSkip       uint8 = 1 << 0
-	LeafFlagStripeOverflow uint8 = 1 << 1
-	LeafFlagKeysOverflow   uint8 = 1 << 2
-	LeafFlagKnown                = LeafFlagWideSkip | LeafFlagStripeOverflow | LeafFlagKeysOverflow
+	// VCLF primary-leaf flags in header bytes 4 and 5.
+	LeafFlagWideSkip       uint16 = 1 << 0
+	LeafFlagStripeOverflow uint16 = 1 << 1
+	LeafFlagKeysOverflow   uint16 = 1 << 2
+	LeafFlagOrdinalKeys    uint16 = 1 << 3
+	LeafFlagKnown                 = LeafFlagWideSkip | LeafFlagStripeOverflow | LeafFlagKeysOverflow | LeafFlagOrdinalKeys
 )
 
 var (
-	// ErrKeyBlockCorrupt reports a malformed, unsorted, or truncated VCSB key block.
-	ErrKeyBlockCorrupt = errors.New("columnbatch: corrupt VCSB key block")
-	// ErrLeafCorrupt reports a malformed VCSB primary-leaf payload header.
-	ErrLeafCorrupt = errors.New("columnbatch: corrupt VCSB leaf header")
+	// ErrKeyBlockCorrupt reports a malformed, unsorted, or truncated VCLF key block.
+	ErrKeyBlockCorrupt = errors.New("columnbatch: corrupt VCLF key block")
+	// ErrLeafCorrupt reports a malformed VCLF primary-leaf payload header.
+	ErrLeafCorrupt = errors.New("columnbatch: corrupt VCLF leaf header")
 )
 
-// LeafHeader holds the decoded 24-byte VCSB primary-leaf payload header.
+// ValidLeafFlags checks the supported primary-leaf section combinations.
+func ValidLeafFlags(flags uint16) bool {
+	return flags == 0 || flags&^LeafFlagKnown == 0 && flags&LeafFlagWideSkip != 0 &&
+		flags&(LeafFlagOrdinalKeys|LeafFlagKeysOverflow) != LeafFlagOrdinalKeys|LeafFlagKeysOverflow
+}
+
+// LeafHeader holds the decoded 24-byte VCLF primary-leaf payload header.
 type LeafHeader struct {
-	Version      uint8
-	Flags        uint8
+	Flags        uint16
 	ColCount     uint16
 	RowCount     uint32
 	KeySecLen    uint32
@@ -50,12 +54,11 @@ type LeafHeader struct {
 
 // EncodeLeafHeader writes h into dst[:LeafHeaderBytes].
 func EncodeLeafHeader(dst []byte, h LeafHeader) error {
-	if len(dst) < LeafHeaderBytes || h.Flags&^LeafFlagKnown != 0 {
+	if len(dst) < LeafHeaderBytes || !ValidLeafFlags(h.Flags) {
 		return ErrLeafCorrupt
 	}
 	copy(dst[0:4], LeafMagic)
-	dst[4] = h.Version
-	dst[5] = h.Flags
+	binary.LittleEndian.PutUint16(dst[4:6], h.Flags)
 	binary.LittleEndian.PutUint16(dst[6:8], h.ColCount)
 	binary.LittleEndian.PutUint32(dst[8:12], h.RowCount)
 	binary.LittleEndian.PutUint32(dst[12:16], h.KeySecLen)
@@ -64,17 +67,16 @@ func EncodeLeafHeader(dst []byte, h LeafHeader) error {
 	return nil
 }
 
-// ParseLeafHeader strictly validates and decodes the 24-byte VCSB primary-leaf header.
+// ParseLeafHeader strictly validates and decodes the 24-byte VCLF primary-leaf header.
 func ParseLeafHeader(src []byte) (LeafHeader, error) {
 	if len(src) < LeafHeaderBytes {
 		return LeafHeader{}, fmt.Errorf("%w: short header", ErrLeafCorrupt)
 	}
-	if string(src[0:4]) != LeafMagic || src[4] != LeafVersion || src[5]&^LeafFlagKnown != 0 {
-		return LeafHeader{}, fmt.Errorf("%w: magic/version/flags", ErrLeafCorrupt)
+	if string(src[0:4]) != LeafMagic || !ValidLeafFlags(binary.LittleEndian.Uint16(src[4:6])) {
+		return LeafHeader{}, fmt.Errorf("%w: magic/flags", ErrLeafCorrupt)
 	}
 	return LeafHeader{
-		Version:      src[4],
-		Flags:        src[5],
+		Flags:        binary.LittleEndian.Uint16(src[4:6]),
 		ColCount:     binary.LittleEndian.Uint16(src[6:8]),
 		RowCount:     binary.LittleEndian.Uint32(src[8:12]),
 		KeySecLen:    binary.LittleEndian.Uint32(src[12:16]),
@@ -176,7 +178,7 @@ func readRestartKey(data []byte, block, minOff int) (head []byte, next int, ok b
 		return nil, 0, false
 	}
 	off := int(binary.LittleEndian.Uint32(data[block*4:]))
-	if off < minOff || off >= len(data) {
+	if off < minOff || off >= len(data) || block > 0 && off <= int(binary.LittleEndian.Uint32(data[(block-1)*4:])) {
 		return nil, 0, false
 	}
 	klen, n := binary.Uvarint(data[off:])
@@ -185,7 +187,7 @@ func readRestartKey(data []byte, block, minOff int) (head []byte, next int, ok b
 	}
 	start := off + n
 	end := start + int(klen)
-	return data[start:end], end, true
+	return data[start:end:end], end, true
 }
 
 // ValidateKeyBlock strictly verifies framing, restart offsets, key bounds, and
@@ -256,27 +258,31 @@ func FirstKeyInBlock(data []byte, rows int) ([]byte, bool) {
 	return head, ok
 }
 
-// FindKeyInBlock performs an O(log N) binary search over restart anchors
-// followed by a bounded front-coded scan (at most 15 entries) with 0 heap allocs.
-func FindKeyInBlock(data []byte, rows int, key []byte) (int, bool) {
-	if rows <= 0 || len(key) == 0 {
-		return 0, false
+// SeekKeyBlock returns the lower bound of key and whether it is an exact
+// match. ok is false on malformed framing encountered along the search path.
+// Use ValidateKeyBlock for full admission before repeated lookups.
+func SeekKeyBlock(data []byte, rows int, key []byte) (rank int, found, ok bool) {
+	if rows == 0 {
+		return 0, false, len(data) == 0
 	}
-	numBlocks := (rows + KeyRestartInterval - 1) / KeyRestartInterval
-	tableBytes := numBlocks * 4
-	if tableBytes > len(data) {
-		return 0, false
+	if rows < 0 || rows > MaxWideStripeRows {
+		return 0, false, false
 	}
-	lo, hi := 0, numBlocks
+	blocks := (rows + KeyRestartInterval - 1) / KeyRestartInterval
+	table := blocks * 4
+	if table > len(data) || int(binary.LittleEndian.Uint32(data)) != table {
+		return 0, false, false
+	}
+	lo, hi := 0, blocks
 	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		head, _, ok := readRestartKey(data, mid, tableBytes)
-		if !ok {
-			return 0, false
+		mid := (lo + hi) / 2
+		anchor, _, valid := readRestartKey(data, mid, table)
+		if !valid {
+			return 0, false, false
 		}
-		cmp := bytes.Compare(head, key)
+		cmp := bytes.Compare(anchor, key)
 		if cmp == 0 {
-			return mid * KeyRestartInterval, true
+			return mid * KeyRestartInterval, true, true
 		}
 		if cmp < 0 {
 			lo = mid + 1
@@ -285,37 +291,39 @@ func FindKeyInBlock(data []byte, rows int, key []byte) (int, bool) {
 		}
 	}
 	if lo == 0 {
-		return 0, false
+		return 0, false, true
 	}
 	block := lo - 1
-	rowStart := block * KeyRestartInterval
-	rowEnd := min(rowStart+KeyRestartInterval, rows)
-	if rowStart+1 >= rowEnd {
-		return 0, false
+	end := len(data)
+	if lo < blocks {
+		end = int(binary.LittleEndian.Uint32(data[lo*4:]))
+		if end <= table || end >= len(data) {
+			return 0, false, false
+		}
 	}
-	head, cursor, ok := readRestartKey(data, block, tableBytes)
-	if !ok {
-		return 0, false
+	head, cursor, valid := readRestartKey(data[:end], block, table)
+	if !valid {
+		return 0, false, false
 	}
 	var scratch [MaxLeafKeyBytes]byte
 	candidate := append(scratch[:0], head...)
-	for row := rowStart + 1; row < rowEnd; row++ {
-		shared, suffixLen, next, ok := DecodeFrontKeyDelta(data, cursor, len(candidate))
-		if !ok {
-			return 0, false
+	limit := min(lo*KeyRestartInterval, rows)
+	for row := block*KeyRestartInterval + 1; row < limit; row++ {
+		shared, n, pos, valid := DecodeFrontKeyDelta(data[:end], cursor, len(candidate))
+		if !valid || n == 0 {
+			return 0, false, false
 		}
-		cursor = next
-		candidate = append(candidate[:shared], data[cursor:cursor+suffixLen]...)
-		cursor += suffixLen
-		cmp := bytes.Compare(candidate, key)
-		if cmp == 0 {
-			return row, true
-		}
-		if cmp > 0 {
-			return 0, false
+		suffix := data[pos : pos+n]
+		candidate = append(candidate[:shared], suffix...)
+		cursor = pos + n
+		if cmp := bytes.Compare(candidate, key); cmp >= 0 {
+			return row, cmp == 0, true
 		}
 	}
-	return 0, false
+	if cursor != end {
+		return 0, false, false
+	}
+	return limit, false, true
 }
 
 // AppendKeyFromBlock appends the key at row to dst.

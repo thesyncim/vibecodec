@@ -14,17 +14,7 @@ import (
 )
 
 func buildBenchStripe(colType ColType, rows int, enc Encoding, payload []byte) []byte {
-	var buf []byte
-	buf = append(buf, StripeMagic[0], StripeMagic[1], StripeMagic[2], StripeMagic[3], StripeVersion, 0)
-	buf = binary.LittleEndian.AppendUint16(buf, 1)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(rows))
-	buf = binary.LittleEndian.AppendUint32(buf, 0)
-	buf = binary.LittleEndian.AppendUint16(buf, 1)
-	buf = append(buf, 'c', uint8(colType), uint8(enc), colFlagAllValid, 0)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(payload)))
-	buf = append(buf, payload...)
-	binary.LittleEndian.PutUint32(buf[12:16], computeStripeCRC(buf))
-	return buf
+	return buildCraftedStripe(uint32(rows), craftedCol{name: "c", colType: colType, enc: enc, flags: colFlagAllValid, payload: payload})
 }
 
 func TestCompressedOpsInt64RangeAndTimeBuckets(t *testing.T) {

@@ -10,7 +10,6 @@ import (
 
 func TestLeafHeaderAndKeyBlockRoundTrip(t *testing.T) {
 	want := columnbatch.LeafHeader{
-		Version:      columnbatch.LeafVersion,
 		Flags:        columnbatch.LeafFlagWideSkip | columnbatch.LeafFlagStripeOverflow,
 		ColCount:     12,
 		RowCount:     40,
@@ -48,17 +47,17 @@ func TestLeafHeaderAndKeyBlockRoundTrip(t *testing.T) {
 		t.Fatalf("FirstKeyInBlock = (%q, %v), want %q", first, ok, keys[0])
 	}
 	for i, k := range keys {
-		row, ok := columnbatch.FindKeyInBlock(kb, len(keys), k)
-		if !ok || row != i {
-			t.Fatalf("FindKeyInBlock(%q) = (%d, %v), want (%d, true)", k, row, ok, i)
+		row, ok, valid := columnbatch.SeekKeyBlock(kb, len(keys), k)
+		if !valid || !ok || row != i {
+			t.Fatalf("SeekKeyBlock(%q) = (%d, %v), want (%d, true)", k, row, ok, i)
 		}
 		gotKey, ok := columnbatch.AppendKeyFromBlock(nil, kb, len(keys), i)
 		if !ok || !bytes.Equal(gotKey, k) {
 			t.Fatalf("AppendKeyFromBlock(%d) = (%q, %v), want %q", i, gotKey, ok, k)
 		}
 	}
-	if _, ok := columnbatch.FindKeyInBlock(kb, len(keys), []byte("tenant-alpha/row-0001")); ok {
-		t.Fatal("FindKeyInBlock unexpectedly found missing key")
+	if _, ok, valid := columnbatch.SeekKeyBlock(kb, len(keys), []byte("tenant-alpha/row-0001")); ok || !valid {
+		t.Fatal("SeekKeyBlock unexpectedly found missing key")
 	}
 	decoded, _, ok := columnbatch.DecodeKeyBlockInto(kb, len(keys), nil, nil)
 	if !ok || len(decoded) != len(keys) {
@@ -77,11 +76,11 @@ func TestLeafHeaderAndKeyBlockRoundTrip(t *testing.T) {
 	// Reject zero-alloc lookup regression.
 	probe := keys[23]
 	if allocs := testing.AllocsPerRun(100, func() {
-		if row, ok := columnbatch.FindKeyInBlock(kb, len(keys), probe); !ok || row != 23 {
+		if row, ok, valid := columnbatch.SeekKeyBlock(kb, len(keys), probe); !valid || !ok || row != 23 {
 			t.Fatal("lookup failed")
 		}
 	}); allocs != 0 {
-		t.Fatalf("FindKeyInBlock allocs/run = %v, want 0", allocs)
+		t.Fatalf("SeekKeyBlock allocs/run = %v, want 0", allocs)
 	}
 }
 
@@ -180,4 +179,25 @@ func FuzzKeyBlockAndWideSkip(f *testing.F) {
 		_, _ = columnbatch.ParseLeafHeader(data)
 		_, _ = columnbatch.OpenWideSkipView(data, 1)
 	})
+}
+
+func TestSeekKeyBlockLowerBounds(t *testing.T) {
+	keys := make([][]byte, 47)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("prefix-%03d", i*2))
+	}
+	block, err := columnbatch.EncodeKeyBlockInto(nil, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= 2*len(keys); i++ {
+		key := []byte(fmt.Sprintf("prefix-%03d", i))
+		rank, found, ok := columnbatch.SeekKeyBlock(block, len(keys), key)
+		if !ok || rank != (i+1)/2 || found != (i%2 == 0 && i < 2*len(keys)) {
+			t.Fatalf("probe %s got %d,%v,%v", key, rank, found, ok)
+		}
+	}
+	if _, _, ok := columnbatch.SeekKeyBlock(block[:len(block)-1], len(keys), []byte("z")); ok {
+		t.Fatal("truncated run")
+	}
 }

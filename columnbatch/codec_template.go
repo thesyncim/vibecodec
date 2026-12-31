@@ -11,11 +11,12 @@ import (
 
 // EncTemplate stores literal fragments interleaved with typed slot columns.
 const (
-	tplMaxTemplates = 16
-	tplMaxSlots     = 16
-	tplMaxSamples   = 64
-	tplSlotInt64    = uint8(1)
-	tplSlotBytes    = uint8(2)
+	tplMaxTemplates   = 16
+	tplMaxSlots       = 16
+	tplMaxSamples     = 64
+	tplMaxSampleBytes = 4096
+	tplSlotInt64      = uint8(1)
+	tplSlotBytes      = uint8(2)
 )
 
 func isTplDelim(b byte) bool {
@@ -283,7 +284,7 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 	var templates [tplMaxTemplates]tplPattern
 	numTemplates, repeats := 0, false
 	sampleBacking := ts.sampleBacking[:0]
-	var tmpBack [1024]byte
+	var tmpBack [tplMaxSampleBytes]byte
 
 	for i := 0; i < rows; i += step {
 		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
@@ -291,17 +292,11 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 		}
 		ref := refs[i]
 		off, l := int(ref>>refOffBits), int(ref&refLenMask)
-		if l == 0 || l > 4096 {
+		if l == 0 || l > len(tmpBack) {
 			continue
 		}
 		row := arena[off : off+l]
-		var back []byte
-		if l <= len(tmpBack) {
-			back = tmpBack[:0]
-		} else {
-			back = make([]byte, 0, l)
-		}
-		cand, usedBack, ok := extractTemplateSkeleton(row, back)
+		cand, usedBack, ok := extractTemplateSkeleton(row, tmpBack[:0])
 		if !ok {
 			continue
 		}
@@ -411,7 +406,9 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 		if tplRowCounts[t] > 0 {
 			templates[active] = templates[t]
 			tplRowCounts[active] = tplRowCounts[t]
-			ts.tplRowLists[active] = ts.tplRowLists[t]
+			// Swap ownership. Copying a slice header here would leave two
+			// lists writing the same rows on the next encode.
+			ts.tplRowLists[active], ts.tplRowLists[t] = ts.tplRowLists[t], ts.tplRowLists[active]
 			active++
 		}
 	}

@@ -96,7 +96,7 @@ func (sc *CompressedOpScratch) ensureHashTab(minSlots int) []uint64 {
 	return sc.hashTab
 }
 
-// stripeColInfo locates a single column inside a validated standard or wide VCSB stripe.
+// stripeColInfo locates a single column inside a validated standard or wide VCSD stripe.
 type stripeColInfo struct {
 	rows     int
 	colType  ColType
@@ -138,9 +138,40 @@ func (ci *stripeColInfo) nullWord(blockIdx, blockRows int) uint64 {
 	return word
 }
 
-// colInfoFromSpan builds validated stripeColInfo from a parsed column span.
-func colInfoFromSpan(src []byte, sp *stripeColSpan, rows int) (stripeColInfo, error) {
-	payload := src[sp.payloadStart:sp.payloadEnd]
+// VerifiedStripe borrows one immutable VCSD stripe. The on-disk directory
+// is the index. Copies are independent handles to the same borrowed bytes.
+// Read-only operations can run concurrently with separate scratch and output.
+type VerifiedStripe struct {
+	src        []byte
+	rows, cols int
+}
+
+// OpenVerifiedStripe checks all framing and checksums before binding dst.
+// The owner must keep src live and immutable until the last use of every
+// handle, view and slice derived from it. Failure leaves dst empty.
+func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	cols, rows, err := parseStripeHeader(src, true, true)
+	if err != nil {
+		dst.Clear()
+		return err
+	}
+	*dst = VerifiedStripe{src: src[:len(src):len(src)], rows: rows, cols: cols}
+	return nil
+}
+
+// Clear drops this handle's borrow. It requires exclusive access to this
+// handle and does not invalidate other copies or release their backing bytes.
+func (vs *VerifiedStripe) Clear() { *vs = VerifiedStripe{} }
+
+// column reads one in-range directory entry. openDirectory has checked the
+// span bounds and the space for the optional null bitmap.
+func (vs *VerifiedStripe) column(i int) stripeColInfo {
+	sp := stripeSpan(vs.src, i)
+	payload := vs.src[sp.payloadStart:sp.payloadEnd:sp.payloadEnd]
+	rows := vs.rows
 	ci := stripeColInfo{
 		rows:     rows,
 		colType:  sp.colType,
@@ -156,133 +187,26 @@ func colInfoFromSpan(src []byte, sp *stripeColSpan, rows int) (stripeColInfo, er
 			ci.allNull = true
 		case 0:
 			nb := NullWords(rows) * 8
-			if len(payload) < nb {
-				return ci, ErrCorruptStream
-			}
 			ci.hasNulls = true
-			ci.nullData = payload[:nb]
+			ci.nullData = payload[:nb:nb]
 			ci.data = payload[nb:]
 		}
 	}
-	return ci, nil
+	return ci
 }
 
-// parseStripeColEntry parses and validates one column frame starting at pos.
-func parseStripeColEntry(src []byte, pos, rows int) (stripeColInfo, int, error) {
-	sp, next, err := parseStripeColSpan(src, pos)
-	if err != nil {
-		return stripeColInfo{}, 0, err
-	}
-	ci, err := colInfoFromSpan(src, &sp, rows)
-	if err != nil {
-		return ci, 0, err
-	}
-	return ci, next, nil
-}
-
-// locateStripeCol validates the VCSB header, CRC32C, and column framing, returning
-// the parsed metadata and payload slice for colIdx without heap allocations.
 func locateStripeCol(src []byte, colIdx int) (stripeColInfo, error) {
-	var out stripeColInfo
 	if colIdx < 0 {
-		return out, ErrBoundsExceeded
+		return stripeColInfo{}, ErrBoundsExceeded
 	}
-	numCols, rows, err := parseStripeHeader(src, true, true)
-	if err != nil {
-		return out, err
+	var vs VerifiedStripe
+	if err := OpenVerifiedStripe(src, &vs); err != nil {
+		return stripeColInfo{}, err
 	}
-	if colIdx >= numCols {
-		return out, ErrBoundsExceeded
+	if colIdx >= vs.cols {
+		return stripeColInfo{}, ErrBoundsExceeded
 	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		ci, nextPos, err := parseStripeColEntry(src, pos, rows)
-		if err != nil {
-			return out, err
-		}
-		if i == colIdx {
-			out = ci
-		}
-		pos = nextPos
-	}
-	if pos != len(src) {
-		return out, ErrCorruptStream
-	}
-	return out, nil
-}
-
-func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error {
-	numCols, rows, err := parseStripeHeader(src, true, true)
-	if err != nil {
-		return err
-	}
-	for _, ci := range colIdxs {
-		if ci < 0 || ci >= numCols {
-			return ErrBoundsExceeded
-		}
-	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		ci, nextPos, err := parseStripeColEntry(src, pos, rows)
-		if err != nil {
-			return err
-		}
-		for k, target := range colIdxs {
-			if target == i {
-				dst[k] = ci
-			}
-		}
-		pos = nextPos
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
-	}
-	return nil
-}
-
-// VerifiedStripe caches validated VCSB header, backing slice, and column
-// metadata/spans after ONE CRC32C check so multi-predicate, decode, and join
-// operators validate each immutable stripe exactly once.
-type VerifiedStripe struct {
-	src   []byte
-	rows  int
-	cols  []stripeColInfo
-	spans []stripeColSpan
-}
-
-// OpenVerifiedStripe validates magic, version, flags, bounds, column framing,
-// and CRC32C once, populating dst for zero-CRC reuse across predicates, decode,
-// and joins.
-func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
-	if dst == nil {
-		return ErrInvalidBatch
-	}
-	numCols, rows, err := parseStripeHeader(src, true, true)
-	if err != nil {
-		return err
-	}
-	dst.cols = growScratch(dst.cols, numCols)
-	dst.spans = growScratch(dst.spans, numCols)
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		sp, next, err := parseStripeColSpan(src, pos)
-		if err != nil {
-			return err
-		}
-		ci, err := colInfoFromSpan(src, &sp, rows)
-		if err != nil {
-			return err
-		}
-		dst.spans[i] = sp
-		dst.cols[i] = ci
-		pos = next
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
-	}
-	dst.src = src
-	dst.rows = rows
-	return nil
+	return vs.column(colIdx), nil
 }
 
 // SourceBytes returns the immutable backing slice bound to this VerifiedStripe.
@@ -291,10 +215,10 @@ func (vs *VerifiedStripe) SourceBytes() []byte { return vs.src }
 // ColLayout returns the physical encoding, column type, null flags, and data
 // payload slice for colIdx without re-validating CRC32C.
 func (vs *VerifiedStripe) ColLayout(colIdx int) (enc Encoding, colType ColType, hasNulls, allNull bool, data []byte, ok bool) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return 0, 0, false, false, nil, false
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	return ci.enc, ci.colType, ci.hasNulls, ci.allNull, ci.data, true
 }
 
@@ -303,10 +227,10 @@ func (vs *VerifiedStripe) Rows() int { return vs.rows }
 
 // ColType returns the ColType of column colIdx (or 0 if out of range).
 func (vs *VerifiedStripe) ColType(colIdx int) ColType {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return 0
 	}
-	return vs.cols[colIdx].colType
+	return stripeSpan(vs.src, colIdx).colType
 }
 
 // RawFORView borrows the validated, zero-copy payload of a Frame-of-Reference
@@ -341,10 +265,14 @@ type RawALPView struct {
 // RawFORCol returns a zero-copy RawFORView for column colIdx when it is a
 // non-all-null TypeInt64 column encoded with EncDeltaFOR sub-mode 0 (pure FOR).
 func (vs *VerifiedStripe) RawFORCol(colIdx int) (RawFORView, bool) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return RawFORView{}, false
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
+	return ci.rawFOR()
+}
+
+func (ci *stripeColInfo) rawFOR() (RawFORView, bool) {
 	if ci.colType != TypeInt64 || ci.enc != EncDeltaFOR || ci.allNull || len(ci.data) < 10 {
 		return RawFORView{}, false
 	}
@@ -373,10 +301,10 @@ func (vs *VerifiedStripe) RawFORCol(colIdx int) (RawFORView, bool) {
 // RawALPCol returns a zero-copy RawALPView for column colIdx when it is a
 // non-all-null TypeFloat64 column encoded with EncALP mode 0 (FOR mantissas).
 func (vs *VerifiedStripe) RawALPCol(colIdx int) (RawALPView, bool) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return RawALPView{}, false
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeFloat64 || ci.enc != EncALP || ci.allNull {
 		return RawALPView{}, false
 	}
@@ -391,7 +319,7 @@ func (vs *VerifiedStripe) RawALPCol(colIdx int) (RawALPView, bool) {
 		Scale:    alpPow10[m.fac] / alpPow10[m.exp],
 		Base:     m.minM,
 		BitWidth: uint8(m.bw),
-		Packed:   m.packed,
+		Packed:   m.packed[:len(m.packed):len(m.packed)],
 		ExcCount: m.excCount,
 		HasNulls: ci.hasNulls,
 		AllNull:  ci.allNull,
@@ -428,10 +356,14 @@ type RawDoDView struct {
 // RawDoDCol returns a zero-copy RawDoDView for column colIdx when it is a
 // non-all-null TypeInt64 column encoded with EncDoD.
 func (vs *VerifiedStripe) RawDoDCol(colIdx int) (RawDoDView, bool) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return RawDoDView{}, false
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
+	return ci.rawDoD()
+}
+
+func (ci *stripeColInfo) rawDoD() (RawDoDView, bool) {
 	if ci.colType != TypeInt64 || ci.enc != EncDoD || ci.allNull {
 		return RawDoDView{}, false
 	}
@@ -516,10 +448,10 @@ func (vs *VerifiedStripe) DecodeInt64RangeInto(
 	dstNulls []uint64,
 	sc *CompressedOpScratch,
 ) (vals []int64, nulls []uint64, hasNulls bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return nil, nil, false, ErrBoundsExceeded
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeInt64 {
 		return nil, nil, false, ErrInvalidColumn
 	}
@@ -619,59 +551,64 @@ func (vs *VerifiedStripe) DecodeInt64RangeInto(
 }
 
 // NumCols returns the number of columns in the verified stripe.
-func (vs *VerifiedStripe) NumCols() int { return len(vs.cols) }
+func (vs *VerifiedStripe) NumCols() int { return vs.cols }
 
 // ColEncoding returns the Encoding of column colIdx (or EncRaw if out of range).
 func (vs *VerifiedStripe) ColEncoding(colIdx int) Encoding {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return EncRaw
 	}
-	return vs.cols[colIdx].enc
+	return stripeSpan(vs.src, colIdx).enc
 }
 
 // FilterInt64Range evaluates lo <= col <= hi without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterInt64Range(colIdx int, lo, hi int64, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
-	return vs.cols[colIdx].filterInt64Range(lo, hi, hasLo, hasHi, dst, sc)
+	ci := vs.column(colIdx)
+	return ci.filterInt64Range(lo, hi, hasLo, hasHi, dst, sc)
 }
 
 // FilterFloat64Range evaluates lo <= col <= hi without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterFloat64Range(colIdx int, lo, hi float64, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
-	return vs.cols[colIdx].filterFloat64Range(lo, hi, hasLo, hasHi, dst, sc)
+	ci := vs.column(colIdx)
+	return ci.filterFloat64Range(lo, hi, hasLo, hasHi, dst, sc)
 }
 
 // FilterDictEq evaluates col == needle without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterDictEq(colIdx int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
-	return vs.cols[colIdx].filterDictEq(needle, dst, sc)
+	ci := vs.column(colIdx)
+	return ci.filterDictEq(needle, dst, sc)
 }
 
 // FilterDictRange evaluates lo <= col <= hi without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterDictRange(colIdx int, lo, hi []byte, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
-	return vs.cols[colIdx].filterDictRange(lo, hi, hasLo, hasHi, dst, sc)
+	ci := vs.column(colIdx)
+	return ci.filterDictRange(lo, hi, hasLo, hasHi, dst, sc)
 }
 
 // MatchTextEq evaluates exact text equality without re-computing CRC32C.
 func (vs *VerifiedStripe) MatchTextEq(colIdx int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
-	return vs.cols[colIdx].matchTextEq(needle, dst, sc)
+	ci := vs.column(colIdx)
+	return ci.matchTextEq(needle, dst, sc)
 }
 
 // MatchTextLikeRange evaluates SQL LIKE / ILIKE over [rowLo, rowHi) without re-computing CRC32C.
@@ -680,13 +617,14 @@ func (vs *VerifiedStripe) MatchTextLikeRange(colIdx int, pattern string, caseIns
 	if caseInsensitive && !isASCIIString(pattern) {
 		return dst, false, nil
 	}
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
-	return vs.cols[colIdx].matchTextLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+	ci := vs.column(colIdx)
+	return ci.matchTextLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 }
 
-// StripeColEncodings validates the VCSB stripe header and CRC32C once and fills
+// StripeColEncodings validates the VCSD stripe header and CRC32C once and fills
 // dst[k] with the Encoding of column colIdxs[k] (zero heap allocations).
 func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
 	if len(colIdxs) == 0 {
@@ -695,7 +633,7 @@ func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
 	if len(dst) < len(colIdxs) {
 		return ErrBoundsExceeded
 	}
-	numCols, rows, err := parseStripeHeader(src, true, true)
+	numCols, _, err := parseStripeHeader(src, true, true)
 	if err != nil {
 		return err
 	}
@@ -704,21 +642,8 @@ func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
 			return ErrBoundsExceeded
 		}
 	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		ci, nextPos, err := parseStripeColEntry(src, pos, rows)
-		if err != nil {
-			return err
-		}
-		for k, target := range colIdxs {
-			if target == i {
-				dst[k] = ci.enc
-			}
-		}
-		pos = nextPos
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
+	for k, idx := range colIdxs {
+		dst[k] = stripeSpan(src, idx).enc
 	}
 	return nil
 }

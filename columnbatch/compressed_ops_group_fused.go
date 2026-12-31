@@ -38,13 +38,13 @@ func (vs *VerifiedStripe) FusedEncodedDictGroupAggInt64(
 	err error,
 ) {
 	touched = dstTouched[:0]
-	if groupCol < 0 || groupCol >= len(vs.cols) || valCol >= len(vs.cols) {
+	if groupCol < 0 || groupCol >= vs.cols || valCol >= vs.cols {
 		return dstSlots[:0], touched, gView, false, 0, 0, false, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	gci := &vs.cols[groupCol]
+	gci := vs.column(groupCol)
 	if gci.rows == 0 || (hasSel && len(sel) == 0) {
 		return dstSlots[:0], touched, gView, false, 0, 0, false, true, nil
 	}
@@ -57,7 +57,7 @@ func (vs *VerifiedStripe) FusedEncodedDictGroupAggInt64(
 		hasNullGroup = true
 		nullSlot = 0
 		numSlots = 1
-		gCur.init(gci, dictLikeView{})
+		gCur.init(&gci, dictLikeView{})
 	} else {
 		var gOffs []uint32
 		var gOK bool
@@ -76,15 +76,15 @@ func (vs *VerifiedStripe) FusedEncodedDictGroupAggInt64(
 			hasNullGroup = true
 			numSlots++
 		}
-		if !gCur.init(gci, gdv) {
+		if !gCur.init(&gci, gdv) {
 			return dstSlots[:0], touched, gView, false, 0, 0, false, false, nil
 		}
 	}
 
 	hasValCol := valCol >= 0 && (wantSum || wantMinMax || wantValCount)
-	var vci *stripeColInfo
+	var vci stripeColInfo
 	if hasValCol {
-		vci = &vs.cols[valCol]
+		vci = vs.column(valCol)
 		if vci.colType != TypeInt64 && vci.colType != TypeDecimal {
 			return dstSlots[:0], touched, gView, false, 0, 0, false, false, nil
 		}
@@ -98,7 +98,7 @@ func (vs *VerifiedStripe) FusedEncodedDictGroupAggInt64(
 		(gdv.enc == EncConst || gdv.enc == EncRLE) &&
 		(!hasValCol || (!vci.allNull && (vci.enc == EncConst || vci.enc == EncRLE))) {
 		slots, touched, numericUnpacked, overflow, ok, err = fusedGroupRunIntersect(
-			gci, gdv, vci, hasValCol, wantSum, wantMinMax, wantValCount,
+			&gci, gdv, &vci, hasValCol, wantSum, wantMinMax, wantValCount,
 			slots, touched, seen, gen,
 		)
 		return slots, touched, gView, hasNullGroup, nullSlot, numericUnpacked, overflow, ok, err
@@ -109,7 +109,7 @@ func (vs *VerifiedStripe) FusedEncodedDictGroupAggInt64(
 		hasValCol && !vci.allNull && !vci.hasNulls && vci.enc == EncDeltaFOR {
 		if fv, fok := vs.RawFORCol(valCol); fok {
 			slots, touched, numericUnpacked, overflow, err = fusedGroupDenseDictFOR(
-				gci, gdv, fv, wantSum, wantMinMax, wantValCount,
+				&gci, gdv, fv, wantSum, wantMinMax, wantValCount,
 				slots, touched, seen, gen, sc,
 			)
 			return slots, touched, gView, hasNullGroup, nullSlot, numericUnpacked, overflow, err == nil, err
@@ -433,12 +433,12 @@ type fusedInt64Reader struct {
 	dodEnd   int
 	dodBuf   [dodMiniBlockRows]int64
 	rawData  []byte
-	ci       *stripeColInfo
+	ci       stripeColInfo
 	unpacked uint64
 }
 
 func (r *fusedInt64Reader) init(vs *VerifiedStripe, colIdx int) (bool, error) {
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	r.ci = ci
 	r.dodBlock = -1
 	if ci.allNull {
@@ -453,7 +453,7 @@ func (r *fusedInt64Reader) init(vs *VerifiedStripe, colIdx int) (bool, error) {
 		r.rawData = ci.data
 		return true, nil
 	case EncDoD:
-		dv, dok := vs.RawDoDCol(colIdx)
+		dv, dok := ci.rawDoD()
 		if !dok {
 			return false, nil
 		}

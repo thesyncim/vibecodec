@@ -24,7 +24,7 @@ func (dst *TimeBucketDictResult) releaseInputs() {
 	clear(dst.aggALPMeta)
 }
 
-func (s *bucketScan) prepareValues(cols []stripeColInfo, sc *CompressedOpScratch) (bool, error) {
+func (s *bucketScan) prepareValues(vs *VerifiedStripe, sc *CompressedOpScratch) (bool, error) {
 	dst, nSpecs := s.dst, len(s.specs)
 	dst.aggCols = growScratch(dst.aggCols, nSpecs)
 	dst.aggI64Bufs = growScratch(dst.aggI64Bufs, nSpecs)
@@ -44,11 +44,11 @@ func (s *bucketScan) prepareValues(cols []stripeColInfo, sc *CompressedOpScratch
 			continue
 		}
 		s.bulkCount = false
-		ci := &cols[i]
+		ci := &dst.aggCols[i]
+		*ci = vs.column(spec.Col)
 		if ci.allNull || ci.enc == EncAllNull {
 			continue
 		}
-		dst.aggCols[i] = *ci
 		if spec.Op == TimeBucketAggCountCol {
 			dst.aggMode[i] = bucketCount
 			continue

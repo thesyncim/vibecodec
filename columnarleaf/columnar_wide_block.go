@@ -6,95 +6,57 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibecodec/columnbatch"
-	"github.com/thesyncim/vibedb-corpus/smartskip"
 )
 
 const (
-	// Additive flag bits on "VCSB" payload byte 5. Legacy v1 leaves have flags == 0.
-	columnarFlagWideSkip       uint8 = 1 << 0 // inline WSK1 skip metadata + optional VTT1 filters
-	columnarFlagStripeOverflow uint8 = 1 << 1 // raw VCSB wide stripe stored in chained PageOverflow extents
-	columnarFlagKeysOverflow   uint8 = 1 << 2 // front-coded keyBlock stored in chained PageOverflow extents
-	columnarFlagKnown                = columnarFlagWideSkip | columnarFlagStripeOverflow | columnarFlagKeysOverflow
+	columnarFlagWideSkip       = columnbatch.LeafFlagWideSkip
+	columnarFlagStripeOverflow = columnbatch.LeafFlagStripeOverflow
+	columnarFlagKeysOverflow   = columnbatch.LeafFlagKeysOverflow
 
 	// ColumnarWideLeafMaxRows is the maximum number of rows stored in one wide
-	// cold "VCSB" block (matching columnbatch.MaxWideStripeRows).
+	// cold "VCLF" block (matching columnbatch.MaxWideStripeRows).
 	ColumnarWideLeafMaxRows = columnbatch.MaxWideStripeRows
 
-	// ColumnarWideMaxStripeBytes bounds the uncompressed VCSB wide stripe payload
+	// ColumnarWideMaxStripeBytes bounds the uncompressed VCSD wide stripe payload
 	// stored inline or in chained <= 64 KiB PageOverflow extents.
-	ColumnarWideMaxStripeBytes = 4 << 20
+	ColumnarWideMaxStripeBytes = columnbatch.MaxWideStripeBytes
 
-	// ColumnarWideSkipMagic identifies the CRC32C-protected inline skip trailer.
-	ColumnarWideSkipMagic = "WSK1"
-	// ColumnarWideSkipVersion is the wire version of the WSK1 skip trailer.
-	ColumnarWideSkipVersion = uint8(1)
-	// ColumnarWideSkipMaxBoundBytes caps truncated min/max byte prefixes stored
-	// in WSK1 so wide leaves stay compact inside <= 64 KiB PagePrimaryLeaf extents.
-	ColumnarWideSkipMaxBoundBytes = 64
+	ColumnarWideSkipMagic                    = columnbatch.WideSkipMagic
+	ColumnarWideSkipVersion                  = columnbatch.WideSkipVersion
+	ColumnarWideSkipMaxBoundBytes            = columnbatch.WideSkipMaxBoundBytes
+	ColumnarWideSkipMaxInlineVTT1BytesPerCol = columnbatch.WideSkipMaxInlineVTT1BytesPerCol
+	ColumnarWideSkipMaxTotalBytes            = columnbatch.WideSkipMaxTotalBytes
 
-	// ColumnarWideSkipMaxInlineVTT1BytesPerCol caps each column's inline VTT1
-	// token+trigram filter inside a wide <= 64 KiB leaf. High-cardinality unique
-	// columns (such as UUIDs or trace_id values) exceed this budget and have low
-	// filter skip selectivity, so their VTT1 filter is omitted while preserving
-	// their min/max bounds.
-	ColumnarWideSkipMaxInlineVTT1BytesPerCol = 8 << 10
-
-	// ColumnarWideSkipMaxTotalBytes bounds the total WSK1 skip trailer size so
-	// header + worst-case overflow refs + first/last keys + WSK1 always fit
-	// cleanly inside a <= 64 KiB PagePrimaryLeaf extent.
-	ColumnarWideSkipMaxTotalBytes = 56 << 10
-
-	columnarWideSkipHeaderBytes  = 12 // magic(4) + ver(1) + flags(1) + colCount(2) + crc32c(4)
 	columnarWideOverflowRefBytes = PageRefSize + 4
-
-	// Per-column skip descriptor flags inside WSK1.
-	wideSkipAllNull      uint8 = 1 << 0
-	wideSkipHasNull      uint8 = 1 << 1
-	wideSkipHasMinMax    uint8 = 1 << 2
-	wideSkipHasVTT1      uint8 = 1 << 3
-	wideSkipMaxTruncated uint8 = 1 << 4
-	wideSkipAllColFlags        = wideSkipAllNull | wideSkipHasNull | wideSkipHasMinMax | wideSkipHasVTT1 | wideSkipMaxTruncated
 )
 
-// ColumnarWideLeafBuilder owns reusable scratch buffers for encoding wide
-// "VCSB" primary leaves and their inline WSK1/VTT1 skip metadata.
+// ColumnarWideLeafBuilder owns scratch for one writer. Neither the sealed
+// page nor the skip trailer borrows the builder after the call returns.
 type ColumnarWideLeafBuilder struct {
-	payload    []byte
-	keyBlock   []byte
-	skipMeta   []byte
-	vttScratch smartskip.VSK1TokenScratch
-	tokSet     vsk1HashSet
-	triSet     vsk1HashSet
-	rawHashes  []uint64
-	valSeen    []uint32
+	payload []byte
+	skip    columnbatch.WideSkipBuilder
 }
 
-// Reset clears scratch lengths while retaining capacities for warm reuse.
+// Reset clears the builder for reuse after all in-flight calls finish.
 func (b *ColumnarWideLeafBuilder) Reset() {
-	if b == nil {
-		return
+	if b != nil {
+		b.payload = b.payload[:0]
+		b.skip.Reset()
 	}
-	b.payload = b.payload[:0]
-	b.keyBlock = b.keyBlock[:0]
-	b.skipMeta = b.skipMeta[:0]
-	b.vttScratch.Reset()
-	b.tokSet.uniq = b.tokSet.uniq[:0]
-	b.triSet.uniq = b.triSet.uniq[:0]
-	b.rawHashes = b.rawHashes[:0]
 }
 
 // EncodeColumnarKeyBlockInto encodes strictly sorted primary keys into the
 // canonical restart-anchor front-coded keyBlock format.
 func EncodeColumnarKeyBlockInto(dst []byte, keys [][]byte) ([]byte, error) {
-	if err := validateStrictSortedKeys(keys, ColumnarWideLeafMaxRows, "wide"); err != nil {
+	if err := validateStrictSortedKeys(keys, ColumnarWideLeafMaxRows); err != nil {
 		return dst, err
 	}
-	return encodeColumnarKeyBlock(dst, keys), nil
+	return columnbatch.EncodeKeyBlock(dst, keys), nil
 }
 
 func initColumnarWidePayload(
 	builder *ColumnarWideLeafBuilder,
-	flags uint8,
+	flags uint16,
 	colCount, rowCount int,
 	keySecLen, stripeSecLen, skipLen int,
 ) ([]byte, bool) {
@@ -113,8 +75,7 @@ func initColumnarWidePayload(
 		p = make([]byte, n)
 	}
 	copy(p[0:4], columnarPrimaryMagic)
-	p[4] = ColumnarPrimaryLeafVersion
-	p[5] = flags
+	binary.LittleEndian.PutUint16(p[4:6], flags)
 	binary.LittleEndian.PutUint16(p[6:8], uint16(colCount))
 	binary.LittleEndian.PutUint32(p[8:12], uint32(rowCount))
 	binary.LittleEndian.PutUint32(p[12:16], uint32(keySecLen))
@@ -123,26 +84,48 @@ func initColumnarWidePayload(
 	return p, true
 }
 
-// BuildColumnarWideLeafInline seals a wide "VCSB" leaf 100% inline (zero
+// WideKeys describes the inline key section. Ordinal stores a single big-endian
+// base. Otherwise Data holds a restart block, or is empty for external keys.
+type WideKeys struct {
+	Data    []byte
+	Ordinal bool
+}
+
+func (k WideKeys) flags(rows int) (uint16, error) {
+	if !k.Ordinal {
+		return columnarFlagWideSkip, nil
+	}
+	if rows <= 0 || len(k.Data) != 8 || binary.BigEndian.Uint64(k.Data) > ^uint64(0)-uint64(rows-1) {
+		return 0, ErrInvalidWrite
+	}
+	return columnarFlagWideSkip | columnbatch.LeafFlagOrdinalKeys, nil
+}
+
+// BuildColumnarWideLeafInline seals a wide "VCLF" leaf 100% inline (zero
 // overflow pages) if header + keyBlock + stripeData + skipMeta fits in
 // CommonPrimaryLeafMaxExtentBytes (64 KiB). Returns (nil, false, nil) if it
 // exceeds 64 KiB so the caller can spill via BuildColumnarWideLeafExternal.
 func BuildColumnarWideLeafInline(
 	dst []byte,
 	header CommonPrimaryLeafHeader,
-	keyBlock []byte,
+	keys WideKeys,
 	stripeData []byte,
 	skipMeta []byte,
 	rowCount, colCount int,
 	builder *ColumnarWideLeafBuilder,
 ) ([]byte, bool, error) {
 	if rowCount < 0 || rowCount > ColumnarWideLeafMaxRows || colCount <= 0 || colCount > columnbatch.MaxBatchCols {
-		return nil, false, fmt.Errorf("%w: wide inline counts", ErrInvalidWrite)
+		return nil, false, ErrInvalidWrite
 	}
 	if len(stripeData) > ColumnarWideMaxStripeBytes {
-		return nil, false, fmt.Errorf("%w: wide stripe exceeds 4 MiB", ErrInvalidWrite)
+		return nil, false, ErrInvalidWrite
 	}
-	p, ok := initColumnarWidePayload(builder, columnarFlagWideSkip, colCount, rowCount, len(keyBlock), len(stripeData), len(skipMeta))
+	flags, err := keys.flags(rowCount)
+	if err != nil {
+		return nil, false, err
+	}
+	keyBlock := keys.Data
+	p, ok := initColumnarWidePayload(builder, flags, colCount, rowCount, len(keyBlock), len(stripeData), len(skipMeta))
 	if !ok {
 		return nil, false, nil
 	}
@@ -159,14 +142,14 @@ func BuildColumnarWideLeafInline(
 	return page, true, nil
 }
 
-// BuildColumnarWideLeafExternal seals a <= 64 KiB wide "VCSB" PagePrimaryLeaf
+// BuildColumnarWideLeafExternal seals a <= 64 KiB wide "VCLF" PagePrimaryLeaf
 // whose stripe payload (and optionally keyBlock) resides in chained <= 64 KiB
 // PageOverflow extents inside the same durable table file.
 func BuildColumnarWideLeafExternal(
 	dst []byte,
 	header CommonPrimaryLeafHeader,
 	rowCount, colCount int,
-	inlineKeyBlock []byte,
+	keys WideKeys,
 	keysOverflow bool,
 	firstKey, lastKey []byte,
 	keyOverflowHead PageRef,
@@ -179,16 +162,20 @@ func BuildColumnarWideLeafExternal(
 	builder *ColumnarWideLeafBuilder,
 ) ([]byte, error) {
 	if rowCount < 0 || rowCount > ColumnarWideLeafMaxRows || colCount <= 0 || colCount > columnbatch.MaxBatchCols {
-		return nil, fmt.Errorf("%w: wide external counts", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
-	flags := columnarFlagWideSkip
+	flags, err := keys.flags(rowCount)
+	if err != nil || keysOverflow && keys.Ordinal {
+		return nil, ErrInvalidWrite
+	}
+	inlineKeyBlock := keys.Data
 	var keySectionLen int
 	if keysOverflow {
 		if keyOverflowHead == (PageRef{}) || keyOverflowHead.Kind != PageOverflow ||
 			len(firstKey) == 0 || len(firstKey) > CommonPrimaryLeafMaxKeyBytes ||
 			len(lastKey) == 0 || len(lastKey) > CommonPrimaryLeafMaxKeyBytes ||
 			bytes.Compare(firstKey, lastKey) > 0 || keyBlockTotal == 0 {
-			return nil, fmt.Errorf("%w: wide external key overflow metadata", ErrInvalidWrite)
+			return nil, ErrInvalidWrite
 		}
 		flags |= columnarFlagKeysOverflow
 		keySectionLen = columnarWideOverflowRefBytes + 2 + len(firstKey) + 2 + len(lastKey)
@@ -199,13 +186,13 @@ func BuildColumnarWideLeafExternal(
 	if stripeOverflow {
 		if stripeOverflowHead == (PageRef{}) || stripeOverflowHead.Kind != PageOverflow ||
 			stripeTotal == 0 || stripeTotal > ColumnarWideMaxStripeBytes {
-			return nil, fmt.Errorf("%w: wide external stripe overflow metadata", ErrInvalidWrite)
+			return nil, ErrInvalidWrite
 		}
 		flags |= columnarFlagStripeOverflow
 		stripeSectionLen = columnarWideOverflowRefBytes
 	} else {
 		if len(inlineStripe) > ColumnarWideMaxStripeBytes {
-			return nil, fmt.Errorf("%w: wide stripe exceeds 4 MiB", ErrInvalidWrite)
+			return nil, ErrInvalidWrite
 		}
 		stripeSectionLen = len(inlineStripe)
 	}
@@ -254,8 +241,8 @@ func openColumnarWideLeafPayload(
 	corrupt := func(what string) (ColumnarPrimaryLeafView, error) {
 		return ColumnarPrimaryLeafView{}, fmt.Errorf("%w: wide columnar leaf %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
-	flags := payload[5]
-	if flags&^columnarFlagKnown != 0 || flags&columnarFlagWideSkip == 0 {
+	flags := binary.LittleEndian.Uint16(payload[4:6])
+	if flags == 0 || !columnbatch.ValidLeafFlags(flags) {
 		return corrupt("flags")
 	}
 	colCount := int(binary.LittleEndian.Uint16(payload[6:8]))
@@ -325,7 +312,11 @@ func openColumnarWideLeafPayload(
 		view.extLastKey = lk
 	} else {
 		view.keyBlock = keySec
-		if msg := validateInlineKeyBlockHeader(keySec, rows, fullValidate); msg != "" {
+		if flags&columnbatch.LeafFlagOrdinalKeys != 0 {
+			if _, err := (WideKeys{Data: keySec, Ordinal: true}).flags(rows); err != nil {
+				return corrupt("ordinal key run")
+			}
+		} else if msg := validateInlineKeyBlockHeader(keySec, rows, fullValidate); msg != "" {
 			return corrupt(msg)
 		}
 	}
@@ -361,20 +352,20 @@ func openColumnarWideLeafPayload(
 		if _, err := OpenWideBlockSkipView(skipSec, colCount); err != nil {
 			return ColumnarPrimaryLeafView{}, err
 		}
-	} else if len(skipSec) < columnarWideSkipHeaderBytes || string(skipSec[0:4]) != ColumnarWideSkipMagic {
+	} else if len(skipSec) < columnbatch.WideSkipHeaderBytes || string(skipSec[0:4]) != ColumnarWideSkipMagic {
 		return corrupt("skip magic")
 	}
 	return view, nil
 }
 
 // ColumnarWideLeafView is a zero-copy immutable view over a validated wide
-// "VCSB" leaf (either inline or backed by chained <= 64 KiB PageOverflow extents).
+// "VCLF" leaf (either inline or backed by chained <= 64 KiB PageOverflow extents).
 type ColumnarWideLeafView struct {
 	ColumnarPrimaryLeafView
-	skip WideBlockSkipView
+	skip columnbatch.WideSkipView
 }
 
-// OpenColumnarWideLeafView validates and opens a wide (or legacy v1) "VCSB"
+// OpenColumnarWideLeafView validates and opens a wide (or standard) "VCLF"
 // primary leaf from raw page bytes with zero heap allocations.
 func OpenColumnarWideLeafView(
 	src []byte,
@@ -392,7 +383,7 @@ func OpenColumnarWideLeafView(
 }
 
 // AdmittedCachedColumnarWideLeaf opens an already PageCache-admitted wide
-// (or legacy v1) "VCSB" leaf with zero heap allocations.
+// (or standard) "VCLF" leaf with zero heap allocations.
 func AdmittedCachedColumnarWideLeaf(
 	pageHeader PageHeader,
 	payload []byte,
@@ -413,15 +404,11 @@ func AdmittedCachedColumnarWideLeaf(
 func wideViewFromLeaf(v ColumnarPrimaryLeafView) (ColumnarWideLeafView, error) {
 	wv := ColumnarWideLeafView{ColumnarPrimaryLeafView: v}
 	if v.flags&columnarFlagWideSkip != 0 {
-		// Reconstruct zero-copy view without re-hashing CRC when trusted.
-		if len(v.skipSection) < columnarWideSkipHeaderBytes || string(v.skipSection[0:4]) != ColumnarWideSkipMagic {
+		var ok bool
+		wv.skip, ok = columnbatch.AdmittedWideSkipView(v.skipSection, v.cols)
+		if !ok {
 			return ColumnarWideLeafView{}, ErrCommonPrimaryLeafCorrupt
 		}
-		colCount := int(binary.LittleEndian.Uint16(v.skipSection[6:8]))
-		if colCount != v.cols {
-			return ColumnarWideLeafView{}, ErrCommonPrimaryLeafCorrupt
-		}
-		wv.skip = WideBlockSkipView{raw: v.skipSection, colCount: colCount}
 	}
 	return wv, nil
 }
@@ -435,8 +422,8 @@ func (w ColumnarWideLeafView) Rows() int { return w.rows }
 // Cols returns the number of columns in the block.
 func (w ColumnarWideLeafView) Cols() int { return w.cols }
 
-// SkipMeta returns the zero-copy WideBlockSkipView (Valid() == false for legacy v1 leaves).
-func (w ColumnarWideLeafView) SkipMeta() WideBlockSkipView { return w.skip }
+// SkipMeta returns a borrowed, immutable skip view (Valid() == false for standard leaves).
+func (w ColumnarWideLeafView) SkipMeta() columnbatch.WideSkipView { return w.skip }
 
 // LastKey returns the block's maximum primary key (appended to dst when inline).
 func (w ColumnarWideLeafView) LastKey(dst []byte) ([]byte, bool) {

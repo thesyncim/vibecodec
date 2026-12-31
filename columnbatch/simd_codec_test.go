@@ -330,19 +330,17 @@ func TestAdaptiveCodecsRoundTripAndCompression(t *testing.T) {
 	}
 
 	// Inspect stripe column headers to verify each adaptive codec triggered.
-	pos := stripeHeaderSize
-	numCols := int(binary.LittleEndian.Uint16(encoded[6:8]))
+
+	numCols := int(binary.LittleEndian.Uint32(encoded[4:8]))
 	wantEncs := []Encoding{EncDict, EncDict, EncDict, EncALP, EncRLE, EncRLE, EncRLE}
 	if numCols != len(wantEncs) {
 		t.Fatalf("numCols = %d, want %d", numCols, len(wantEncs))
 	}
 	for i, want := range wantEncs {
-		nameLen := int(binary.LittleEndian.Uint16(encoded[pos : pos+2]))
-		name := string(encoded[pos+2 : pos+2+nameLen])
-		pos += 2 + nameLen
-		enc := Encoding(encoded[pos+1])
-		payloadLen := int(binary.LittleEndian.Uint32(encoded[pos+4 : pos+8]))
-		pos += 8 + payloadLen
+		sp := stripeSpan(encoded, i)
+		name := string(encoded[sp.nameStart:sp.nameEnd])
+		enc := sp.enc
+		payloadLen := sp.payloadEnd - sp.payloadStart
 		if enc != want {
 			t.Fatalf("col %d (%s) encoding = %v, want %v (payloadLen=%d)", i, name, enc, want, payloadLen)
 		}
@@ -396,20 +394,7 @@ func TestAdaptiveCodecsRoundTripAndCompression(t *testing.T) {
 
 func craftSingleColStripe(t *testing.T, typ ColType, rows int, enc Encoding, payload []byte) []byte {
 	t.Helper()
-	var buf []byte
-	buf = append(buf, StripeMagic[:]...)
-	buf = append(buf, StripeVersion, 0) // version, flags
-	buf = binary.LittleEndian.AppendUint16(buf, 1)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(rows))
-	buf = binary.LittleEndian.AppendUint32(buf, 0) // CRC placeholder
-	// Col header: nameLen=1, "c", type, enc, flags=colFlagAllValid, scale=0, payloadLen
-	buf = binary.LittleEndian.AppendUint16(buf, 1)
-	buf = append(buf, 'c', uint8(typ), uint8(enc), colFlagAllValid, 0)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(payload)))
-	buf = append(buf, payload...)
-	crc := computeStripeCRC(buf)
-	binary.LittleEndian.PutUint32(buf[12:16], crc)
-	return buf
+	return buildBenchStripe(typ, rows, enc, payload)
 }
 
 func TestCorruptNewCodecsFailClosed(t *testing.T) {

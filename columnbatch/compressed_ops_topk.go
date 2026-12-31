@@ -249,13 +249,13 @@ func (vs *VerifiedStripe) TopKEncodedInt64Into(
 	dst []uint32,
 	sc *CompressedOpScratch,
 ) (winners []uint32, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst[:0], 0, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
 		return dst[:0], 0, false, nil
 	}
@@ -717,13 +717,13 @@ func (vs *VerifiedStripe) TopKEncodedFloat64Into(
 	dst []uint32,
 	sc *CompressedOpScratch,
 ) (winners []uint32, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst[:0], 0, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeFloat64 {
 		return dst[:0], 0, false, nil
 	}
@@ -1022,13 +1022,13 @@ func (vs *VerifiedStripe) TopKEncodedDictBytesInto(
 	dst []uint32,
 	sc *CompressedOpScratch,
 ) (winners []uint32, dictEvaluated uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst[:0], 0, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeBytes {
 		return dst[:0], 0, false, nil
 	}
