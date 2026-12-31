@@ -44,37 +44,8 @@ type i128 struct {
 	lo uint64
 }
 
-func i128FromI64(v int64) i128 {
-	return i128{hi: v >> 63, lo: uint64(v)}
-}
-
 func i128FromU128(u u128) i128 {
 	return i128{hi: int64(u.hi), lo: u.lo}
-}
-
-func i128MulI64U64(a int64, b uint64) i128 {
-	if a >= 0 {
-		hi, lo := bits.Mul64(uint64(a), b)
-		return i128{hi: int64(hi), lo: lo}
-	}
-	hi, lo := bits.Mul64(uint64(-a), b)
-	// Negate (hi, lo) in two's complement.
-	nlo := -lo
-	nhi := ^hi
-	if lo == 0 {
-		nhi++
-	}
-	return i128{hi: int64(nhi), lo: nlo}
-}
-
-func (a i128) addU128(b u128) i128 {
-	lo, c := bits.Add64(a.lo, b.lo, 0)
-	return i128{hi: a.hi + int64(b.hi+c), lo: lo}
-}
-
-func (a i128) addI128(b i128) i128 {
-	lo, c := bits.Add64(a.lo, b.lo, 0)
-	return i128{hi: a.hi + b.hi + int64(c), lo: lo}
 }
 
 func (a i128) subShiftedU64(b uint64, shift uint) i128 {
