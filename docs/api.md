@@ -240,24 +240,15 @@ Import path: `github.com/thesyncim/vibecodec/swar`
 
 Import path: `github.com/thesyncim/vibecodec/codec`
 
-- Magics: `ALPMagic` (`AFM1`), `XCR1Magic` (`XCR1`), `FormulaMagic` (`FRL1`), `HexPackMagic` (`HXP1`), `ShredMagic` (`GSH1`), `TreeMagic` (`CTR1`), `UnifiedTableMagic` (`UCT1`)
-- Errors: `ErrALPCorrupt`, `ErrCondCorrupt`, `ErrXCR1Corrupt`, `ErrFormulaCorrupt`, `ErrShredCorrupt`, `ErrUnifiedTableCorrupt`, `ErrHexPackCorrupt`, `ErrTreeCorrupt`
+- Magics: `ALPMagic` (`AFM1`), `XCR1Magic` (`XCR1`), `HexPackMagic` (`HXP1`), `ShredMagic` (`GSH1`), `TreeMagic` (`CTR1`), `UnifiedTableMagic` (`UCT1`)
+- Errors: `ErrALPCorrupt`, `ErrCondCorrupt`, `ErrXCR1Corrupt`, `ErrShredCorrupt`, `ErrUnifiedTableCorrupt`, `ErrHexPackCorrupt`, `ErrTreeCorrupt`
 - `AFM1`: `ALPMode`, `ALPFrame`, `ALPDecodeScratch`, `MarshalALPInto`, `OpenALPFrame`
 - Conditional MDL: `CondColumn`, `CondEdge`, `CondLearnOptions`, `CondModel`, `CondPatch`, `LearnCondModel`, `OpenCondModel`, `OpenCondColumn`, `SelectOptimalBitWidth`
 - `XCR1`: `XCR1Kind`, `XCR1Mode`, `XCR1Column`, `XCR1ColumnMeta`, `XCR1Decoded`, `XCR1Scratch`, `ParseXCR1Header`, `EncodeXCR1Into`, `DecodeXCR1Into`, `DecodeXCR1RowAt`
-- `FRL1`: `FormulaColKind`, `FormulaColMeta`, `FormulaColumn`, `FormulaFrame`, `FormulaOp`, `FormulaScratch`, `EncodeFormulaInto`, `OpenFormulaFrame`
 - `HXP1`: `HexPackFrame`, `TryEncodeHexPackInto`, `OpenHexPack`
 - `GSH1`: `ShredEncodeScratch`, `ShredFrame`, `MarshalShredInto`, `MarshalShredWithScratchInto`, `OpenShredFrame`
 - `CTR1`: `TreeColKind`, `TreeColStats`, `TreeColumn`, `TreeDecodeScratch`, `TreeEncodeScratch`, `TreeFrame`, `TreeStats`, `TreeStrategy`, `EncodeTreeInto`, `EncodeTreeWithScratchInto`, `OpenTree`
 - `UCT1`: `UnifiedBackend`, `UnifiedColKind`, `UnifiedColumn`, `UnifiedDecoded`, `UnifiedTableScratch`, `UnifiedTableStats`, `EncodeUnifiedTableInto`, `DecodeUnifiedTableInto`
-
----
-
-## Package `paxblock`
-
-Import path: `github.com/thesyncim/vibecodec/paxblock`
-
-- Hybrid hot/sealed columnar PAX block engine with `BinaryFuse8` PK filters (`github.com/thesyncim/vibedb-corpus/index`), `UCT1`/`CTR1`/`XCR1` sealing, CRC-32C snapshot framing, and reusable zero-alloc query scratch.
 
 ---
 
@@ -298,15 +289,6 @@ Import path: `github.com/thesyncim/vibecodec/vli1`
 
 - Types: `Model`
 - Functions: `ParseASCIIDecimal`, `ParseASCIIDecimal8SWAR`, `SearchFloor`
-
----
-
-## Package `vli2`
-
-Import path: `github.com/thesyncim/vibecodec/vli2`
-
-- Types: `VLI2View`
-- Functions: `OpenVLI2View`, `OpenVLI2ViewInto`, `BuildVLI2Uint64Into`, `BuildVLI2Int64Into`
 
 ---
 
