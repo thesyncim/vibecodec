@@ -54,16 +54,16 @@ func ColumnarPrimaryLeafExtentClass(payloadLen int) int {
 	return compactPrimaryStripeExtentClass(PageHeaderSize + payloadLen + PageTrailerSize)
 }
 
-func validateStrictSortedKeys(keys [][]byte, maxRows int, label string) error {
+func validateStrictSortedKeys(keys [][]byte, maxRows int) error {
 	if len(keys) > maxRows {
-		return fmt.Errorf("%w: %s key count %d exceeds %d", ErrInvalidWrite, label, len(keys), maxRows)
+		return ErrInvalidWrite
 	}
 	for i := range keys {
 		if len(keys[i]) == 0 || len(keys[i]) > CommonPrimaryLeafMaxKeyBytes {
-			return fmt.Errorf("%w: %s key length", ErrInvalidWrite, label)
+			return ErrInvalidWrite
 		}
 		if i > 0 && bytes.Compare(keys[i-1], keys[i]) >= 0 {
-			return fmt.Errorf("%w: %s keys not strictly sorted", ErrInvalidWrite, label)
+			return ErrInvalidWrite
 		}
 	}
 	return nil
@@ -78,16 +78,16 @@ func BuildColumnarPrimaryLeafPayload(
 	builder *ColumnarPrimaryLeafBuilder,
 ) ([]byte, error) {
 	if builder == nil || batch == nil {
-		return nil, fmt.Errorf("%w: columnar leaf input", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	rows := batch.Rows
 	if rows < 0 || rows > ColumnarPrimaryLeafMaxRows || len(keys) != rows {
-		return nil, fmt.Errorf("%w: columnar leaf row count mismatch", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	if len(batch.Cols) > columnbatch.MaxBatchCols {
-		return nil, fmt.Errorf("%w: columnar leaf col count", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
-	if err := validateStrictSortedKeys(keys, ColumnarPrimaryLeafMaxRows, "columnar leaf"); err != nil {
+	if err := validateStrictSortedKeys(keys, ColumnarPrimaryLeafMaxRows); err != nil {
 		return nil, err
 	}
 
@@ -139,7 +139,7 @@ func EncodeBestColumnarPrimaryLeaf(
 	builder *ColumnarPrimaryLeafBuilder,
 ) ([]byte, error) {
 	if builder == nil {
-		return nil, fmt.Errorf("%w: columnar leaf builder", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	builder.size = 0
 	payloadBytes, err := BuildColumnarPrimaryLeafPayload(keys, batch, builder)
@@ -156,7 +156,7 @@ func sealColumnarPayload(dst []byte, header CommonPrimaryLeafHeader, payloadByte
 		return nil, ErrCommonPrimaryLeafFull
 	}
 	if extent > len(dst) {
-		return nil, fmt.Errorf("%w: columnar leaf destination buffer too small", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	header.PageSize = uint32(extent)
 	return encodeColumnarPrimaryLeafPayload(dst[:extent], header, payloadBytes)
@@ -173,7 +173,7 @@ func encodeColumnarPrimaryLeafPayload(
 		extent < int(physicalPageQuantum) || extent%int(physicalPageQuantum) != 0 ||
 		extent > int(MaxPhysicalPageSize) || len(dst) < extent ||
 		len(payloadBytes) > extent-PageHeaderSize-PageTrailerSize {
-		return nil, fmt.Errorf("%w: columnar leaf page", ErrInvalidWrite)
+		return nil, ErrInvalidWrite
 	}
 	payload, err := InitPage(dst, PageHeader{
 		StoreID:       header.StoreID,

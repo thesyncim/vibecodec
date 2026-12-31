@@ -259,32 +259,21 @@ func AggregateEncodedTimeBucketDict(
 	}
 	dst.reset()
 
-	// Resolve all required columns with one header and CRC pass.
-	firstAgg := 1
-	if groupCol >= 0 {
-		firstAgg++
-	}
-	count := firstAgg + len(aggSpecs)
-	var idxs [16]int
-	var infos [16]stripeColInfo
-	indices := growScratch(idxs[:], count)
-	cols := growScratch(infos[:], count)
-	indices[0] = tsCol
-	if groupCol >= 0 {
-		indices[1] = groupCol
-	}
-	for i, spec := range aggSpecs {
-		idx := spec.Col
-		if spec.Op == TimeBucketAggCountStar {
-			idx = tsCol
-		}
-		indices[firstAgg+i] = idx
-	}
-	if err := locateStripeColsMulti(stripe, indices, cols); err != nil {
+	// Validate the stripe once. Only the aggregate columns need to survive
+	// setup, and their descriptors already live in the result scratch.
+	var vs VerifiedStripe
+	if err := OpenVerifiedStripe(stripe, &vs); err != nil {
 		return false, err
 	}
-
-	tci := &cols[0]
+	if tsCol < 0 || tsCol >= vs.cols || groupCol >= vs.cols {
+		return false, ErrBoundsExceeded
+	}
+	for _, spec := range aggSpecs {
+		if spec.Op != TimeBucketAggCountStar && (spec.Col < 0 || spec.Col >= vs.cols) {
+			return false, ErrBoundsExceeded
+		}
+	}
+	tci := vs.column(tsCol)
 	if tci.colType != TypeInt64 {
 		return false, nil
 	}
@@ -304,15 +293,16 @@ func AggregateEncodedTimeBucketDict(
 		return false, nil
 	}
 
-	scan := bucketScan{dst: dst, ts: tci, specs: aggSpecs, width: bucketWidth, multiply: multiplyBack}
+	scan := bucketScan{dst: dst, ts: &tci, specs: aggSpecs, width: bucketWidth, multiply: multiplyBack}
 	if groupCol >= 0 {
-		scan.group = &cols[1]
+		group := vs.column(groupCol)
+		scan.group = &group
 		if ok, err := scan.prepareGroup(sc); !ok || err != nil {
 			return false, err
 		}
 	}
 	defer dst.releaseInputs()
-	if ok, err := scan.prepareValues(cols[firstAgg:], sc); !ok || err != nil {
+	if ok, err := scan.prepareValues(&vs, sc); !ok || err != nil {
 		return false, err
 	}
 	if ok, err := scan.accumulate(sel, sc); !ok || err != nil {

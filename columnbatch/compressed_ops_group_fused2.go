@@ -49,14 +49,14 @@ func (vs *VerifiedStripe) FusedEncodedDict2ColGroupAggInt64(
 	err error,
 ) {
 	touched = dstTouched[:0]
-	if groupCol0 < 0 || groupCol0 >= len(vs.cols) || groupCol1 < 0 || groupCol1 >= len(vs.cols) || valCol >= len(vs.cols) {
+	if groupCol0 < 0 || groupCol0 >= vs.cols || groupCol1 < 0 || groupCol1 >= vs.cols || valCol >= vs.cols {
 		return dstSlots[:0], touched, gView0, gView1, false, false, 0, 0, 0, 0, false, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	gci0 := &vs.cols[groupCol0]
-	gci1 := &vs.cols[groupCol1]
+	gci0 := vs.column(groupCol0)
+	gci1 := vs.column(groupCol1)
 	if gci0.rows != gci1.rows {
 		return dstSlots[:0], touched, gView0, gView1, false, false, 0, 0, 0, 0, false, false, ErrInvalidBatch
 	}
@@ -68,11 +68,11 @@ func (vs *VerifiedStripe) FusedEncodedDict2ColGroupAggInt64(
 	var gdv0, gdv1 dictLikeView
 	var numSlots0, numSlots1 int
 
-	gView0, gdv0, numSlots0, hasNull0, nullSlot0, ok, err = initFusedGroupCol(gci0, &gCur0, &sc.dictOffs)
+	gView0, gdv0, numSlots0, hasNull0, nullSlot0, ok, err = initFusedGroupCol(&gci0, &gCur0, &sc.dictOffs)
 	if err != nil || !ok {
 		return dstSlots[:0], touched, gView0, gView1, false, false, 0, 0, 0, 0, false, false, err
 	}
-	gView1, gdv1, numSlots1, hasNull1, nullSlot1, ok, err = initFusedGroupCol(gci1, &gCur1, &sc.dictOffsB)
+	gView1, gdv1, numSlots1, hasNull1, nullSlot1, ok, err = initFusedGroupCol(&gci1, &gCur1, &sc.dictOffsB)
 	if err != nil || !ok {
 		return dstSlots[:0], touched, gView0, gView1, false, false, 0, 0, 0, 0, false, false, err
 	}
@@ -86,9 +86,9 @@ func (vs *VerifiedStripe) FusedEncodedDict2ColGroupAggInt64(
 	stride1 = uint32(numSlots1)
 
 	hasValCol := valCol >= 0 && (wantSum || wantMinMax || wantValCount)
-	var vci *stripeColInfo
+	var vci stripeColInfo
 	if hasValCol {
-		vci = &vs.cols[valCol]
+		vci = vs.column(valCol)
 		if vci.colType != TypeInt64 && vci.colType != TypeDecimal {
 			return dstSlots[:0], touched, gView0, gView1, false, false, 0, 0, 0, 0, false, false, nil
 		}

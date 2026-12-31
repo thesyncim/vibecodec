@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -102,12 +101,12 @@ func hashBytesFNV64(b []byte) uint64 {
 }
 
 // WideSkipBuilder owns reusable scratch buffers for building WSK1 skip
-// metadata and embedded VTT1 Binary-Fuse3 token/trigram filters.
+// metadata and embedded VTT1 Binary-Fuse3 token/trigram filters. Only one
+// caller may use a builder at a time. A call retains no input or dst views.
 type WideSkipBuilder struct {
 	vttScratch smartskip.VSK1TokenScratch
 	tokSet     vsk1HashSet
 	triSet     vsk1HashSet
-	rawHashes  []uint64
 	valSeen    []uint32
 }
 
@@ -115,8 +114,41 @@ type WideSkipBuilder struct {
 func (b *WideSkipBuilder) Reset() {
 	b.tokSet.uniq = b.tokSet.uniq[:0]
 	b.triSet.uniq = b.triSet.uniq[:0]
-	b.rawHashes = b.rawHashes[:0]
+	b.vttScratch.Reset()
 	b.valSeen = b.valSeen[:0]
+}
+
+// Bound temporary hash storage even for multi-megabyte cells. End a
+// token window after the final ASCII token crossing its right boundary.
+// Trigram windows overlap by two bytes so every trigram occurs once.
+func (b *WideSkipBuilder) addTextHashes(value []byte, limit int) bool {
+	var hashes [1024]uint64
+	for s := value; len(s) > 0; {
+		n := min(len(s), len(hashes))
+		for n < len(s) {
+			c := toLowerASCII(s[n])
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+				break
+			}
+			n++
+		}
+		for _, h := range smartskip.AppendValueTokenHashes(hashes[:0], s[:n]) {
+			if b.tokSet.add(h) && len(b.tokSet.uniq)+len(b.triSet.uniq) > limit {
+				return false
+			}
+		}
+		s = s[n:]
+	}
+	for len(value) >= 3 {
+		n := min(len(value)-2, len(hashes))
+		for _, h := range smartskip.AppendValueTrigramHashes(hashes[:0], value[:n+2]) {
+			if b.triSet.add(h) && len(b.tokSet.uniq)+len(b.triSet.uniq) > limit {
+				return false
+			}
+		}
+		value = value[n:]
+	}
+	return true
 }
 
 func (b *WideSkipBuilder) encodeColumnFilter(dst []byte, col *Column, rows, colVTTBudget int) ([]byte, bool) {
@@ -131,7 +163,6 @@ func (b *WideSkipBuilder) encodeColumnFilter(dst []byte, col *Column, rows, colV
 	minSlots := (maxSafeKeys + 1) * 2
 	b.tokSet.reset(minSlots)
 	b.triSet.reset(minSlots)
-	rawHashes := b.rawHashes[:0]
 
 	valSlots := 1024
 	for valSlots < rows*2 && valSlots < (1<<16) {
@@ -173,22 +204,10 @@ func (b *WideSkipBuilder) encodeColumnFilter(dst []byte, col *Column, rows, colV
 		if !hasFold && smartskip.TextHasFoldToASCII(s) {
 			hasFold = true
 		}
-		rawHashes = smartskip.AppendValueTokenHashes(rawHashes[:0], s)
-		for _, h := range rawHashes {
-			if b.tokSet.add(h) && len(b.tokSet.uniq)+len(b.triSet.uniq) > maxSafeKeys {
-				b.rawHashes = rawHashes[:0]
-				return dst, false
-			}
-		}
-		rawHashes = smartskip.AppendValueTrigramHashes(rawHashes[:0], s)
-		for _, h := range rawHashes {
-			if b.triSet.add(h) && len(b.tokSet.uniq)+len(b.triSet.uniq) > maxSafeKeys {
-				b.rawHashes = rawHashes[:0]
-				return dst, false
-			}
+		if !b.addTextHashes(s, maxSafeKeys) {
+			return dst, false
 		}
 	}
-	b.rawHashes = rawHashes[:0]
 
 	uniqTok := b.tokSet.uniq
 	uniqTri := b.triSet.uniq
@@ -264,14 +283,17 @@ func (b *WideSkipBuilder) appendColumnFilter(dst []byte, start int, wb *WideBatc
 
 // BuildMetaInto constructs a CRC32C-protected WSK1 skip trailer for wb,
 // embedding VTT1 Binary-Fuse3 token+trigram filters for every TypeBytes column
-// listed in skipTextCols.
+// listed in skipTextCols. The caller owns dst and its appended output.
+// A nil builder uses temporary filter scratch.
 func (b *WideSkipBuilder) BuildMetaInto(dst []byte, wb *WideBatch, skipTextCols []int) ([]byte, error) {
-	if wb == nil || wb.Rows < 0 || wb.Rows > MaxWideStripeRows || len(wb.Cols) > MaxBatchCols {
-		return dst, fmt.Errorf("%w: batch bounds", ErrWideSkipCorrupt)
+	if wb == nil || wb.Rows < 0 || wb.Rows > MaxWideStripeRows || len(wb.Cols) == 0 || len(wb.Cols) > MaxBatchCols {
+		return dst, ErrWideSkipCorrupt
 	}
 	numCols := len(wb.Cols)
-	if numCols == 0 {
-		return dst, fmt.Errorf("%w: requires at least one column", ErrWideSkipCorrupt)
+	for i := range wb.Cols {
+		if !wb.Cols[i].validShape(wb.Rows) {
+			return dst, ErrWideSkipCorrupt
+		}
 	}
 	var wantVTT [(MaxBatchCols + 63) / 64]uint64
 	for _, ci := range skipTextCols {
@@ -288,9 +310,6 @@ func (b *WideSkipBuilder) BuildMetaInto(dst []byte, wb *WideBatch, skipTextCols 
 		binary.LittleEndian.PutUint32(dst[start+WideSkipHeaderBytes+ci*4:], uint32(relOff))
 
 		col := &wb.Cols[ci]
-		if !col.Type.Valid() || col.Rows != wb.Rows {
-			return dst[:start], fmt.Errorf("%w: col %d invalid", ErrWideSkipCorrupt, ci)
-		}
 		var flags uint8
 		hasNull := false
 		if wb.Rows == 0 {
@@ -341,8 +360,13 @@ func (b *WideSkipBuilder) BuildMetaInto(dst []byte, wb *WideBatch, skipTextCols 
 				} else if first {
 					minV, maxV, first = v, v, false
 				} else {
-					minV = min(minV, v)
-					maxV = max(maxV, v)
+					// Preserve the sign of the first zero on equal bounds.
+					if v < minV {
+						minV = v
+					}
+					if v > maxV {
+						maxV = v
+					}
 				}
 			}
 			if first && !hasNaN {
@@ -387,7 +411,12 @@ func (b *WideSkipBuilder) BuildMetaInto(dst []byte, wb *WideBatch, skipTextCols 
 					hasNull = true
 					continue
 				}
-				v := col.Bytes(r)
+				ref := col.Refs[r]
+				if !col.containsRef(ref) {
+					return dst[:start], ErrWideSkipCorrupt
+				}
+				off, n := UnpackRef(ref)
+				v := col.Arena[off : off+n]
 				if first {
 					minB, maxB, first = v, v, false
 				} else {
@@ -502,68 +531,68 @@ type WideSkipView struct {
 	colCount int
 }
 
-// OpenWideSkipView strictly validates a WSK1 skip trailer.
+// AdmittedWideSkipView reopens a previously validated immutable WSK1 trailer
+// without repeating the checksum or descriptor walk. The returned view borrows
+// src until the owner releases the containing page. Use OpenWideSkipView on
+// untrusted bytes.
+func AdmittedWideSkipView(src []byte, expectCols int) (WideSkipView, bool) {
+	if expectCols <= 0 || expectCols > MaxBatchCols || len(src) < WideSkipHeaderBytes+expectCols*4 ||
+		string(src[:4]) != WideSkipMagic || src[4] != WideSkipVersion || src[5] != 0 ||
+		int(binary.LittleEndian.Uint16(src[6:8])) != expectCols {
+		return WideSkipView{}, false
+	}
+	return WideSkipView{raw: src[:len(src):len(src)], colCount: expectCols}, true
+}
+
+// OpenWideSkipView validates a WSK1 trailer. Keep src immutable for the
+// lifetime of the returned view and all slices borrowed from it.
 func OpenWideSkipView(src []byte, expectCols int) (WideSkipView, error) {
-	corrupt := func(what string) (WideSkipView, error) {
-		return WideSkipView{}, fmt.Errorf("%w: %s", ErrWideSkipCorrupt, what)
+	view, ok := AdmittedWideSkipView(src, expectCols)
+	if !ok || crc32.Checksum(src[WideSkipHeaderBytes:], wideSkipCRCTable) != binary.LittleEndian.Uint32(src[8:12]) {
+		return WideSkipView{}, ErrWideSkipCorrupt
 	}
-	if len(src) < WideSkipHeaderBytes {
-		return corrupt("short header")
-	}
-	if string(src[0:4]) != WideSkipMagic || src[4] != WideSkipVersion || src[5] != 0 {
-		return corrupt("header magic/version/flags")
-	}
-	colCount := int(binary.LittleEndian.Uint16(src[6:8]))
-	if colCount <= 0 || colCount > MaxBatchCols || colCount != expectCols {
-		return corrupt("col count")
-	}
-	if crc32.Checksum(src[WideSkipHeaderBytes:], wideSkipCRCTable) != binary.LittleEndian.Uint32(src[8:12]) {
-		return corrupt("crc mismatch")
-	}
+	colCount := view.colCount
 	tableEnd := WideSkipHeaderBytes + colCount*4
-	if tableEnd > len(src) {
-		return corrupt("offset table truncated")
-	}
 	prevOff := tableEnd
 	for ci := range colCount {
 		off := int(binary.LittleEndian.Uint32(src[WideSkipHeaderBytes+ci*4:]))
 		if off != prevOff || off >= len(src) {
-			return corrupt("column offset order")
+			return WideSkipView{}, ErrWideSkipCorrupt
 		}
 		end := len(src)
 		if ci+1 < colCount {
 			end = int(binary.LittleEndian.Uint32(src[WideSkipHeaderBytes+(ci+1)*4:]))
 		}
 		if end <= off || end > len(src) {
-			return corrupt("column slice bounds")
+			return WideSkipView{}, ErrWideSkipCorrupt
 		}
 		if err := validateWideColSkipEntry(src[off:end]); err != nil {
-			return corrupt(err.Error())
+			return WideSkipView{}, ErrWideSkipCorrupt
 		}
 		prevOff = end
 	}
 	if prevOff != len(src) {
-		return corrupt("trailing bytes")
+		return WideSkipView{}, ErrWideSkipCorrupt
 	}
-	return WideSkipView{raw: src, colCount: colCount}, nil
+	return view, nil
 }
 
 func validateWideColSkipEntry(entry []byte) error {
 	if len(entry) < 2 {
-		return errors.New("short col entry")
+		return ErrWideSkipCorrupt
 	}
 	colType := ColType(entry[0])
 	flags := entry[1]
 	if !colType.Valid() {
-		return errors.New("invalid col type")
+		return ErrWideSkipCorrupt
 	}
 	if flags&^WideSkipAllColFlags != 0 {
-		return errors.New("unknown col flags")
+		return ErrWideSkipCorrupt
 	}
 	pos := 2
 	if flags&WideSkipFlagAllNull != 0 {
 		if flags&(WideSkipFlagHasMinMax|WideSkipFlagHasVTT1|WideSkipFlagMaxTruncated) != 0 || pos != len(entry) {
-			return errors.New("all-null col has payload")
+			return ErrWideSkipCorrupt
 		}
 		return nil
 	}
@@ -571,73 +600,73 @@ func validateWideColSkipEntry(entry []byte) error {
 		switch colType {
 		case TypeInt64, TypeDecimal:
 			if pos+16 > len(entry) {
-				return errors.New("int64 minmax truncated")
+				return ErrWideSkipCorrupt
 			}
 			minV := int64(binary.LittleEndian.Uint64(entry[pos : pos+8]))
 			maxV := int64(binary.LittleEndian.Uint64(entry[pos+8 : pos+16]))
 			if minV > maxV {
-				return errors.New("int64 min > max")
+				return ErrWideSkipCorrupt
 			}
 			pos += 16
 		case TypeFloat64:
 			if pos+16 > len(entry) {
-				return errors.New("float64 minmax truncated")
+				return ErrWideSkipCorrupt
 			}
 			minV := math.Float64frombits(binary.LittleEndian.Uint64(entry[pos : pos+8]))
 			maxV := math.Float64frombits(binary.LittleEndian.Uint64(entry[pos+8 : pos+16]))
 			if math.IsNaN(minV) || math.IsNaN(maxV) || minV > maxV {
-				return errors.New("float64 min/max invalid")
+				return ErrWideSkipCorrupt
 			}
 			pos += 16
 		case TypeBool:
 			if pos+2 > len(entry) {
-				return errors.New("bool minmax truncated")
+				return ErrWideSkipCorrupt
 			}
 			if entry[pos] > 1 || entry[pos+1] > 1 || entry[pos] > entry[pos+1] {
-				return errors.New("bool min/max invalid")
+				return ErrWideSkipCorrupt
 			}
 			pos += 2
 		case TypeBytes:
 			if pos+2 > len(entry) {
-				return errors.New("bytes min len truncated")
+				return ErrWideSkipCorrupt
 			}
 			minLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
 			pos += 2
 			if minLen > WideSkipMaxBoundBytes || pos+minLen+2 > len(entry) {
-				return errors.New("bytes min bounds")
+				return ErrWideSkipCorrupt
 			}
 			minB := entry[pos : pos+minLen]
 			pos += minLen
 			maxLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
 			pos += 2
 			if maxLen > WideSkipMaxBoundBytes || pos+maxLen > len(entry) {
-				return errors.New("bytes max bounds")
+				return ErrWideSkipCorrupt
 			}
 			maxB := entry[pos : pos+maxLen]
 			pos += maxLen
 			if bytes.Compare(minB, maxB) > 0 {
-				return errors.New("bytes min > max")
+				return ErrWideSkipCorrupt
 			}
 		default:
-			return errors.New("minmax unsupported for col type")
+			return ErrWideSkipCorrupt
 		}
 	}
 	if flags&WideSkipFlagHasVTT1 != 0 {
 		if colType != TypeBytes || pos+4 > len(entry) {
-			return errors.New("vtt1 header bounds")
+			return ErrWideSkipCorrupt
 		}
 		vttLen := uint64(binary.LittleEndian.Uint32(entry[pos : pos+4]))
 		pos += 4
 		if vttLen == 0 || vttLen != uint64(len(entry)-pos) {
-			return errors.New("vtt1 length mismatch")
+			return ErrWideSkipCorrupt
 		}
 		if _, err := smartskip.DecodeTokenTrigramFilter(entry[pos : pos+int(vttLen)]); err != nil {
-			return fmt.Errorf("vtt1 corrupt: %w", err)
+			return ErrWideSkipCorrupt
 		}
 		pos += int(vttLen)
 	}
 	if pos != len(entry) {
-		return errors.New("trailing col entry bytes")
+		return ErrWideSkipCorrupt
 	}
 	return nil
 }
@@ -665,7 +694,7 @@ func (s WideSkipView) colSlice(col int) ([]byte, bool) {
 	if start < 0 || end < start || end > len(s.raw) || end-start < 2 {
 		return nil, false
 	}
-	return s.raw[start:end], true
+	return s.raw[start:end:end], true
 }
 
 // Int64Bounds returns the inline WSK1 min/max bounds and null flags for col.
@@ -770,14 +799,14 @@ func (s WideSkipView) BytesMinMax(col int) (minB, maxB []byte, maxTrunc, allNull
 	if pos+minLen+2 > len(e) {
 		return nil, nil, false, false, false
 	}
-	minB = e[pos : pos+minLen]
+	minB = e[pos : pos+minLen : pos+minLen]
 	pos += minLen
 	maxLen := int(binary.LittleEndian.Uint16(e[pos : pos+2]))
 	pos += 2
 	if pos+maxLen > len(e) {
 		return nil, nil, false, false, false
 	}
-	maxB = e[pos : pos+maxLen]
+	maxB = e[pos : pos+maxLen : pos+maxLen]
 	return minB, maxB, flags&WideSkipFlagMaxTruncated != 0, false, true
 }
 
@@ -841,7 +870,7 @@ func (s WideSkipView) vttView(col int) (smartskip.VSK1TokenTrigramView, bool, bo
 	}
 	vttLen := int(binary.LittleEndian.Uint32(e[pos : pos+4]))
 	pos += 4
-	if vttLen <= 0 || pos+vttLen > len(e) {
+	if vttLen <= 0 || vttLen != len(e)-pos {
 		return smartskip.VSK1TokenTrigramView{}, false, false
 	}
 	v, err := smartskip.DecodeTokenTrigramFilter(e[pos : pos+vttLen])

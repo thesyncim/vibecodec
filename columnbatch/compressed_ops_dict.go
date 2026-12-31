@@ -194,10 +194,11 @@ func (vs *VerifiedStripe) BuildEncodedDictCodeMap(
 	if dst == nil || vs == nil || probe == nil {
 		return false, ErrInvalidBatch
 	}
-	if buildCol < 0 || buildCol >= len(vs.cols) || probeCol < 0 || probeCol >= len(probe.cols) {
+	if buildCol < 0 || buildCol >= vs.cols || probeCol < 0 || probeCol >= probe.cols {
 		return false, ErrBoundsExceeded
 	}
-	return buildEncodedDictCodeMapCols(&vs.cols[buildCol], &probe.cols[probeCol], dst, sc)
+	build, other := vs.column(buildCol), probe.column(probeCol)
+	return buildEncodedDictCodeMapCols(&build, &other, dst, sc)
 }
 
 // BuildEncodedDictCodeMap matches |D_build| vs |D_probe| via CanonicalHash64
@@ -465,9 +466,7 @@ func (ci *stripeColInfo) filterDictRange(
 		if swarDst, handled, err := ci.swarFilterPacked(v.packed, ci.rows, v.bw, loU, hiU, uint32(v.dictCount-1), dst); handled {
 			return swarDst, true, err
 		}
-		codes := sc.ensureU32(ci.rows)
-		unpackUint32(codes, v.packed, v.bw)
-		dst, err = ci.filterCodesRangeU32(codes, ci.rows, v.dictCount, loU, hiU, dst)
+		dst, err = ci.filterPackedCodes(v.packed, v.bw, v.dictCount, loU, hiU, dst, sc)
 		return dst, true, err
 
 	default:

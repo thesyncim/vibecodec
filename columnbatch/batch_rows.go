@@ -199,6 +199,71 @@ type WideBatch struct {
 	Rows int
 }
 
+// Validate checks the vectors, null bitmap and live arena references before a
+// caller indexes, sorts or copies an externally constructed batch. It borrows
+// the batch only for this call. Keep the validated data unchanged while in use.
+func (w *WideBatch) Validate() error {
+	if w == nil || w.Rows < 0 || w.Rows > MaxWideStripeRows || len(w.Cols) == 0 || len(w.Cols) > MaxBatchCols {
+		return ErrInvalidBatch
+	}
+	for i := range w.Cols {
+		c := &w.Cols[i]
+		if !c.validShape(w.Rows) {
+			return ErrInvalidColumn
+		}
+		switch c.Type {
+		case TypeBytes:
+			for r, ref := range c.Refs[:w.Rows] {
+				if !c.IsNull(r) && !c.containsRef(ref) {
+					return ErrBoundsExceeded
+				}
+			}
+		case TypeDynamic:
+			for r, kind := range c.Kinds[:w.Rows] {
+				if c.IsNull(r) {
+					continue
+				}
+				switch DynamicKind(kind) {
+				case DynBool, DynInt64, DynFloat64:
+				case DynBytes, DynJSON:
+					if !c.containsRef(c.Words[r]) {
+						return ErrBoundsExceeded
+					}
+				default:
+					return ErrInvalidColumn
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Check the packed 40-bit offset and 24-bit length before converting to
+// machine-sized indices, including on 32-bit hosts.
+func (c *Column) containsRef(ref uint64) bool {
+	return ref>>refOffBits+(ref&refLenMask) <= uint64(len(c.Arena))
+}
+
+func (c *Column) validShape(rows int) bool {
+	if c.Rows != rows || len(c.Name) > stripeMaxColName || c.hasNulls && len(c.Nulls) < NullWords(rows) {
+		return false
+	}
+	switch c.Type {
+	case TypeInt64, TypeDecimal:
+		return len(c.I64) >= rows
+	case TypeFloat64:
+		return len(c.F64) >= rows
+	case TypeBool:
+		return len(c.Bools) >= NullWords(rows)
+	case TypeBytes:
+		return len(c.Refs) >= rows
+	case TypeDynamic:
+		return len(c.Kinds) >= rows && len(c.Words) >= rows
+	default:
+		return false
+	}
+}
+
 // Reset clears row counts on all columns while retaining backing capacities.
 func (w *WideBatch) Reset() {
 	w.Rows = 0
@@ -213,6 +278,11 @@ func (w *WideBatch) ResetSchema(specs ...ColSpec) {
 	w.Rows = 0
 	n := len(specs)
 	if cap(w.Cols) >= n {
+		// Hidden columns must not keep the previous owner's views alive.
+		for i := n; i < len(w.Cols); i++ {
+			w.Cols[i].detachView()
+			w.Cols[i].Name = ""
+		}
 		w.Cols = w.Cols[:n]
 	} else {
 		old := w.Cols

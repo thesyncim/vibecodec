@@ -81,7 +81,7 @@ Each column stripe selects among 11 encodings (`Encoding`):
 
 `columnbatch` supports executing predicates, aggregations, projections, and dictionary joins directly on verified `VCSD` stripes without full batch materialization:
 
-- `OpenVerifiedStripe` parses and verifies header/CRC/column bounds once into a reusable `VerifiedStripe`.
+- `OpenVerifiedStripe` checks framing and checksums once. Each read indexes the original 12-byte directory entry directly. Independent handles share only immutable stripe bytes. Packed integer and dictionary range filters use a bounded 512-row window when scratch lacks a full vector.
 - Range filters: `FilterInt64Range`, `FilterFloat64Range` (also standalone `FilterEncodedInt64Range`, `FilterEncodedFloat64Range`).
 - Dictionary & text filters: `FilterDictEq`, `FilterDictRange`, `FilterEncodedDictLike`, `MatchTextEq`, `MatchTextLike`, `MatchTextLikeRange` (uses `github.com/thesyncim/vibejson/x/byteview` for zero-alloc string-to-byte views).
 - Aggregations & joins: `AggregateEncodedTimeBuckets`, `AggregateEncodedTimeBucketDict`, `GroupByEncodedDict`, `BuildEncodedDictCodeMap`, `JoinEncodedDictStripes`, `ProbeEncodedDictSelected`, `JoinSmallDimBytesToEncodedFact`, `JoinSmallDimInt64ToEncodedFact`.
@@ -120,6 +120,12 @@ Package `pipe` provides standalone, GC-invisible execution kernels that operate 
 - **Stream header (24 bytes)**: magic `BKI1`, version `1`, reserved byte `0`, little-endian `uint16` chunk shift (`12..22`, corresponding to `MinChunkBytes = 4 KiB` through `MaxChunkBytes = 4 MiB`, default `64 KiB`), `uint64` optional total raw bytes, reserved `uint32(0)`, and CRC-32C over bytes `0..19`.
 - **Chunk frame**: 12-byte header (`rawLen`, `storedLen`, `flags` with bit 0 = LZ4, 3 zero pad bytes), payload (raw or LZ4 block when strictly smaller), and 4-byte CRC-32C over header + payload. `MaxChunkBytes` caps decompression sizes to prevent decompression bombs.
 - **EOF trailer (36 bytes)**: 12-byte zero sentinel chunk header followed by `chunkCount` (`uint64`), `totalRawBytes` (`uint64`), `totalRawCRC` (`uint32`), and trailer CRC-32C (`uint32`).
+
+## Encoding ownership
+
+`WideBatch.Validate` checks row and vector lengths, null bitmaps and live packed references before sorting. The producer keeps these inputs stable through the call. A writer reuses one `StripeEncoder` and independent destination buffers. The writer owns the returned bytes until it overwrites the destination. Scratch and output may grow on first use or larger inputs. `ResetScratch` bounds retained scratch at pool return.
+
+`columnbatch` owns the WSK1 codec used by `columnarleaf`. Text filters hash long cells in bounded windows with whole tokens and two bytes of trigram overlap. `OpenWideSkipView` validates the entire trailer. `AdmittedWideSkipView` is restricted to previously validated immutable bytes. Views and byte bounds expire when the containing page lease ends.
 
 ## Concurrency Rules
 

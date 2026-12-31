@@ -619,3 +619,35 @@ func TestOrdinalLeaf(t *testing.T) {
 		}
 	}
 }
+
+func TestWideLeafSkipOwnership(t *testing.T) {
+	keys, wb := makeSampleWideBatch(32)
+	var builder columnarleaf.ColumnarWideLeafBuilder
+	var meta, encoded, plain []byte
+	if a := testing.AllocsPerRun(10, func() {
+		var err error
+		encoded, err = columnarleaf.EncodeColumnarKeyBlockInto(encoded[:0], keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err = columnarleaf.BuildColumnarWideSkipMetaInto(meta[:0], wb, []int{3}, &builder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		builder.Reset()
+		plain, err = columnarleaf.StripColumnarWideSkipVTT1Into(plain[:0], meta, len(wb.Cols))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("keys and WSK1 allocated %.2f", a)
+	}
+	wb.Cols[3].Refs[0] = ^uint64(0)
+	if _, err := columnarleaf.BuildColumnarWideSkipMetaInto(nil, wb, nil, &builder); err != columnarleaf.ErrInvalidWrite {
+		t.Fatal(err)
+	}
+	meta[len(meta)-1] ^= 1
+	if _, err := columnarleaf.StripColumnarWideSkipVTT1Into(nil, meta, len(wb.Cols)); err != columnarleaf.ErrCommonPrimaryLeafCorrupt {
+		t.Fatal(err)
+	}
+}

@@ -6,7 +6,9 @@ import (
 )
 
 // DictLikeView exposes borrowed dictionary/RLE/const entry access over an
-// already-verified stripe column without decoding row payloads.
+// already-verified stripe column without decoding row payloads. Its bytes
+// borrow the immutable stripe and its offsets borrow CompressedOpScratch.
+// Finish all access before releasing the stripe or using that scratch again.
 type DictLikeView struct {
 	dv      dictLikeView
 	ColType ColType
@@ -24,7 +26,10 @@ func (v *DictLikeView) Encoding() Encoding { return v.dv.enc }
 func (v *DictLikeView) HashAt(d uint32) uint64 { return v.dv.hashAt(int(d)) }
 
 // BytesAt returns the borrowed byte slice for TypeBytes dictionary code d.
-func (v *DictLikeView) BytesAt(d uint32) []byte { return v.dv.bytesAt(int(d)) }
+func (v *DictLikeView) BytesAt(d uint32) []byte {
+	b := v.dv.bytesAt(int(d))
+	return b[:len(b):len(b)]
+}
 
 // Int64At returns the int64 value for TypeInt64/TypeDecimal dictionary code d.
 func (v *DictLikeView) Int64At(d uint32) int64 { return v.dv.int64At(int(d)) }
@@ -32,13 +37,16 @@ func (v *DictLikeView) Int64At(d uint32) int64 { return v.dv.int64At(int(d)) }
 // OpenDictLikeView binds a validated EncDict, EncRLE, or EncConst column from
 // an already-verified stripe into dst without re-running CRC32C.
 func (vs *VerifiedStripe) OpenDictLikeView(colIdx int, dst *DictLikeView, sc *CompressedOpScratch) (bool, error) {
-	if dst == nil || colIdx < 0 || colIdx >= len(vs.cols) {
+	if dst != nil {
+		*dst = DictLikeView{}
+	}
+	if dst == nil || colIdx < 0 || colIdx >= vs.cols {
 		return false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.rows == 0 || ci.allNull {
 		*dst = DictLikeView{ColType: ci.colType, Scale: ci.scale, Rows: ci.rows}
 		return true, nil
@@ -88,13 +96,26 @@ func (vs *VerifiedStripe) AccumulateDictCodeFreq(
 	dst *DictFreqView,
 	sc *CompressedOpScratch,
 ) (bool, error) {
-	if dst == nil || colIdx < 0 || colIdx >= len(vs.cols) {
+	if dst != nil {
+		dst.DictLikeView = DictLikeView{}
+		dst.Touched = dst.Touched[:0]
+	}
+	if dst == nil || colIdx < 0 || colIdx >= vs.cols {
 		return false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
+	ok, err := ci.accumulateDictCodeFreq(sel, hasSel, dst, sc)
+	if err != nil {
+		dst.DictLikeView = DictLikeView{}
+		dst.Touched = dst.Touched[:0]
+	}
+	return ok, err
+}
+
+func (ci *stripeColInfo) accumulateDictCodeFreq(sel []uint32, hasSel bool, dst *DictFreqView, sc *CompressedOpScratch) (bool, error) {
 	dst.Touched = dst.Touched[:0]
 	if ci.rows == 0 || ci.allNull || (hasSel && len(sel) == 0) {
 		dst.DictLikeView = DictLikeView{ColType: ci.colType, Scale: ci.scale, Rows: ci.rows}
@@ -295,13 +316,13 @@ func (vs *VerifiedStripe) SumTranslatedDictFreq(
 	codeFreq []uint64,
 	sc *CompressedOpScratch,
 ) (total uint64, overflow, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return 0, false, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.rows == 0 || ci.allNull || (hasSel && len(sel) == 0) {
 		return 0, false, true, nil
 	}
@@ -517,13 +538,13 @@ func (vs *VerifiedStripe) ExtractFactJoinWeightsInto(
 ) (rows []uint32, weights []uint64, dictEntriesChecked uint64, ok bool, err error) {
 	dstRows = dstRows[:0]
 	dstWeights = dstWeights[:0]
-	if joinCol < 0 || joinCol >= len(vs.cols) {
+	if joinCol < 0 || joinCol >= vs.cols {
 		return dstRows, dstWeights, 0, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[joinCol]
+	ci := vs.column(joinCol)
 	if ci.rows == 0 || ci.allNull || (hasSel && len(sel) == 0) {
 		return dstRows, dstWeights, 0, true, nil
 	}
@@ -680,13 +701,13 @@ func (vs *VerifiedStripe) GatherDictLikeCodesInto(
 	dstNulls []uint8,
 	sc *CompressedOpScratch,
 ) (view DictLikeView, codes []uint32, nulls []uint8, hasNull, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return view, dstCodes[:0], dstNulls[:0], false, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	n := len(rows)
 	codes = growScratch(dstCodes, n)
 	nulls = growScratch(dstNulls, n)
@@ -801,13 +822,13 @@ func (vs *VerifiedStripe) GatherEncodedInt64Into(
 	dstNulls []uint8,
 	sc *CompressedOpScratch,
 ) (vals []int64, nulls []uint8, hasNull bool, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dstVals[:0], dstNulls[:0], false, 0, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
 		return dstVals[:0], dstNulls[:0], false, 0, false, nil
 	}
@@ -923,7 +944,7 @@ func (vs *VerifiedStripe) GatherEncodedInt64Into(
 		return vals, nulls, hasNull, unpacked, true, nil
 
 	case EncDeltaFOR:
-		if fv, fok := vs.RawFORCol(colIdx); fok {
+		if fv, fok := ci.rawFOR(); fok {
 			if n*4 <= ci.rows {
 				for i, prU32 := range rows {
 					pr := int(prU32)
@@ -1015,13 +1036,13 @@ func (vs *VerifiedStripe) GatherEncodedFloat64Into(
 	dstNulls []uint8,
 	sc *CompressedOpScratch,
 ) (vals []float64, nulls []uint8, hasNull bool, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dstVals[:0], dstNulls[:0], false, 0, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeFloat64 {
 		return dstVals[:0], dstNulls[:0], false, 0, false, nil
 	}
@@ -1115,13 +1136,13 @@ func (vs *VerifiedStripe) ExtractFactSemiAntiRowsInto(
 	sc *CompressedOpScratch,
 ) (rows []uint32, dictEntriesChecked uint64, ok bool, err error) {
 	dstRows = dstRows[:0]
-	if joinCol < 0 || joinCol >= len(vs.cols) {
+	if joinCol < 0 || joinCol >= vs.cols {
 		return dstRows, 0, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[joinCol]
+	ci := vs.column(joinCol)
 	if ci.rows == 0 || (hasSel && len(sel) == 0) {
 		return dstRows, 0, true, nil
 	}
@@ -1340,13 +1361,13 @@ func (vs *VerifiedStripe) CollectTouchedDictCodes(
 	sc *CompressedOpScratch,
 ) (touched []uint32, ok bool, err error) {
 	dstTouched = dstTouched[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dstTouched, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.rows == 0 || ci.allNull || len(sel) == 0 {
 		return dstTouched, true, nil
 	}
@@ -1447,7 +1468,7 @@ type FusedWeightedGroupSlot struct {
 // dictCodeCursor supports monotonic random/sequential access over EncConst,
 // EncRLE, or EncDict columns with zero heap allocations.
 type dictCodeCursor struct {
-	ci        *stripeColInfo
+	ci        stripeColInfo
 	dv        dictLikeView
 	bw        int
 	packed    []byte
@@ -1459,7 +1480,7 @@ type dictCodeCursor struct {
 }
 
 func (c *dictCodeCursor) init(ci *stripeColInfo, dv dictLikeView) bool {
-	c.ci = ci
+	c.ci = *ci
 	c.dv = dv
 	c.allNull = ci.allNull
 	if c.allNull {
@@ -1520,7 +1541,7 @@ func (c *dictCodeCursor) codeAt(pr int) (code uint32, isNull bool, err error) {
 // int64ValCursor supports monotonic random/sequential access over EncConst,
 // EncRLE, EncDict, or EncDeltaFOR (mode 0 FOR) TypeInt64/TypeDecimal columns.
 type int64ValCursor struct {
-	ci        *stripeColInfo
+	ci        stripeColInfo
 	constVal  int64
 	rleRuns   int
 	rleRun    int
@@ -1536,7 +1557,7 @@ type int64ValCursor struct {
 }
 
 func (c *int64ValCursor) init(vs *VerifiedStripe, colIdx int) (ok bool, err error) {
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
 		return false, nil
 	}
@@ -1571,7 +1592,7 @@ func (c *int64ValCursor) init(vs *VerifiedStripe, colIdx int) (ok bool, err erro
 		c.dv = dv
 		return true, nil
 	case EncDeltaFOR:
-		fv, fok := vs.RawFORCol(colIdx)
+		fv, fok := ci.rawFOR()
 		if !fok {
 			return false, nil
 		}
@@ -1658,13 +1679,13 @@ func (vs *VerifiedStripe) FusedWeightedJoinGroupAggInt64(
 	err error,
 ) {
 	touched = dstTouched[:0]
-	if joinCol < 0 || joinCol >= len(vs.cols) || groupCol >= len(vs.cols) || valCol >= len(vs.cols) {
+	if joinCol < 0 || joinCol >= vs.cols || groupCol >= vs.cols || valCol >= vs.cols {
 		return dstSlots[:0], touched, gView, false, 0, 0, false, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	jci := &vs.cols[joinCol]
+	jci := vs.column(joinCol)
 	if jci.rows == 0 || jci.allNull || (hasSel && len(sel) == 0) {
 		return dstSlots[:0], touched, gView, false, 0, 0, false, true, nil
 	}
@@ -1682,13 +1703,13 @@ func (vs *VerifiedStripe) FusedWeightedJoinGroupAggInt64(
 	numSlots := 1
 	grouped := groupCol >= 0
 	if grouped {
-		gci := &vs.cols[groupCol]
+		gci := vs.column(groupCol)
 		if gci.allNull {
 			gView = DictLikeView{ColType: gci.colType, Scale: gci.scale, Rows: gci.rows}
 			hasNullGroup = true
 			nullSlot = 0
 			numSlots = 1
-			gCur.init(gci, dictLikeView{})
+			gCur.init(&gci, dictLikeView{})
 		} else {
 			gdv, gOffs, gOK, gerr := gci.parseDictLikeMeta(sc.dictOffs)
 			sc.dictOffs = gOffs
@@ -1705,7 +1726,7 @@ func (vs *VerifiedStripe) FusedWeightedJoinGroupAggInt64(
 				hasNullGroup = true
 				numSlots++
 			}
-			if !gCur.init(gci, gdv) {
+			if !gCur.init(&gci, gdv) {
 				return dstSlots[:0], touched, gView, false, 0, 0, false, false, nil
 			}
 		}

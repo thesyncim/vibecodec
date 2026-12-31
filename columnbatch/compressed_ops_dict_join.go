@@ -291,20 +291,21 @@ func (vs *VerifiedStripe) JoinEncodedDict(
 	if vs == nil || probe == nil {
 		return dst, false, ErrInvalidBatch
 	}
-	if buildCol < 0 || buildCol >= len(vs.cols) || probeCol < 0 || probeCol >= len(probe.cols) {
+	if buildCol < 0 || buildCol >= vs.cols || probeCol < 0 || probeCol >= probe.cols {
 		return dst, false, ErrBoundsExceeded
 	}
+	build, other := vs.column(buildCol), probe.column(probeCol)
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
 	if codeMap == nil {
-		ok, err := buildEncodedDictCodeMapCols(&vs.cols[buildCol], &probe.cols[probeCol], &sc.codeMap, sc)
+		ok, err := buildEncodedDictCodeMapCols(&build, &other, &sc.codeMap, sc)
 		if err != nil || !ok {
 			return dst, ok, err
 		}
 		codeMap = &sc.codeMap
 	}
-	return joinEncodedDictCols(&vs.cols[buildCol], &probe.cols[probeCol], mode, codeMap, dst, sc)
+	return joinEncodedDictCols(&build, &other, mode, codeMap, dst, sc)
 }
 
 func JoinEncodedDictStripes(
@@ -563,13 +564,14 @@ func (vs *VerifiedStripe) ProbeEncodedDictSelected(
 	if vs == nil || probe == nil || codeMap == nil || len(codeMap.ProbeToBuild) == 0 {
 		return dst, false, nil
 	}
-	if buildCol < 0 || buildCol >= len(vs.cols) || probeCol < 0 || probeCol >= len(probe.cols) {
+	if buildCol < 0 || buildCol >= vs.cols || probeCol < 0 || probeCol >= probe.cols {
 		return dst, false, ErrBoundsExceeded
 	}
+	build, other := vs.column(buildCol), probe.column(probeCol)
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return probeEncodedDictSelectedCols(&vs.cols[buildCol], &probe.cols[probeCol], sel, codeMap, dst, sc)
+	return probeEncodedDictSelectedCols(&build, &other, sel, codeMap, dst, sc)
 }
 
 func ProbeEncodedDictSelected(

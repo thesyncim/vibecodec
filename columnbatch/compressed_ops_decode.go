@@ -640,7 +640,7 @@ func (vs *VerifiedStripe) DecodeSelectedRowsInto(
 	if err := validateSelection(sel, vs.rows); err != nil {
 		return err
 	}
-	outCols, err := projectionSize(projCols, len(vs.cols))
+	outCols, err := projectionSize(projCols, vs.cols)
 	if err != nil {
 		return err
 	}
@@ -663,7 +663,7 @@ func (vs *VerifiedStripe) DecodeWideChunkWithScratchInto(
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return dst.decodeChunk(vs.src, len(vs.cols), vs.rows, rowStart, rowCount, cols, &sc.wideBatch, &sc.wideCol)
+	return dst.decodeChunk(vs.src, vs.cols, vs.rows, rowStart, rowCount, cols, &sc.wideBatch, &sc.wideCol)
 }
 
 // DecodeWideStripeChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)

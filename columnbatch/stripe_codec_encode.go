@@ -3,7 +3,6 @@ package columnbatch
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"math"
 	"slices"
 
@@ -19,9 +18,11 @@ type dictEntry struct {
 	tail uint64 // last 8 bytes (when len >= 8)
 }
 
-// StripeEncoder owns reusable scratch buffers, an LZ4 block compressor, and
-// zero-allocation dictionary tables for encoding canonical VCSD stripes.
-// A StripeEncoder is not safe for concurrent use by multiple goroutines.
+// StripeEncoder is single-owner, reusable encoding scratch. Its zero value is
+// ready for use. Each call borrows its input until return, grows scratch on
+// demand and appends to caller-owned dst. Keep dst disjoint from the input.
+// The result survives encoder reuse until the caller overwrites its bytes.
+// Call ResetScratch when returning an encoder to a pool.
 type StripeEncoder struct {
 	rawScratch   []byte
 	lz4Scratch   []byte
@@ -39,7 +40,6 @@ type StripeEncoder struct {
 	dhOrder      []uint32
 	dhRemap      []uint32
 	dhScratch    []byte
-	tplScratch   []byte
 	rleScratch   []byte
 	fsst         *fsstEncoderScratch
 	tpl          *tplEncoderScratch
@@ -61,7 +61,6 @@ func (e *StripeEncoder) ResetScratch() {
 	e.dodScratch = pool.ReuseBytes(e.dodScratch, limit)
 	e.alpScratch = pool.ReuseBytes(e.alpScratch, limit)
 	e.dhScratch = pool.ReuseBytes(e.dhScratch, limit)
-	e.tplScratch = pool.ReuseBytes(e.tplScratch, limit)
 	e.rleScratch = pool.ReuseBytes(e.rleScratch, limit)
 	e.dictEntries = pool.ReuseCap(e.dictEntries, limit/24)
 	e.dictU64 = pool.ReuseCap(e.dictU64, limit/8)
@@ -171,26 +170,12 @@ func (e *StripeEncoder) EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, err
 }
 
 func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows int) ([]byte, error) {
-	if rows < 0 || rows > maxRows {
-		return nil, fmt.Errorf("%w: rows=%d", ErrInvalidBatch, rows)
+	if rows < 0 || rows > maxRows || len(cols) > MaxBatchCols {
+		return nil, ErrInvalidBatch
 	}
-	if len(cols) > MaxBatchCols {
-		return nil, fmt.Errorf("%w: cols=%d", ErrInvalidBatch, len(cols))
-	}
-	nw := NullWords(rows)
 	for i := range cols {
-		col := &cols[i]
-		if !col.Type.Valid() {
-			return nil, fmt.Errorf("%w: col %d type=%v", ErrInvalidColumn, i, col.Type)
-		}
-		if col.Rows != rows {
-			return nil, fmt.Errorf("%w: col %d rows=%d want %d", ErrInvalidColumn, i, col.Rows, rows)
-		}
-		if len(col.Name) > stripeMaxColName {
-			return nil, fmt.Errorf("%w: col %d name too long", ErrInvalidColumn, i)
-		}
-		if col.hasNulls && len(col.Nulls) < nw {
-			return nil, fmt.Errorf("%w: col %d nulls len=%d want >=%d", ErrInvalidColumn, i, len(col.Nulls), nw)
+		if !cols[i].validShape(rows) {
+			return nil, ErrInvalidColumn
 		}
 	}
 

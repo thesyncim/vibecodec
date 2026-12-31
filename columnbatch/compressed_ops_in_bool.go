@@ -6,57 +6,6 @@ import (
 	"math/bits"
 )
 
-func appendAllNonNullRows(dst []uint32, ci *stripeColInfo) []uint32 {
-	if !ci.hasNulls {
-		for r := range ci.rows {
-			dst = append(dst, uint32(r))
-		}
-		return dst
-	}
-	pos := 0
-	for pos < ci.rows {
-		w := pos >> 6
-		take := min(ci.rows-pos, 64)
-		valid := ^binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
-		if take < 64 {
-			valid &= (uint64(1) << uint(take)) - 1
-		}
-		for valid != 0 {
-			bit := bits.TrailingZeros64(valid)
-			dst = append(dst, uint32(pos+bit))
-			valid &= valid - 1
-		}
-		pos += take
-	}
-	return dst
-}
-
-func appendRangeNonNullRows(dst []uint32, ci *stripeColInfo, start, end int) []uint32 {
-	if !ci.hasNulls {
-		for r := start; r < end; r++ {
-			dst = append(dst, uint32(r))
-		}
-		return dst
-	}
-	pos := start
-	for pos < end {
-		w := pos >> 6
-		lo := uint(pos & 63)
-		take := min(end-pos, 64-int(lo))
-		valid := (^binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])) >> lo
-		if take < 64 {
-			valid &= (uint64(1) << uint(take)) - 1
-		}
-		for valid != 0 {
-			bit := bits.TrailingZeros64(valid)
-			dst = append(dst, uint32(pos+bit))
-			valid &= valid - 1
-		}
-		pos += take
-	}
-	return dst
-}
-
 // FilterBoolEq evaluates (col == want) directly over an encoded TypeBool column
 // (EncConst, EncRaw, or EncRLE) inside an already-verified stripe with zero
 // heap allocations warm.
@@ -67,11 +16,11 @@ func (vs *VerifiedStripe) FilterBoolEq(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
 	_ = sc
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeBool {
 		return dst, false, nil
 	}
@@ -86,7 +35,7 @@ func (vs *VerifiedStripe) FilterBoolEq(
 		if (ci.data[0] == 1) != want {
 			return dst, true, nil
 		}
-		return appendAllNonNullRows(dst, ci), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 
 	case EncRaw:
 		nw := NullWords(ci.rows)
@@ -137,7 +86,7 @@ func (vs *VerifiedStripe) FilterBoolEq(
 				return dst[:0], false, ErrCorruptStream
 			}
 			if (bit == 1) == want {
-				dst = appendRangeNonNullRows(dst, ci, row, row+runLen)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 			bit ^= 1
@@ -172,13 +121,13 @@ func (vs *VerifiedStripe) FilterDictInBytes(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeBytes {
 		return dst, false, nil
 	}
@@ -196,7 +145,7 @@ func (vs *VerifiedStripe) FilterDictInBytes(
 		if !bytesInList(dv.constBytes, needles) {
 			return dst, true, nil
 		}
-		return appendAllNonNullRows(dst, ci), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 
 	case EncRLE:
 		words := (dc + 63) >> 6
@@ -220,7 +169,7 @@ func (vs *VerifiedStripe) FilterDictInBytes(
 				return dst[:0], false, ErrCorruptStream
 			}
 			if (sc.matchBits[code>>6]>>(uint(code)&63))&1 != 0 {
-				dst = appendRangeNonNullRows(dst, ci, row, row+runLen)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -295,13 +244,13 @@ func (vs *VerifiedStripe) FilterInt64In(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
 		return dst, false, nil
 	}
@@ -317,7 +266,7 @@ func (vs *VerifiedStripe) FilterInt64In(
 		if !int64InList(v, needles) {
 			return dst, true, nil
 		}
-		return appendAllNonNullRows(dst, ci), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 
 	case EncRLE:
 		runs := numericRunCount(ci.data, ci.rows)
@@ -333,7 +282,7 @@ func (vs *VerifiedStripe) FilterInt64In(
 				return dst[:0], false, ErrCorruptStream
 			}
 			if int64InList(v, needles) {
-				dst = appendRangeNonNullRows(dst, ci, row, row+runLen)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -440,7 +389,7 @@ func (vs *VerifiedStripe) FilterInt64In(
 			}
 			if bMin == bMax {
 				if int64InList(bMin, needles) {
-					dst = appendRangeNonNullRows(dst, ci, rowStart, rowStart+blockRows)
+					dst = ci.emitNonNullRange(rowStart, rowStart+blockRows, dst)
 				}
 				continue
 			}
@@ -474,11 +423,11 @@ func (vs *VerifiedStripe) FilterIsNull(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
 	_ = sc
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.rows == 0 || !ci.hasNulls {
 		return dst, true, nil
 	}
@@ -517,18 +466,18 @@ func (vs *VerifiedStripe) FilterIsNotNull(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
 	_ = sc
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.rows == 0 || ci.allNull {
 		return dst, true, nil
 	}
 	if ci.hasNulls && len(ci.nullData) < NullWords(ci.rows)*8 {
 		return dst[:0], false, ErrCorruptStream
 	}
-	return appendAllNonNullRows(dst, ci), true, nil
+	return ci.emitAllNonNull(dst), true, nil
 }
 
 // FilterDictNotInBytes evaluates (col NOT IN needles) directly on EncConst,
@@ -541,13 +490,13 @@ func (vs *VerifiedStripe) FilterDictNotInBytes(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeBytes {
 		return dst, false, nil
 	}
@@ -555,7 +504,7 @@ func (vs *VerifiedStripe) FilterDictNotInBytes(
 		return dst, true, nil
 	}
 	if len(needles) == 0 {
-		return appendAllNonNullRows(dst, ci), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 	}
 	dv, offs, ok, err := ci.parseDictLikeMeta(sc.dictOffs)
 	sc.dictOffs = offs
@@ -568,7 +517,7 @@ func (vs *VerifiedStripe) FilterDictNotInBytes(
 		if bytesInList(dv.constBytes, needles) {
 			return dst, true, nil
 		}
-		return appendAllNonNullRows(dst, ci), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 
 	case EncRLE:
 		words := (dc + 63) >> 6
@@ -592,7 +541,7 @@ func (vs *VerifiedStripe) FilterDictNotInBytes(
 				return dst[:0], false, ErrCorruptStream
 			}
 			if (sc.matchBits[code>>6]>>(uint(code)&63))&1 != 0 {
-				dst = appendRangeNonNullRows(dst, ci, row, row+runLen)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -658,13 +607,13 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= len(vs.cols) {
+	if colIdx < 0 || colIdx >= vs.cols {
 		return dst, false, ErrBoundsExceeded
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	ci := &vs.cols[colIdx]
+	ci := vs.column(colIdx)
 	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
 		return dst, false, nil
 	}
@@ -672,7 +621,7 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 		return dst, true, nil
 	}
 	if len(needles) == 0 {
-		return appendAllNonNullRows(dst, ci), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 	}
 	switch ci.enc {
 	case EncConst:
@@ -683,7 +632,7 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 		if int64InList(v, needles) {
 			return dst, true, nil
 		}
-		return appendAllNonNullRows(dst, ci), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 
 	case EncRLE:
 		runs := numericRunCount(ci.data, ci.rows)
@@ -699,7 +648,7 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 				return dst[:0], false, ErrCorruptStream
 			}
 			if !int64InList(v, needles) {
-				dst = appendRangeNonNullRows(dst, ci, row, row+runLen)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -758,7 +707,7 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 		}
 		// Quick range hull accept when every FOR value is strictly outside [minN, maxN].
 		if maxN < fv.Base {
-			return appendAllNonNullRows(dst, ci), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
 		if fv.BitWidth < 63 {
 			maxOff := uint64(0)
@@ -766,7 +715,7 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 				maxOff = (uint64(1) << fv.BitWidth) - 1
 			}
 			if minN >= fv.Base && uint64(minN-fv.Base) > maxOff {
-				return appendAllNonNullRows(dst, ci), true, nil
+				return ci.emitAllNonNull(dst), true, nil
 			}
 		}
 		vals := sc.ensureI64(ci.rows)
@@ -805,12 +754,12 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 				continue
 			}
 			if bMax < minN || bMin > maxN {
-				dst = appendRangeNonNullRows(dst, ci, rowStart, rowStart+blockRows)
+				dst = ci.emitNonNullRange(rowStart, rowStart+blockRows, dst)
 				continue
 			}
 			if bMin == bMax {
 				if !int64InList(bMin, needles) {
-					dst = appendRangeNonNullRows(dst, ci, rowStart, rowStart+blockRows)
+					dst = ci.emitNonNullRange(rowStart, rowStart+blockRows, dst)
 				}
 				continue
 			}
