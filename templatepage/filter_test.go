@@ -306,6 +306,7 @@ func TestEvalPredicateWarmZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	bits := make([]uint64, BitsetWords(p.RowCount()))
+	rowIDs := make([]uint32, 0, p.RowCount())
 	var sc FilterScratch
 	preds := []Predicate{
 		Eq(rows[500]),
@@ -317,13 +318,28 @@ func TestEvalPredicateWarmZeroAllocs(t *testing.T) {
 		if _, err := p.EvalPredicate(pred, bits, &sc); err != nil {
 			t.Fatal(err)
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := testing.AllocsPerRun(20, func() {
 			if _, err := p.EvalPredicate(pred, bits, &sc); err != nil {
 				t.Fatal(err)
 			}
 		})
 		if allocs != 0 {
-			t.Fatalf("op=%d warm allocs=%v, want 0", pred.Op, allocs)
+			t.Fatalf("op=%d EvalPredicate warm allocs=%v, want 0", pred.Op, allocs)
+		}
+
+		// Warm up EvalPredicateRows.
+		var err error
+		if rowIDs, _, err = p.EvalPredicateRows(pred, rowIDs, &sc); err != nil {
+			t.Fatal(err)
+		}
+		allocs = testing.AllocsPerRun(20, func() {
+			var e error
+			if rowIDs, _, e = p.EvalPredicateRows(pred, rowIDs, &sc); e != nil {
+				t.Fatal(e)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("op=%d EvalPredicateRows warm allocs=%v, want 0", pred.Op, allocs)
 		}
 	}
 }

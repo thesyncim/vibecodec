@@ -342,3 +342,136 @@ func TestSignedInt64AndRawFallback(t *testing.T) {
 	}
 	assertRoundTrip(t, rows, nil, enc)
 }
+
+func TestEncodeIntoWithScratchWarmZeroAllocs(t *testing.T) {
+	// 1. 4,096 URLs (single template, fixed uint + dict).
+	urlRows := makeBenchURLRows(4096)
+	urlRaw := defaultBaseline(urlRows, nil)
+	// 2. Multi-pattern with NULLs, signed ints, empty strings, and outliers.
+	multiRows := make([][]byte, 1024)
+	multiNulls := make([]uint64, BitsetWords(len(multiRows)))
+	refs := []string{"mail", "ads", "organic", "direct"}
+	for i := range multiRows {
+		switch {
+		case i%17 == 0:
+			multiNulls[i>>6] |= 1 << (uint(i) & 63)
+		case i%29 == 0:
+			multiRows[i] = []byte{}
+		case i%3 == 0:
+			multiRows[i] = fmt.Appendf(nil, "GET /api/v1/users/%06d?ref=%s", 100+i, refs[i%len(refs)])
+		case i%3 == 1:
+			multiRows[i] = fmt.Appendf(nil, "delta=%d status=ok", (i%200)-100)
+		default:
+			multiRows[i] = fmt.Appendf(nil, "POST /api/v2/orders/%08d code=200", 50000+i)
+		}
+	}
+	multiRaw := defaultBaseline(multiRows, multiNulls)
+
+	var sc EncodeScratch
+	dst := make([]byte, 0, max(urlRaw, multiRaw))
+
+	cases := []struct {
+		name  string
+		rows  [][]byte
+		nulls []uint64
+		opts  Options
+	}{
+		{name: "urls_4096", rows: urlRows, opts: Options{BaselineBytes: urlRaw}},
+		{name: "multi_pattern_nulls", rows: multiRows, nulls: multiNulls, opts: Options{BaselineBytes: multiRaw}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := Encode(tc.rows, tc.nulls, tc.opts)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			// Warmup call.
+			var got []byte
+			got, err = EncodeIntoWithScratch(dst[:0], tc.rows, tc.nulls, tc.opts, &sc)
+			if err != nil {
+				t.Fatalf("EncodeIntoWithScratch warmup: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("EncodeIntoWithScratch output mismatch vs Encode")
+			}
+			allocs := testing.AllocsPerRun(20, func() {
+				var e error
+				dst, e = EncodeIntoWithScratch(dst[:0], tc.rows, tc.nulls, tc.opts, &sc)
+				if e != nil {
+					t.Fatal(e)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s EncodeIntoWithScratch warm allocs=%v, want 0", tc.name, allocs)
+			}
+			// Verify scratch Reset does not break output or allocate.
+			sc.Reset()
+			got, err = EncodeIntoWithScratch(dst[:0], tc.rows, tc.nulls, tc.opts, &sc)
+			if err != nil {
+				t.Fatalf("EncodeIntoWithScratch after Reset: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("EncodeIntoWithScratch output mismatch after Reset")
+			}
+			assertRoundTrip(t, tc.rows, tc.nulls, got)
+		})
+	}
+}
+
+func TestEncodeIfSmallerWithScratchWarmZeroAllocs(t *testing.T) {
+	// Patterned input.
+	patRows := makeBenchURLRows(1024)
+	patRaw := defaultBaseline(patRows, nil)
+
+	// Unstructured free-text input (bailout path).
+	rng := rand.New(rand.NewSource(77))
+	words := []string{"alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa"}
+	delims := []string{" ", ", ", "; ", ": ", " - ", ". "}
+	freeRows := make([][]byte, 1024)
+	for i := range freeRows {
+		var buf bytes.Buffer
+		nw := 5 + rng.Intn(14)
+		for w := range nw {
+			if w > 0 {
+				buf.WriteString(delims[rng.Intn(len(delims))])
+			}
+			buf.WriteString(words[rng.Intn(len(words))])
+		}
+		freeRows[i] = buf.Bytes()
+	}
+	freeRaw := defaultBaseline(freeRows, nil)
+
+	var sc EncodeScratch
+	dst := make([]byte, 0, patRaw)
+
+	// Warmup + assert patterned.
+	out, ok, err := EncodeIfSmallerWithScratch(dst[:0], patRows, nil, patRaw, &sc)
+	if err != nil || !ok || len(out) == 0 {
+		t.Fatalf("patterned warmup: ok=%v len=%d err=%v", ok, len(out), err)
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		var e error
+		var gotOK bool
+		dst, gotOK, e = EncodeIfSmallerWithScratch(dst[:0], patRows, nil, patRaw, &sc)
+		if e != nil || !gotOK {
+			t.Fatalf("ok=%v err=%v", gotOK, e)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("EncodeIfSmallerWithScratch patterned warm allocs=%v, want 0", allocs)
+	}
+
+	// Warmup + assert free-text bailout.
+	if _, ok, err := EncodeIfSmallerWithScratch(dst[:0], freeRows, nil, freeRaw, &sc); err != nil || ok {
+		t.Fatalf("free-text warmup: ok=%v err=%v", ok, err)
+	}
+	allocs = testing.AllocsPerRun(20, func() {
+		_, gotOK, e := EncodeIfSmallerWithScratch(dst[:0], freeRows, nil, freeRaw, &sc)
+		if e != nil || gotOK {
+			t.Fatalf("ok=%v err=%v", gotOK, e)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("EncodeIfSmallerWithScratch bailout warm allocs=%v, want 0", allocs)
+	}
+}

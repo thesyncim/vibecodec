@@ -131,9 +131,9 @@ type PartDesc struct {
 	StreamCap uint32 // allocated byte capacity (>= StreamLen; trailing bytes zero)
 
 	// Parsed metadata populated during Open (zero heap allocations).
-	base      uint64 // min value (PartUint) or uint64(min) (PartInt)
-	dictCount uint16 // number of dictionary entries (PartDict)
-	dictLenOff uint32 // offset to lengths table within stream (2)
+	base        uint64 // min value (PartUint) or uint64(min) (PartInt)
+	dictCount   uint16 // number of dictionary entries (PartDict)
+	dictLenOff  uint32 // offset to lengths table within stream (2)
 	dictDataOff uint32 // offset to concatenated entry bytes
 	dictDataLen uint32 // total byte length of concatenated dict entries
 	dictCodeOff uint32 // offset to packed bp128 codes
@@ -157,19 +157,19 @@ type Template struct {
 
 // Page is a validated, zero-copy view over an encoded VTP1 byte slice.
 type Page struct {
-	raw           []byte
-	flags         uint8
-	numTemplates  uint8
-	idBitWidth    uint8
-	rowCount      int
-	nonNullCount  int
-	nullCount     int
-	origBaseline  uint32
-	initEncoded   uint32
-	nullBitmap    []byte
-	idStream      []byte
-	streamsStart  uint32
-	templates     [MaxTemplates]Template
+	raw          []byte
+	flags        uint8
+	numTemplates uint8
+	idBitWidth   uint8
+	rowCount     int
+	nonNullCount int
+	nullCount    int
+	origBaseline uint32
+	initEncoded  uint32
+	nullBitmap   []byte
+	idStream     []byte
+	streamsStart uint32
+	templates    [MaxTemplates]Template
 
 	// Inline flat backing slices so OpenInto allocates zero heap memory.
 	litBuf  [MaxTemplates * (MaxParts + 1)][]byte

@@ -37,7 +37,103 @@ type UpdateResult struct {
 	InPlace bool
 }
 
-// UpdateRows applies updates to page by modifying ONLY the part stream(s) whose
+const maxTotalParts = MaxTemplates * MaxParts
+
+type partKey struct {
+	tpl  int
+	part int
+}
+
+type subEdit struct {
+	subIdx int
+	val    []byte
+}
+
+type updatedPart struct {
+	kind      PartKind
+	flags     uint8
+	param     uint16
+	bitWidth  uint8
+	streamOff int
+	streamLen int
+	streamCap int
+	inPlace   bool
+}
+
+// UpdateScratch holds caller-owned reusable buffers for zero-allocation warm
+// UpdateRowsInto calls.
+//
+// Ownership and lifetime:
+//   - Callers may reuse UpdateScratch across sequential UpdateRowsInto calls.
+//   - UpdateResult.Page returned by UpdateRowsInto is backed by dst (when
+//     cap(dst) is sufficient) or a newly allocated slice, and never retains
+//     references into UpdateScratch or src. Callers may immediately reuse or
+//     Reset the scratch buffer after the call returns.
+//   - Passing a nil *UpdateScratch allocates a temporary scratch struct for that
+//     call.
+//   - UpdateScratch is not safe for concurrent use by multiple goroutines.
+type UpdateScratch struct {
+	page        Page
+	sorted      []RowUpdate
+	splitBuf    [MaxParts][]byte
+	curVal      []byte
+	dictOffs    []uint32
+	partMap     [maxTotalParts]int32 // maps tpl*MaxParts+part -> active index + 1 (0 = absent)
+	activeKeys  []partKey
+	editBuckets [][]subEdit
+	rebuilt     []updatedPart
+	streamArena []byte
+	enc         EncodeScratch
+	fbArena     []byte
+	fbRows      [][]byte
+	fbNulls     []uint64
+}
+
+// Reset clears per-call logical state while retaining allocated backing capacity
+// for subsequent UpdateRowsInto calls. Safe to call on a nil receiver.
+func (sc *UpdateScratch) Reset() {
+	if sc == nil {
+		return
+	}
+	for _, k := range sc.activeKeys {
+		sc.partMap[k.tpl*MaxParts+k.part] = 0
+	}
+	sc.activeKeys = sc.activeKeys[:0]
+	for i := range sc.editBuckets {
+		sc.editBuckets[i] = sc.editBuckets[i][:0]
+	}
+	sc.rebuilt = sc.rebuilt[:0]
+	sc.sorted = sc.sorted[:0]
+	sc.curVal = sc.curVal[:0]
+	sc.dictOffs = sc.dictOffs[:0]
+	sc.streamArena = sc.streamArena[:0]
+	sc.enc.Reset()
+	sc.fbArena = sc.fbArena[:0]
+	sc.fbRows = sc.fbRows[:0]
+	sc.fbNulls = sc.fbNulls[:0]
+}
+
+func (sc *UpdateScratch) resetCallState() {
+	for _, k := range sc.activeKeys {
+		sc.partMap[k.tpl*MaxParts+k.part] = 0
+	}
+	sc.activeKeys = sc.activeKeys[:0]
+	sc.rebuilt = sc.rebuilt[:0]
+	sc.streamArena = sc.streamArena[:0]
+}
+
+func cmpRowUpdateByRow(a, b RowUpdate) int {
+	return a.Row - b.Row
+}
+
+func allocDst(dst []byte, n int) []byte {
+	if cap(dst) < n {
+		return make([]byte, n)
+	}
+	return dst[:n]
+}
+
+// UpdateRows applies updates to src by modifying ONLY the part stream(s) whose
 // values actually changed, copying all unchanged templates and part streams
 // verbatim without decoding them.
 //
@@ -47,14 +143,33 @@ type UpdateResult struct {
 // format's original savings (growth * 4 > saved * 3).
 //
 // The returned page is always strictly valid under Validate.
-// Input page is never mutated; a fresh slice is returned on success.
+// Input src is never mutated; a fresh slice is returned on success.
 func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
-	var p Page
-	if err := OpenInto(&p, src); err != nil {
+	return UpdateRowsInto(nil, src, updates, nil)
+}
+
+// UpdateRowsInto applies updates to src into dst[:0] (allocating a fresh slice
+// if cap(dst) is insufficient), using caller-owned scratch sc for zero-allocation
+// warm updates.
+//
+// Only part streams whose values actually changed are modified; unchanged
+// templates and part streams are copied verbatim without decoding. Fixed-size
+// edits fitting existing stream capacities update CRC-32C via crc32cpatch.
+//
+// dst must not overlap src, and src is never mutated. Passing sc == nil
+// allocates a temporary scratch buffer for the call. UpdateResult.Page never
+// retains references into sc or src.
+func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (UpdateResult, error) {
+	if sc == nil {
+		sc = &UpdateScratch{}
+	}
+	sc.resetCallState()
+	p := &sc.page
+	if err := OpenInto(p, src); err != nil {
 		return UpdateResult{}, err
 	}
 	if len(updates) == 0 {
-		out := make([]byte, len(src))
+		out := allocDst(dst, len(src))
 		copy(out, src)
 		totalParts := 0
 		for t := range int(p.numTemplates) {
@@ -69,43 +184,36 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 		}, nil
 	}
 
-	// Validate row indices and detect duplicates.
-	seenRows := make(map[int]struct{}, len(updates))
-	for _, u := range updates {
+	// Copy updates into scratch, validate bounds, sort by row, and reject duplicates.
+	if cap(sc.sorted) < len(updates) {
+		sc.sorted = make([]RowUpdate, len(updates))
+	} else {
+		sc.sorted = sc.sorted[:len(updates)]
+	}
+	for i, u := range updates {
 		if u.Row < 0 || u.Row >= p.rowCount {
 			return UpdateResult{}, ErrInvalidUpdate
 		}
-		if _, dup := seenRows[u.Row]; dup {
-			return UpdateResult{}, ErrInvalidUpdate
+		sc.sorted[i] = u
+	}
+	sorted := sc.sorted
+	if len(sorted) > 1 {
+		slices.SortFunc(sorted, cmpRowUpdateByRow)
+		for i := 1; i < len(sorted); i++ {
+			if sorted[i].Row == sorted[i-1].Row {
+				return UpdateResult{}, ErrInvalidUpdate
+			}
 		}
-		seenRows[u.Row] = struct{}{}
 	}
 
-	// Map each updated row to (tplID, subIdx) and verify NULL status & template
-	// compatibility (canonical single-way split).
-	type partEdit struct {
-		subIdx int
-		val    []byte
-	}
-	type partKey struct {
-		tpl  int
-		part int
-	}
-
-	editsByPart := make(map[partKey][]partEdit)
+	// Map each updated row to (tplID, subIdx) in one linear pass and verify
+	// NULL status & template compatibility (canonical single-way split).
 	needFallbackReencode := false
-
-	// Build a single row -> (tplID, subIdx) index for updated rows in one linear pass.
-	// Fast path for small update batches: sort target row indices.
-	sorted := make([]RowUpdate, len(updates))
-	copy(sorted, updates)
-	slices.SortFunc(sorted, func(a, b RowUpdate) int { return a.Row - b.Row })
-
 	var tplCursor [MaxTemplates]int
 	var idChunk [128]uint32
 	chunkOff, chunkLen, chunkPos := 0, 0, 0
 	uIdx := 0
-	var splitBuf [MaxParts][]byte
+	lastDictTpl, lastDictPart := -1, -1
 
 	for r := 0; r < p.rowCount && uIdx < len(sorted); r++ {
 		isNull := p.IsNull(r)
@@ -138,37 +246,53 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 			continue
 		}
 		tpl := &p.templates[tid]
-		if !tpl.Split(u.Value, splitBuf[:tpl.NumParts]) {
+		if !tpl.Split(u.Value, sc.splitBuf[:tpl.NumParts]) {
 			needFallbackReencode = true
 			break
 		}
-		// Queue edits only for parts whose value actually differs from current row!
+		// Queue edits only for parts whose value actually differs from current row.
 		for pi := range tpl.NumParts {
 			pd := &tpl.Parts[pi]
-			curVal := p.appendPartValue(nil, pd, sub, nil)
-			if bytes.Equal(curVal, splitBuf[pi]) {
+			var dictOffs []uint32
+			if pd.Kind == PartDict {
+				if tid != lastDictTpl || pi != lastDictPart {
+					sc.dictOffs = p.fillDictOffsets(pd, sc.dictOffs)
+					lastDictTpl = tid
+					lastDictPart = pi
+				}
+				dictOffs = sc.dictOffs
+			}
+			sc.curVal = p.appendPartValue(sc.curVal[:0], pd, sub, dictOffs)
+			if bytes.Equal(sc.curVal, sc.splitBuf[pi]) {
 				continue
 			}
-			key := partKey{tpl: tid, part: pi}
-			valCopy := make([]byte, len(splitBuf[pi]))
-			copy(valCopy, splitBuf[pi])
-			editsByPart[key] = append(editsByPart[key], partEdit{subIdx: sub, val: valCopy})
+			slot := tid*MaxParts + pi
+			idx := int(sc.partMap[slot]) - 1
+			if idx < 0 {
+				idx = len(sc.activeKeys)
+				sc.partMap[slot] = int32(idx + 1)
+				sc.activeKeys = append(sc.activeKeys, partKey{tpl: tid, part: pi})
+				if len(sc.editBuckets) <= idx {
+					sc.editBuckets = append(sc.editBuckets, nil)
+				}
+				sc.editBuckets[idx] = sc.editBuckets[idx][:0]
+			}
+			sc.editBuckets[idx] = append(sc.editBuckets[idx], subEdit{subIdx: sub, val: sc.splitBuf[pi]})
 		}
 	}
 
 	if needFallbackReencode {
-		return fallbackReencode(&p, sorted)
+		return fallbackReencode(dst, p, sorted, sc)
 	}
 
-	// Compute total parts.
 	totalParts := 0
 	for t := range int(p.numTemplates) {
 		totalParts += p.templates[t].NumParts
 	}
 
 	// No actual value changes: return untouched copy.
-	if len(editsByPart) == 0 {
-		out := make([]byte, len(src))
+	if len(sc.activeKeys) == 0 {
+		out := allocDst(dst, len(src))
 		copy(out, src)
 		return UpdateResult{
 			Page:          out,
@@ -180,72 +304,51 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 	}
 
 	// Attempt to update ONLY the changed part streams.
-	type updatedPart struct {
-		kind      PartKind
-		flags     uint8
-		param     uint16
-		bitWidth  uint8
-		data      []byte // active bytes
-		streamCap int    // preserved slack if fits, else len(data)
-		inPlace   bool   // true if same length & same descriptor & fits existing streamCap
-	}
-
-	rebuilt := make(map[partKey]updatedPart, len(editsByPart))
 	allInPlace := true
-	for key, edits := range editsByPart {
+	for idx, key := range sc.activeKeys {
 		tpl := &p.templates[key.tpl]
 		pd := &tpl.Parts[key.part]
-		// Convert edits slice to simple local slice for helper.
-		rawEdits := make([]subEdit, len(edits))
-		for i, e := range edits {
-			rawEdits[i] = subEdit{subIdx: e.subIdx, val: e.val}
-		}
 		var nextLit []byte
 		isLast := key.part == tpl.NumParts-1
 		if !isLast {
 			nextLit = tpl.Literals[key.part+1]
 		}
-		up, ok := applyPartEdits(&p, pd, tpl.RowCount, rawEdits, nextLit, isLast)
+		up, ok := applyPartEdits(p, pd, tpl.RowCount, sc.editBuckets[idx], nextLit, isLast, sc)
 		if !ok {
-			return fallbackReencode(&p, sorted)
+			return fallbackReencode(dst, p, sorted, sc)
 		}
-		if !up.inPlace || len(up.data) > int(pd.StreamCap) {
+		if !up.inPlace || up.streamLen > int(pd.StreamCap) {
 			allInPlace = false
 		}
-		sc := len(up.data)
-		if len(up.data) <= int(pd.StreamCap) {
-			sc = int(pd.StreamCap)
+		scap := up.streamLen
+		if up.streamLen <= int(pd.StreamCap) {
+			scap = int(pd.StreamCap)
 		} else {
 			allInPlace = false
 		}
-		rebuilt[key] = updatedPart{
-			kind:      up.kind,
-			flags:     up.flags,
-			param:     up.param,
-			bitWidth:  up.bitWidth,
-			data:      up.data,
-			streamCap: sc,
-			inPlace:   up.inPlace,
-		}
+		up.streamCap = scap
+		sc.rebuilt = append(sc.rebuilt, up)
 	}
 
-	changedParts := len(rebuilt)
+	changedParts := len(sc.rebuilt)
 	reusedParts := totalParts - changedParts
 
 	// Fast path: all edits fit inside existing stream caps -> patch a copy of src
-	// in place and update CRC-32C using crc32cpatch.PatchBytes!
+	// in place and update CRC-32C using crc32cpatch.PatchBytes.
 	if allInPlace {
-		out := make([]byte, len(src))
+		out := allocDst(dst, len(src))
 		copy(out, src)
 		crc := binary.LittleEndian.Uint32(out[20:24])
-		for key, up := range rebuilt {
+		for idx, key := range sc.activeKeys {
+			up := &sc.rebuilt[idx]
 			pd := &p.templates[key.tpl].Parts[key.part]
 			off := int(pd.StreamOff)
 			oldSlice := src[off : off+int(pd.StreamCap)]
 			newSlice := out[off : off+int(pd.StreamCap)]
-			copy(newSlice, up.data)
+			upData := sc.streamArena[up.streamOff : up.streamOff+up.streamLen]
+			copy(newSlice, upData)
 			// Zero any freed tail slack inside streamCap.
-			clear(newSlice[len(up.data):])
+			clear(newSlice[len(upData):])
 			tailZero := len(out) - (off + int(pd.StreamCap))
 			crc = crc32cpatch.PatchBytes(crc, oldSlice, newSlice, tailZero)
 		}
@@ -260,16 +363,15 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 	}
 
 	// Stream-growth path: preserve header/nulls/ids/literals verbatim, copy all
-	// UNCHANGED part streams verbatim (zero decode!), splice only rebuilt streams,
+	// UNCHANGED part streams verbatim (zero decode), splice only rebuilt streams,
 	// and adjust streamOff/streamLen/streamCap descriptors.
 	prefixLen := int(p.streamsStart)
 	totalStreams := 0
 	for t := range int(p.numTemplates) {
 		tpl := &p.templates[t]
 		for pi := range tpl.NumParts {
-			key := partKey{tpl: t, part: pi}
-			if up, ok := rebuilt[key]; ok {
-				totalStreams += up.streamCap
+			if idx := int(sc.partMap[t*MaxParts+pi]) - 1; idx >= 0 {
+				totalStreams += sc.rebuilt[idx].streamCap
 			} else {
 				totalStreams += int(tpl.Parts[pi].StreamCap)
 			}
@@ -279,7 +381,7 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 	if newTotal > MaxPageBytes {
 		return UpdateResult{}, ErrBounds
 	}
-	out := make([]byte, newTotal)
+	out := allocDst(dst, newTotal)
 	copy(out[:prefixLen], src[:prefixLen])
 
 	// Patch part descriptors in-place inside out[:prefixLen] while copying streams.
@@ -292,22 +394,25 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 			descPos += len(lit)
 		}
 		for pi := range tpl.NumParts {
-			key := partKey{tpl: t, part: pi}
 			pd := &tpl.Parts[pi]
 			var sLen, sCap uint32
-			if up, ok := rebuilt[key]; ok {
+			if idx := int(sc.partMap[t*MaxParts+pi]) - 1; idx >= 0 {
+				up := &sc.rebuilt[idx]
 				out[descPos] = byte(up.kind)
 				out[descPos+1] = up.flags
 				binary.LittleEndian.PutUint16(out[descPos+2:descPos+4], up.param)
 				out[descPos+4] = up.bitWidth
-				sLen = uint32(len(up.data))
+				sLen = uint32(up.streamLen)
 				sCap = uint32(up.streamCap)
-				copy(out[curOff:], up.data)
-				// Slack bytes are already zero from make().
+				upData := sc.streamArena[up.streamOff : up.streamOff+up.streamLen]
+				copy(out[curOff:], upData)
+				if sCap > sLen {
+					clear(out[curOff+sLen : curOff+sCap])
+				}
 			} else {
 				sLen = pd.StreamLen
 				sCap = pd.StreamCap
-				// Copy unchanged part stream verbatim — ZERO decode!
+				// Copy unchanged part stream verbatim — ZERO decode.
 				copy(out[curOff:], src[pd.StreamOff:pd.StreamOff+pd.StreamCap])
 			}
 			binary.LittleEndian.PutUint32(out[descPos+8:descPos+12], curOff)
@@ -321,7 +426,6 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 	crc := computePageCRC(out)
 	binary.LittleEndian.PutUint32(out[20:24], crc)
 
-	// Re-validate? Wait: we guarantee valid output, and tests verify Validate on every update!
 	return UpdateResult{
 		Page:          out,
 		NeedsReencode: needsReencode(int64(p.origBaseline), int64(p.initEncoded), int64(len(out))),
@@ -331,23 +435,23 @@ func UpdateRows(src []byte, updates []RowUpdate) (UpdateResult, error) {
 	}, nil
 }
 
-type subEdit struct {
-	subIdx int
-	val    []byte
-}
-
-type partUpdateOut struct {
-	kind     PartKind
-	flags    uint8
-	param    uint16
-	bitWidth uint8
-	data     []byte
-	inPlace  bool
+func (sc *UpdateScratch) storeStream(kind PartKind, flags uint8, param uint16, bitWidth uint8, data []byte, inPlace bool) updatedPart {
+	off := len(sc.streamArena)
+	sc.streamArena = append(sc.streamArena, data...)
+	return updatedPart{
+		kind:      kind,
+		flags:     flags,
+		param:     param,
+		bitWidth:  bitWidth,
+		streamOff: off,
+		streamLen: len(data),
+		inPlace:   inPlace,
+	}
 }
 
 func applyPartEdits(
-	p *Page, pd *PartDesc, rows int, edits []subEdit, nextLit []byte, isLast bool,
-) (partUpdateOut, bool) {
+	p *Page, pd *PartDesc, rows int, edits []subEdit, nextLit []byte, isLast bool, sc *UpdateScratch,
+) (updatedPart, bool) {
 	stream := p.raw[pd.StreamOff : pd.StreamOff+pd.StreamLen]
 	switch pd.Kind {
 	case PartUint:
@@ -355,7 +459,7 @@ func applyPartEdits(
 		if pd.Param > 0 && pd.Param < 20 {
 			maxAllowed = pow10[pd.Param] - 1
 		}
-		vals := make([]uint64, len(edits))
+		vals := sc.enc.ensureU64(len(edits))
 		minV := pd.base
 		maxV := pd.base
 		if pd.BitWidth == 64 {
@@ -378,7 +482,7 @@ func applyPartEdits(
 				u, ok = parseUintCanonical(e.val)
 			}
 			if !ok || u > maxAllowed {
-				return partUpdateOut{}, false
+				return updatedPart{}, false
 			}
 			vals[i] = u
 			if u < minV || u > maxV {
@@ -386,26 +490,32 @@ func applyPartEdits(
 			}
 		}
 		if fitsRange {
-			data := make([]byte, len(stream))
+			data := sc.enc.ensureCand(len(stream))
 			copy(data, stream)
 			for i, e := range edits {
 				setUint64At(data[8:], e.subIdx, pd.BitWidth, vals[i]-pd.base)
 			}
-			return partUpdateOut{
-				kind: PartUint, flags: pd.Flags, param: pd.Param, bitWidth: pd.BitWidth,
-				data: data, inPlace: true,
-			}, true
+			return sc.storeStream(PartUint, pd.Flags, pd.Param, pd.BitWidth, data, true), true
 		}
 		// Widen bit width / adjust base by unpacking only this part stream.
-		all := make([]uint64, rows)
+		// Copy parsed edit values out of sc.enc.u64Buf? Use sc.enc.i64Buf as edit cache
+		// so sc.enc.u64Buf holds all rows cleanly (uint64 bits fit in int64 slice).
+		if cap(sc.enc.i64Buf) < len(edits) {
+			sc.enc.i64Buf = make([]int64, len(edits))
+		} else {
+			sc.enc.i64Buf = sc.enc.i64Buf[:len(edits)]
+		}
+		for i, v := range vals {
+			sc.enc.i64Buf[i] = int64(v)
+		}
+		all := sc.enc.ensureU64(rows)
 		newMin := uint64(math.MaxUint64)
 		newMax := uint64(0)
 		for r := range rows {
-			v := pd.base + unpackUint64At(stream[8:], r, pd.BitWidth)
-			all[r] = v
+			all[r] = pd.base + unpackUint64At(stream[8:], r, pd.BitWidth)
 		}
 		for i, e := range edits {
-			all[e.subIdx] = vals[i]
+			all[e.subIdx] = uint64(sc.enc.i64Buf[i])
 		}
 		for _, v := range all {
 			if v < newMin {
@@ -420,22 +530,20 @@ func applyPartEdits(
 			all[r] -= newMin
 		}
 		sLen := 8 + int(packedBytes64(rows, bw))
-		data := make([]byte, sLen)
+		data := sc.enc.ensureCand(sLen)
 		binary.LittleEndian.PutUint64(data[:8], newMin)
 		packUint64Safe(data[8:], all, bw)
-		return partUpdateOut{
-			kind: PartUint, flags: pd.Flags, param: pd.Param, bitWidth: bw,
-			data: data, inPlace: false,
-		}, true
+		return sc.storeStream(PartUint, pd.Flags, pd.Param, bw, data, false), true
 
 	case PartInt:
-		vals := make([]int64, len(edits))
-		curMin := int64(pd.base)
+		need := len(edits) + rows
+		buf := sc.enc.ensureI64(need)
+		vals := buf[:len(edits)]
 		fitsRange := true
 		for i, e := range edits {
 			iv, ok := parseIntCanonical(e.val)
 			if !ok {
-				return partUpdateOut{}, false
+				return updatedPart{}, false
 			}
 			vals[i] = iv
 			delta := uint64(iv) - pd.base
@@ -446,17 +554,14 @@ func applyPartEdits(
 			}
 		}
 		if fitsRange {
-			data := make([]byte, len(stream))
+			data := sc.enc.ensureCand(len(stream))
 			copy(data, stream)
 			for i, e := range edits {
 				setUint64At(data[8:], e.subIdx, pd.BitWidth, uint64(vals[i])-pd.base)
 			}
-			return partUpdateOut{
-				kind: PartInt, flags: pd.Flags, param: 0, bitWidth: pd.BitWidth,
-				data: data, inPlace: true,
-			}, true
+			return sc.storeStream(PartInt, pd.Flags, 0, pd.BitWidth, data, true), true
 		}
-		all := make([]int64, rows)
+		all := buf[len(edits):need]
 		for r := range rows {
 			all[r] = int64(pd.base + unpackUint64At(stream[8:], r, pd.BitWidth))
 		}
@@ -472,35 +577,31 @@ func applyPartEdits(
 				newMax = v
 			}
 		}
-		_ = curMin
 		bw := bitWidth64(uint64(newMax) - uint64(newMin))
-		deltas := make([]uint64, rows)
+		deltas := sc.enc.ensureU64(rows)
 		for r, v := range all {
 			deltas[r] = uint64(v) - uint64(newMin)
 		}
 		sLen := 8 + int(packedBytes64(rows, bw))
-		data := make([]byte, sLen)
+		data := sc.enc.ensureCand(sLen)
 		binary.LittleEndian.PutUint64(data[:8], uint64(newMin))
 		packUint64Safe(data[8:], deltas, bw)
-		return partUpdateOut{
-			kind: PartInt, flags: pd.Flags, param: 0, bitWidth: bw,
-			data: data, inPlace: false,
-		}, true
+		return sc.storeStream(PartInt, pd.Flags, 0, bw, data, false), true
 
 	case PartHex:
 		w := int(pd.Param)
 		upper := pd.UpperHex()
-		data := make([]byte, len(stream))
+		data := sc.enc.ensureCand(len(stream))
 		copy(data, stream)
 		for _, e := range edits {
 			if len(e.val) != w {
-				return partUpdateOut{}, false
+				return updatedPart{}, false
 			}
 			nibOff := uint64(e.subIdx) * uint64(w)
 			for _, c := range e.val {
 				nib, ok := hexNibble(c, upper)
 				if !ok {
-					return partUpdateOut{}, false
+					return updatedPart{}, false
 				}
 				bi := nibOff >> 1
 				if nibOff&1 == 0 {
@@ -511,75 +612,71 @@ func applyPartEdits(
 				nibOff++
 			}
 		}
-		return partUpdateOut{
-			kind: PartHex, flags: pd.Flags, param: pd.Param, bitWidth: 0,
-			data: data, inPlace: true,
-		}, true
+		return sc.storeStream(PartHex, pd.Flags, pd.Param, 0, data, true), true
 
 	case PartDict:
-		offs := p.fillDictOffsets(pd, nil)
+		sc.dictOffs = p.fillDictOffsets(pd, sc.dictOffs)
 		dc := int(pd.dictCount)
-		entries := make([][]byte, dc)
-		lookup := make(map[string]uint32, dc+len(edits))
+		if cap(sc.enc.dictEntries) < dc {
+			sc.enc.dictEntries = make([][]byte, dc)
+		} else {
+			sc.enc.dictEntries = sc.enc.dictEntries[:dc]
+		}
+		entries := sc.enc.dictEntries
+		sc.enc.dictHash.reset(dc)
 		for d := range dc {
-			e := p.dictEntryFromOffs(pd, offs, d)
+			e := p.dictEntryFromOffs(pd, sc.dictOffs, d)
 			entries[d] = e
-			lookup[string(e)] = uint32(d)
+			sc.enc.dictHash.insert(hashBytesFNV(e), uint32(d))
 		}
 		allExist := true
 		for _, e := range edits {
 			if !isLast && containsBoundaryCollision(e.val, nextLit) {
-				return partUpdateOut{}, false
+				return updatedPart{}, false
 			}
-			if _, ok := lookup[string(e.val)]; !ok {
+			if _, ok := sc.enc.dictHash.lookup(e.val, hashBytesFNV(e.val), entries); !ok {
 				allExist = false
 			}
 		}
 		if allExist {
-			// Patch packed codes directly in place!
-			data := make([]byte, len(stream))
+			// Patch packed codes directly in place.
+			data := sc.enc.ensureCand(len(stream))
 			copy(data, stream)
-			codes := make([]uint32, rows)
+			codes := sc.enc.ensureDictCodes(rows)
 			if pd.BitWidth > 0 {
 				bp128.UnpackSlice(data[pd.dictCodeOff:], codes, 0, rows, pd.BitWidth)
 				for _, e := range edits {
-					codes[e.subIdx] = lookup[string(e.val)]
+					code, _ := sc.enc.dictHash.lookup(e.val, hashBytesFNV(e.val), entries)
+					codes[e.subIdx] = code
 				}
 				bp128.Pack(data[pd.dictCodeOff:], codes, pd.BitWidth)
 			}
-			return partUpdateOut{
-				kind: PartDict, flags: pd.Flags, param: 0, bitWidth: pd.BitWidth,
-				data: data, inPlace: true,
-			}, true
+			return sc.storeStream(PartDict, pd.Flags, 0, pd.BitWidth, data, true), true
 		}
-		// Add new dictionary entry(ies), re-sort, and re-pack ONLY this part!
-		codes := make([]uint32, rows)
+		// Add new dictionary entry(ies), re-sort, and re-pack ONLY this part.
+		codes := sc.enc.ensureDictCodes(rows)
 		if pd.BitWidth > 0 {
 			bp128.UnpackSlice(stream[pd.dictCodeOff:], codes, 0, rows, pd.BitWidth)
+		} else {
+			clear(codes)
 		}
-		vals := make([][]byte, rows)
+		vals := sc.enc.ensureVals(rows)
 		for r := range rows {
 			vals[r] = entries[codes[r]]
 		}
 		for _, e := range edits {
 			vals[e.subIdx] = e.val
 		}
-		pp, ok := tryBuildDictPart(vals, nextLit, isLast, 0)
+		pp, ok := tryBuildDictPart(vals, nextLit, isLast, 0, &sc.enc)
 		if !ok {
 			// Spill to PartRaw for this slot only.
-			rp, rok := tryBuildRawPart(vals, -1, nextLit, isLast, 0)
+			rp, rok := tryBuildRawPart(vals, -1, nextLit, isLast, 0, &sc.enc)
 			if !rok {
-				return partUpdateOut{}, false
+				return updatedPart{}, false
 			}
-			return partUpdateOut{
-				kind: rp.kind, flags: rp.flags, param: rp.param, bitWidth: rp.bitWidth,
-				data: rp.stream, inPlace: false,
-			}, true
+			return sc.storeStream(rp.kind, rp.flags, rp.param, rp.bitWidth, sc.enc.candBuf[:rp.streamLen], false), true
 		}
-		return partUpdateOut{
-			kind: PartDict, flags: pp.flags, param: 0, bitWidth: pp.bitWidth,
-			data: pp.stream, inPlace: false,
-		}, true
+		return sc.storeStream(PartDict, pp.flags, 0, pp.bitWidth, sc.enc.candBuf[:pp.streamLen], false), true
 
 	case PartRaw:
 		if pd.Param > 0 {
@@ -592,19 +689,16 @@ func applyPartEdits(
 				}
 			}
 			if sameLen {
-				data := make([]byte, len(stream))
+				data := sc.enc.ensureCand(len(stream))
 				copy(data, stream)
 				for _, e := range edits {
 					copy(data[e.subIdx*w:(e.subIdx+1)*w], e.val)
 				}
-				return partUpdateOut{
-					kind: PartRaw, flags: pd.Flags, param: pd.Param, bitWidth: 0,
-					data: data, inPlace: true,
-				}, true
+				return sc.storeStream(PartRaw, pd.Flags, pd.Param, 0, data, true), true
 			}
 		}
-		// Variable-length raw rebuild (only this part!).
-		vals := make([][]byte, rows)
+		// Variable-length raw rebuild (only this part).
+		vals := sc.enc.ensureVals(rows)
 		dataBase := int(pd.rawDataOff)
 		for r := range rows {
 			if pd.Param > 0 {
@@ -618,33 +712,39 @@ func applyPartEdits(
 		}
 		for _, e := range edits {
 			if !isLast && containsBoundaryCollision(e.val, nextLit) {
-				return partUpdateOut{}, false
+				return updatedPart{}, false
 			}
 			vals[e.subIdx] = e.val
 		}
-		rp, ok := tryBuildRawPart(vals, -1, nextLit, isLast, 0)
+		rp, ok := tryBuildRawPart(vals, -1, nextLit, isLast, 0, &sc.enc)
 		if !ok {
-			return partUpdateOut{}, false
+			return updatedPart{}, false
 		}
-		return partUpdateOut{
-			kind: PartRaw, flags: rp.flags, param: rp.param, bitWidth: 0,
-			data: rp.stream, inPlace: false,
-		}, true
+		return sc.storeStream(PartRaw, rp.flags, rp.param, 0, sc.enc.candBuf[:rp.streamLen], false), true
 	}
-	return partUpdateOut{}, false
+	return updatedPart{}, false
 }
 
-// fallbackReencode decodes the page, applies sorted updates, and re-encodes.
-// Always sets NeedsReencode = true so callers know template layout changed.
-func fallbackReencode(p *Page, sorted []RowUpdate) (UpdateResult, error) {
-	rows, err := p.DecodeAll(nil)
+// fallbackReencode decodes the page, applies sorted updates, and re-encodes
+// using scratch buffers. Always sets NeedsReencode = true so callers know
+// template layout changed.
+func fallbackReencode(dst []byte, p *Page, sorted []RowUpdate, sc *UpdateScratch) (UpdateResult, error) {
+	var err error
+	sc.fbArena, sc.fbRows, err = p.DecodeAllInto(sc.fbArena, sc.fbRows)
 	if err != nil {
 		return UpdateResult{}, err
 	}
+	rows := sc.fbRows
 	nullWords := (p.rowCount + 63) >> 6
 	var nulls []uint64
 	if p.nullCount > 0 {
-		nulls = make([]uint64, nullWords)
+		if cap(sc.fbNulls) < nullWords {
+			sc.fbNulls = make([]uint64, nullWords)
+		} else {
+			sc.fbNulls = sc.fbNulls[:nullWords]
+			clear(sc.fbNulls)
+		}
+		nulls = sc.fbNulls
 		for r := range p.rowCount {
 			if p.IsNull(r) {
 				nulls[r>>6] |= uint64(1) << (uint(r) & 63)
@@ -654,7 +754,13 @@ func fallbackReencode(p *Page, sorted []RowUpdate) (UpdateResult, error) {
 	for _, u := range sorted {
 		if u.IsNull {
 			if nulls == nil {
-				nulls = make([]uint64, nullWords)
+				if cap(sc.fbNulls) < nullWords {
+					sc.fbNulls = make([]uint64, nullWords)
+				} else {
+					sc.fbNulls = sc.fbNulls[:nullWords]
+					clear(sc.fbNulls)
+				}
+				nulls = sc.fbNulls
 			}
 			nulls[u.Row>>6] |= uint64(1) << (uint(u.Row) & 63)
 			rows[u.Row] = nil
@@ -662,13 +768,13 @@ func fallbackReencode(p *Page, sorted []RowUpdate) (UpdateResult, error) {
 			if nulls != nil {
 				nulls[u.Row>>6] &^= uint64(1) << (uint(u.Row) & 63)
 			}
-			cp := make([]byte, len(u.Value))
-			copy(cp, u.Value)
-			rows[u.Row] = cp
+			rows[u.Row] = u.Value
 		}
 	}
 	// Preserve original baseline for savings tracking.
-	out, err := Encode(rows, nulls, Options{BaselineBytes: max(int(p.origBaseline), defaultBaseline(rows, nulls)+1)})
+	out, err := EncodeIntoWithScratch(dst, rows, nulls, Options{
+		BaselineBytes: max(int(p.origBaseline), defaultBaseline(rows, nulls)+1),
+	}, &sc.enc)
 	if err != nil {
 		return UpdateResult{}, err
 	}
