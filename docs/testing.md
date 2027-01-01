@@ -17,6 +17,7 @@ Runnable `Example*` doc tests live in:
 - `colview/example_test.go` — `ExampleTableView`
 - `pipe/example_test.go` — `ExampleBuildDictColumn`, `ExampleEvalFORDeltaRangeSumInto`, `ExampleHashJoinCountInto`
 - `backupimage/example_test.go` — `ExampleCodec_EncodeAllInto`, `ExampleStreamWriter`
+- `templatepage/example_test.go` — `Example`
 
 ## Fuzzing
 
@@ -48,6 +49,7 @@ Key benchmark suites include:
 - `structural/structural_test.go`, `structural/exports_test.go`, `structuralfsst/next_escape_test.go`, `tabledict/table_dict_test.go`, `vcs1/vcs1_stats_test.go`, `vli1/vli1_router_test.go`, `vkl1/vkl1_leaf_locator_test.go`, `vjw1/vjw1_test.go` — unit, round-trip, SIMD/scalar parity, corruption fail-closed, fuzz-smoke, `Example*`, and warm `0 allocs/run` suites
 - `vrs1/vrs1_test.go`, `termposting/termposting_test.go`, `bp128/bp128_test.go`, `crc32cpatch/crc32cpatch_test.go` — unit, round-trip, corruption/padding rejection, SIMD/scalar parity, `Example*`, fuzz smoke (`FuzzOpenStripe`, `FuzzOpen`, `FuzzUnpackRoundTrip`, `FuzzPatchBytes`), zero-alloc warm checks, and benchmarks for all v0.5.0 packages
 - `compactstream/compactstream_test.go`, `compactstream/example_test.go`, `compactleaf/compactleaf_test.go`, `vsb1/vsb1_test.go`, `vsb1/example_test.go` — unit, round-trip, VCC1 cross-delta/cross-FD, late-materialization filter/agg/group-by, atomic write + mmap + `memlife` leak checks, fail-closed corruption checks, `Example*`, fuzz smoke (`FuzzOpenStream`, `FuzzOpenUnionKV`, `FuzzOpen`), warm `0 allocs/run` checks, and benchmarks for all v0.6.0 packages
+- `templatepage/*_test.go` — 2,160-column corpus across 12 string families × 6 page sizes × 30 variants size-gated against `raw`, `structuralfsst`, `compactstream`, and `columnbatch`; 24,000 differential filter queries (`0` false negatives); 26,817 fail-closed corruption/mutation checks (raw and CRC-recomputed); `FuzzTemplateOpenAndDecode`; partial update tests (1/8/100 rows, multi-pattern, 75%-savings `NeedsReencode` threshold); `Example`; warm `0 allocs/run` checks; and ARM64 benchmarks
 
 ## CI Matrix (`.github/workflows/ci.yml`)
 
