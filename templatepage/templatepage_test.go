@@ -523,3 +523,76 @@ func TestEncodeIfSmallerWithScratchTinyDstSizeGateZeroAllocs(t *testing.T) {
 		})
 	}
 }
+
+func TestTemplateIntoWarmZeroAllocs(t *testing.T) {
+	rows := make([][]byte, 256)
+	refs := []string{"mail", "ads", "social", "direct"}
+	for i := range rows {
+		if i%3 == 0 {
+			rows[i] = fmt.Appendf(nil, "GET /api/v1/users/%06d?ref=%s", 100+i, refs[i%len(refs)])
+		} else {
+			rows[i] = fmt.Appendf(nil, "delta=%d status=ok", (i%200)-100)
+		}
+	}
+	enc, err := Encode(rows, nil, Options{})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	var p Page
+	if err := OpenInto(&p, enc); err != nil {
+		t.Fatalf("OpenInto: %v", err)
+	}
+	if p.TemplateCount() < 2 {
+		t.Fatalf("TemplateCount=%d, want >=2", p.TemplateCount())
+	}
+
+	var tpl Template
+	var nilPage *Page
+	if nilPage.TemplateInto(0, &tpl) {
+		t.Fatal("nil page returned true")
+	}
+	if p.TemplateInto(0, nil) {
+		t.Fatal("nil dst returned true")
+	}
+	if p.TemplateInto(-1, &tpl) || p.TemplateInto(p.TemplateCount(), &tpl) {
+		t.Fatal("out-of-range index returned true")
+	}
+
+	for ti := range p.TemplateCount() {
+		if !p.TemplateInto(ti, &tpl) {
+			t.Fatalf("TemplateInto(%d) returned false", ti)
+		}
+		want := p.TemplateAt(ti)
+		if tpl.RowCount != want.RowCount || tpl.NumParts != want.NumParts {
+			t.Fatalf("tpl %d header mismatch: got (%d,%d), want (%d,%d)", ti, tpl.RowCount, tpl.NumParts, want.RowCount, want.NumParts)
+		}
+		if len(tpl.Literals) != len(want.Literals) {
+			t.Fatalf("tpl %d len(Literals)=%d, want %d", ti, len(tpl.Literals), len(want.Literals))
+		}
+		for li := range want.Literals {
+			if !bytes.Equal(tpl.Literals[li], want.Literals[li]) {
+				t.Fatalf("tpl %d literal %d mismatch: got %q, want %q", ti, li, tpl.Literals[li], want.Literals[li])
+			}
+		}
+		if len(tpl.Parts) != len(want.Parts) {
+			t.Fatalf("tpl %d len(Parts)=%d, want %d", ti, len(tpl.Parts), len(want.Parts))
+		}
+		for pi := range want.Parts {
+			if tpl.Parts[pi] != want.Parts[pi] {
+				t.Fatalf("tpl %d part %d mismatch: got %+v, want %+v", ti, pi, tpl.Parts[pi], want.Parts[pi])
+			}
+		}
+	}
+
+	// Warm reuse with dst *Template.
+	allocs := testing.AllocsPerRun(20, func() {
+		for ti := range p.TemplateCount() {
+			if !p.TemplateInto(ti, &tpl) {
+				t.Fatalf("TemplateInto(%d) returned false", ti)
+			}
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("TemplateInto warm allocs=%v, want 0", allocs)
+	}
+}
