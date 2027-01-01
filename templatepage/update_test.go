@@ -246,3 +246,96 @@ func cloneRows(src [][]byte) [][]byte {
 	}
 	return out
 }
+
+func TestUpdateRowsIntoWarmZeroAllocs(t *testing.T) {
+	const n = 4096
+	rows := makeBenchURLRows(n)
+	enc, err := Encode(rows, nil, Options{StreamSlackBytes: 64})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	makeInPlaceUpdates := func(count int) []RowUpdate {
+		step := n / count
+		ups := make([]RowUpdate, count)
+		for i := range count {
+			r := i * step
+			ups[i] = RowUpdate{Row: r, Value: rows[(r+1)%n]}
+		}
+		return ups
+	}
+	makeRewriteUpdates := func(count int) []RowUpdate {
+		step := n / count
+		ups := make([]RowUpdate, count)
+		for i := range count {
+			r := i * step
+			ref := fmt.Sprintf("newcamp%03d", i)
+			ups[i] = RowUpdate{
+				Row:   r,
+				Value: fmt.Appendf(nil, "https://shop.example.com/product/%08d?ref=%s", 90000000+i, ref),
+			}
+		}
+		return ups
+	}
+
+	cases := []struct {
+		name        string
+		updates     []RowUpdate
+		wantInPlace bool
+	}{
+		{name: "8_rows_inplace", updates: makeInPlaceUpdates(8), wantInPlace: true},
+		{name: "100_rows_inplace", updates: makeInPlaceUpdates(100), wantInPlace: true},
+		{name: "8_rows_rewrite", updates: makeRewriteUpdates(8), wantInPlace: false},
+		{name: "100_rows_rewrite", updates: makeRewriteUpdates(100), wantInPlace: false},
+	}
+
+	var sc UpdateScratch
+	dst := make([]byte, 0, len(enc)*2)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := UpdateRows(enc, tc.updates)
+			if err != nil {
+				t.Fatalf("UpdateRows: %v", err)
+			}
+			// Warmup call (retain grown dst if rewrite exceeded initial hint).
+			res, err := UpdateRowsInto(dst[:0], enc, tc.updates, &sc)
+			if err != nil {
+				t.Fatalf("UpdateRowsInto warmup: %v", err)
+			}
+			dst = res.Page
+			if res.InPlace != tc.wantInPlace {
+				t.Fatalf("InPlace=%v, want %v", res.InPlace, tc.wantInPlace)
+			}
+			if res.ChangedParts != want.ChangedParts || res.ReusedParts != want.ReusedParts || res.NeedsReencode != want.NeedsReencode {
+				t.Fatalf("metadata mismatch: got %+v want %+v", res, want)
+			}
+			if !bytes.Equal(res.Page, want.Page) {
+				t.Fatalf("UpdateRowsInto page bytes differ from UpdateRows")
+			}
+			if err := Validate(res.Page); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+			allocs := testing.AllocsPerRun(20, func() {
+				var e error
+				res, e = UpdateRowsInto(dst[:0], enc, tc.updates, &sc)
+				if e != nil {
+					t.Fatal(e)
+				}
+				dst = res.Page
+			})
+			if allocs != 0 {
+				t.Fatalf("%s UpdateRowsInto warm allocs=%v, want 0", tc.name, allocs)
+			}
+			// Verify scratch Reset leaves subsequent calls valid.
+			sc.Reset()
+			res, err = UpdateRowsInto(dst[:0], enc, tc.updates, &sc)
+			if err != nil {
+				t.Fatalf("UpdateRowsInto after Reset: %v", err)
+			}
+			if !bytes.Equal(res.Page, want.Page) {
+				t.Fatalf("UpdateRowsInto mismatch after Reset")
+			}
+		})
+	}
+}

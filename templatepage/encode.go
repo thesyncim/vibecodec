@@ -27,7 +27,240 @@ type token struct {
 	end   uint32
 }
 
-const maxTokensPerRow = 64
+const (
+	maxTokensPerRow = 64
+	maxTrackedGroup = MaxTemplates * 3
+)
+
+type litSpan struct {
+	off uint32
+	len uint32
+}
+
+type slotSpan struct {
+	startTok int // inclusive
+	endTok   int // exclusive
+	kind     tokKind
+}
+
+type dictHashSlot struct {
+	hash uint64
+	idx  uint32
+	gen  uint32
+}
+
+// dictHashTable is a reusable generation-stamped open-addressing hash table
+// mapping byte slices (borrowed from an external entries slice) to uint32 IDs.
+type dictHashTable struct {
+	slots []dictHashSlot
+	mask  uint64
+	gen   uint32
+}
+
+func (h *dictHashTable) reset(needEntries int) {
+	want := 128
+	target := needEntries * 2
+	for want < target {
+		want <<= 1
+	}
+	if len(h.slots) < want {
+		h.slots = make([]dictHashSlot, want)
+		h.mask = uint64(want - 1)
+		h.gen = 1
+		return
+	}
+	h.mask = uint64(len(h.slots) - 1)
+	h.gen++
+	if h.gen == 0 {
+		clear(h.slots)
+		h.gen = 1
+	}
+}
+
+func (h *dictHashTable) growAndRehash(entries [][]byte) {
+	want := len(h.slots) * 2
+	if want < 128 {
+		want = 128
+	}
+	h.slots = make([]dictHashSlot, want)
+	h.mask = uint64(want - 1)
+	h.gen = 1
+	for i, e := range entries {
+		h.insert(hashBytesFNV(e), uint32(i))
+	}
+}
+
+func (h *dictHashTable) lookup(key []byte, hash uint64, entries [][]byte) (uint32, bool) {
+	i := hash & h.mask
+	for {
+		s := h.slots[i]
+		if s.gen != h.gen {
+			return 0, false
+		}
+		if s.hash == hash && bytes.Equal(entries[s.idx], key) {
+			return s.idx, true
+		}
+		i = (i + 1) & h.mask
+	}
+}
+
+func (h *dictHashTable) insert(hash uint64, idx uint32) {
+	i := hash & h.mask
+	for {
+		if h.slots[i].gen != h.gen {
+			h.slots[i] = dictHashSlot{hash: hash, idx: idx, gen: h.gen}
+			return
+		}
+		i = (i + 1) & h.mask
+	}
+}
+
+func hashBytesFNV(b []byte) uint64 {
+	var h uint64 = 14695981039346656037
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return h
+}
+
+// EncodeScratch holds caller-owned reusable buffers for zero-allocation warm
+// EncodeIntoWithScratch and EncodeIfSmallerWithScratch calls.
+//
+// Ownership and lifetime:
+//   - Callers may reuse EncodeScratch across sequential encode calls.
+//   - The encoded page slice returned by EncodeIntoWithScratch /
+//     EncodeIfSmallerWithScratch is backed by dst (when cap(dst) is sufficient)
+//     or a newly allocated slice, and never retains references into
+//     EncodeScratch or rows. Callers may immediately reuse or Reset the scratch
+//     buffer after the call returns.
+//   - Passing a nil *EncodeScratch allocates a temporary scratch struct for that
+//     call.
+//   - EncodeScratch is not safe for concurrent use by multiple goroutines.
+type EncodeScratch struct {
+	groups      []rowGroup
+	kept        []rowGroup
+	groupRowIDs [maxTrackedGroup][]int
+	tokArena    []token
+	emptyRows   []int
+	outlierRows []int
+
+	templates []plannedTemplate
+	tplLits   [MaxTemplates][]litSpan
+	tplParts  [MaxTemplates][]plannedPart
+	litArena  []byte
+	curLit    []byte
+
+	tokMatrix [][]token
+	tokFlat   []token
+	isConst   []bool
+	slots     []slotSpan
+	vals      [][]byte
+	chkLits   [MaxParts + 1][]byte
+	chkParts  [MaxParts]PartDesc
+	splitOut  [MaxParts][]byte
+
+	rowToTpl []uint32
+	tplIDs   []uint32
+
+	u64Buf      []uint64
+	i64Buf      []int64
+	dictEntries [][]byte
+	dictCodes   []uint32
+	dictHash    dictHashTable
+
+	candBuf     []byte
+	bestBuf     []byte
+	streamArena []byte
+}
+
+// Reset clears per-call logical state while retaining allocated backing capacity
+// for subsequent encode calls. Safe to call on a nil receiver.
+func (sc *EncodeScratch) Reset() {
+	if sc == nil {
+		return
+	}
+	sc.groups = sc.groups[:0]
+	sc.kept = sc.kept[:0]
+	for i := range sc.groupRowIDs {
+		sc.groupRowIDs[i] = sc.groupRowIDs[i][:0]
+	}
+	sc.tokArena = sc.tokArena[:0]
+	sc.emptyRows = sc.emptyRows[:0]
+	sc.outlierRows = sc.outlierRows[:0]
+	sc.templates = sc.templates[:0]
+	for i := range sc.tplLits {
+		sc.tplLits[i] = sc.tplLits[i][:0]
+		sc.tplParts[i] = sc.tplParts[i][:0]
+	}
+	sc.litArena = sc.litArena[:0]
+	sc.curLit = sc.curLit[:0]
+	sc.tokMatrix = sc.tokMatrix[:0]
+	sc.tokFlat = sc.tokFlat[:0]
+	sc.isConst = sc.isConst[:0]
+	sc.slots = sc.slots[:0]
+	sc.vals = sc.vals[:0]
+	sc.rowToTpl = sc.rowToTpl[:0]
+	sc.tplIDs = sc.tplIDs[:0]
+	sc.u64Buf = sc.u64Buf[:0]
+	sc.i64Buf = sc.i64Buf[:0]
+	sc.dictEntries = sc.dictEntries[:0]
+	sc.dictCodes = sc.dictCodes[:0]
+	sc.candBuf = sc.candBuf[:0]
+	sc.bestBuf = sc.bestBuf[:0]
+	sc.streamArena = sc.streamArena[:0]
+}
+
+func (sc *EncodeScratch) ensureCand(n int) []byte {
+	if cap(sc.candBuf) < n {
+		sc.candBuf = make([]byte, n)
+	} else {
+		sc.candBuf = sc.candBuf[:n]
+	}
+	return sc.candBuf
+}
+
+func (sc *EncodeScratch) ensureU64(n int) []uint64 {
+	if cap(sc.u64Buf) < n {
+		sc.u64Buf = make([]uint64, n)
+	} else {
+		sc.u64Buf = sc.u64Buf[:n]
+	}
+	return sc.u64Buf
+}
+
+func (sc *EncodeScratch) ensureI64(n int) []int64 {
+	if cap(sc.i64Buf) < n {
+		sc.i64Buf = make([]int64, n)
+	} else {
+		sc.i64Buf = sc.i64Buf[:n]
+	}
+	return sc.i64Buf
+}
+
+func (sc *EncodeScratch) ensureDictCodes(n int) []uint32 {
+	if cap(sc.dictCodes) < n {
+		sc.dictCodes = make([]uint32, n)
+	} else {
+		sc.dictCodes = sc.dictCodes[:n]
+	}
+	return sc.dictCodes
+}
+
+func (sc *EncodeScratch) ensureVals(n int) [][]byte {
+	if cap(sc.vals) < n {
+		sc.vals = make([][]byte, n)
+	} else {
+		sc.vals = sc.vals[:n]
+	}
+	return sc.vals
+}
+
+func (sc *EncodeScratch) appendLit(b []byte) litSpan {
+	off := uint32(len(sc.litArena))
+	sc.litArena = append(sc.litArena, b...)
+	return litSpan{off: off, len: uint32(len(b))}
+}
 
 func isStructDelim(b byte) bool {
 	if b >= 0x80 {
@@ -101,15 +334,6 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 
 	n := len(s)
 	cnt := 0
-	emit := func(k tokKind, a, b int) bool {
-		if cnt >= len(out) {
-			return false
-		}
-		out[cnt] = token{kind: k, start: uint32(a), end: uint32(b)}
-		cnt++
-		return true
-	}
-
 	i := 0
 	for i < n {
 		b := s[i]
@@ -124,16 +348,20 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 					for j < n && isASCIIDigit(s[j]) {
 						j++
 					}
-					if !emit(tokSign, i, j) {
+					if cnt >= len(out) {
 						return nil, false
 					}
+					out[cnt] = token{kind: tokSign, start: uint32(i), end: uint32(j)}
+					cnt++
 					i = j
 					continue
 				}
 			}
-			if !emit(tokDelim, i, i+1) {
+			if cnt >= len(out) {
 				return nil, false
 			}
+			out[cnt] = token{kind: tokDelim, start: uint32(i), end: uint32(i + 1)}
+			cnt++
 			i++
 			continue
 		}
@@ -146,7 +374,7 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 		seg := s[start:i]
 
 		// Check if the entire segment is pure lowercase or pure uppercase hex (>= 4 bytes
-		// containing at least one digit and one hex letter, or length >= 8 all digits/hex).
+		// containing at least one digit and one hex letter).
 		if len(seg) >= 4 {
 			allLower, allUpper := true, true
 			hasDigit, hasAlpha := false, false
@@ -165,9 +393,11 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 				}
 			}
 			if hasDigit && hasAlpha && (allLower || allUpper) {
-				if !emit(tokHex, start, i) {
+				if cnt >= len(out) {
 					return nil, false
 				}
+				out[cnt] = token{kind: tokHex, start: uint32(start), end: uint32(i)}
+				cnt++
 				continue
 			}
 		}
@@ -181,9 +411,11 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 				for q < i && isASCIIDigit(s[q]) {
 					q++
 				}
-				if !emit(tokDigit, p, q) {
+				if cnt >= len(out) {
 					return nil, false
 				}
+				out[cnt] = token{kind: tokDigit, start: uint32(p), end: uint32(q)}
+				cnt++
 				p = q
 				continue
 			}
@@ -192,9 +424,11 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 				((p > start && isASCIIDigit(s[p-1])) || (p+1 < i && isASCIIDigit(s[p+1]))) &&
 				!(p+1 < i && isASCIIAlpha(s[p+1])) &&
 				!(p > start && isASCIIAlpha(s[p-1])) {
-				if !emit(tokDelim, p, p+1) {
+				if cnt >= len(out) {
 					return nil, false
 				}
+				out[cnt] = token{kind: tokDelim, start: uint32(p), end: uint32(p + 1)}
+				cnt++
 				p++
 				continue
 			}
@@ -205,9 +439,11 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 				}
 				q++
 			}
-			if !emit(tokWord, p, q) {
+			if cnt >= len(out) {
 				return nil, false
 			}
+			out[cnt] = token{kind: tokWord, start: uint32(p), end: uint32(q)}
+			cnt++
 			p = q
 		}
 	}
@@ -218,18 +454,18 @@ func tokenize(s []byte, out []token) ([]token, bool) {
 // Fixed-length tokHex segments include their length so UUIDs/hashes group cleanly.
 func signatureHash(s []byte, toks []token) uint64 {
 	var h uint64 = 14695981039346656037
-	mix := func(v uint64) {
-		h ^= v
-		h *= 1099511628211
-	}
-	mix(uint64(len(toks)))
+	h ^= uint64(len(toks))
+	h *= 1099511628211
 	for _, tk := range toks {
-		mix(uint64(tk.kind))
+		h ^= uint64(tk.kind)
+		h *= 1099511628211
 		switch tk.kind {
 		case tokDelim:
-			mix(uint64(s[tk.start]))
+			h ^= uint64(s[tk.start])
+			h *= 1099511628211
 		case tokHex:
-			mix(uint64(tk.end - tk.start))
+			h ^= uint64(tk.end - tk.start)
+			h *= 1099511628211
 		}
 	}
 	return h
@@ -289,14 +525,29 @@ func isBitSet(nulls []uint64, row int) bool {
 // free-text bailout or is not strictly smaller than opts.BaselineBytes (or the
 // default raw baseline when BaselineBytes == 0).
 func Encode(rows [][]byte, nulls []uint64, opts Options) ([]byte, error) {
-	return EncodeInto(nil, rows, nulls, opts)
+	return EncodeIntoWithScratch(nil, rows, nulls, opts, nil)
+}
+
+// EncodeInto encodes rows into dst[:0] if capacity permits, returning ErrNoTemplate
+// if the column is unsuitable (e.g. free text) or not strictly smaller than the baseline.
+func EncodeInto(dst []byte, rows [][]byte, nulls []uint64, opts Options) ([]byte, error) {
+	return EncodeIntoWithScratch(dst, rows, nulls, opts, nil)
 }
 
 // EncodeIfSmaller encodes rows into dst only when the resulting VTP1 page is
 // strictly smaller than baselineBytes. Returns (nil, false, nil) on bailout or
 // when not strictly smaller.
 func EncodeIfSmaller(dst []byte, rows [][]byte, nulls []uint64, baselineBytes int) ([]byte, bool, error) {
-	out, err := EncodeInto(dst, rows, nulls, Options{BaselineBytes: baselineBytes})
+	return EncodeIfSmallerWithScratch(dst, rows, nulls, baselineBytes, nil)
+}
+
+// EncodeIfSmallerWithScratch encodes rows into dst using caller-owned scratch
+// only when the resulting VTP1 page is strictly smaller than baselineBytes.
+// Returns (nil, false, nil) on bailout or when not strictly smaller.
+//
+// The returned page slice never retains references into sc or rows.
+func EncodeIfSmallerWithScratch(dst []byte, rows [][]byte, nulls []uint64, baselineBytes int, sc *EncodeScratch) ([]byte, bool, error) {
+	out, err := EncodeIntoWithScratch(dst, rows, nulls, Options{BaselineBytes: baselineBytes}, sc)
 	if err == ErrNoTemplate {
 		return nil, false, nil
 	}
@@ -306,34 +557,71 @@ func EncodeIfSmaller(dst []byte, rows [][]byte, nulls []uint64, baselineBytes in
 	return out, true, nil
 }
 
-// plannedPart holds the chosen encoded stream for one part of one template.
+// plannedPart holds the chosen encoded stream for one part of one template,
+// referencing bytes inside EncodeScratch.streamArena.
 type plannedPart struct {
 	kind      PartKind
 	flags     uint8
 	param     uint16
 	bitWidth  uint8
-	stream    []byte
+	streamOff int
+	streamLen int
+	streamCap int
+}
+
+// builtPart describes the candidate stream most recently produced into
+// EncodeScratch.candBuf (or swapped into EncodeScratch.bestBuf).
+type builtPart struct {
+	kind      PartKind
+	flags     uint8
+	param     uint16
+	bitWidth  uint8
+	streamLen int
 	streamCap int
 }
 
 // plannedTemplate holds one compiled template ready for serialization.
 type plannedTemplate struct {
-	rowIDs   []int // page row indices in ascending order
-	literals [][]byte
-	parts    []plannedPart
+	rowIDs []int // page row indices in ascending order (borrows from EncodeScratch)
+	lits   []litSpan
+	parts  []plannedPart
 }
 
 // rowGroup groups rows sharing the same structural signature.
 type rowGroup struct {
-	hash    uint64
-	repIdx  int // representative row index
-	repToks []token
-	rowIDs  []int
+	hash   uint64
+	repIdx int // representative row index
+	tokOff int
+	tokLen int
+	poolID int // index into EncodeScratch.groupRowIDs
 }
 
-// EncodeInto encodes rows into dst[:0] if capacity permits, returning ErrNoTemplate
-// if the column is unsuitable (e.g. free text) or not strictly smaller than the baseline.
-func EncodeInto(dst []byte, rows [][]byte, nulls []uint64, opts Options) ([]byte, error) {
+func sortRowGroups(groups []rowGroup, rowIDs *[maxTrackedGroup][]int) {
+	for i := 1; i < len(groups); i++ {
+		cur := groups[i]
+		curLen := len(rowIDs[cur.poolID])
+		j := i - 1
+		for j >= 0 {
+			prevLen := len(rowIDs[groups[j].poolID])
+			if prevLen > curLen || (prevLen == curLen && groups[j].repIdx <= cur.repIdx) {
+				break
+			}
+			groups[j+1] = groups[j]
+			j--
+		}
+		groups[j+1] = cur
+	}
+}
+
+// EncodeIntoWithScratch encodes rows into dst[:0] (allocating a fresh slice if
+// cap(dst) is insufficient) using caller-owned scratch sc for zero-allocation
+// warm encoding. Returns ErrNoTemplate if the column is unsuitable (e.g. free
+// text) or not strictly smaller than the baseline.
+//
+// Passing sc == nil allocates a temporary scratch buffer for the call.
+// The returned slice never retains references into sc or rows; dst must not
+// alias rows.
+func EncodeIntoWithScratch(dst []byte, rows [][]byte, nulls []uint64, opts Options, sc *EncodeScratch) ([]byte, error) {
 	n := len(rows)
 	if n > MaxPageRows {
 		return nil, ErrBounds
@@ -359,11 +647,16 @@ func EncodeInto(dst []byte, rows [][]byte, nulls []uint64, opts Options) ([]byte
 		slack = 0
 	}
 
+	if sc == nil {
+		sc = &EncodeScratch{}
+	}
+	sc.Reset()
+
 	// Empty or all-null page: encode trivial 1-template 0-part page.
 	if nonNull == 0 {
-		var tpl plannedTemplate
-		tpl.literals = [][]byte{nil}
-		out := serializePage(dst, n, hasNulls, nulls, nil, []plannedTemplate{tpl}, baseline)
+		sc.tplLits[0] = append(sc.tplLits[0], litSpan{off: 0, len: 0})
+		sc.templates = append(sc.templates, plannedTemplate{lits: sc.tplLits[0]})
+		out := serializePage(dst, n, hasNulls, nulls, nil, sc.templates, baseline, sc)
 		if len(out) >= baseline || len(out) > MaxPageBytes {
 			return nil, ErrNoTemplate
 		}
@@ -371,8 +664,14 @@ func EncodeInto(dst []byte, rows [][]byte, nulls []uint64, opts Options) ([]byte
 	}
 
 	// Step 1: Fast free-text bailout probe over the first DefaultProbeRows non-null rows.
-	var probeTokBuf [DefaultProbeRows][maxTokensPerRow]token
-	var probeGroups [DefaultProbeRows]rowGroup
+	type probeGroup struct {
+		hash   uint64
+		repIdx int
+		tokOff int
+		tokLen int
+	}
+	var probeTokBuf [DefaultProbeRows * maxTokensPerRow]token
+	var probeGroups [DefaultProbeRows]probeGroup
 	numProbeGroups := 0
 	probed := 0
 	repeated := 0
@@ -392,7 +691,8 @@ func EncodeInto(dst []byte, rows [][]byte, nulls []uint64, opts Options) ([]byte
 			}
 			continue
 		}
-		toks, ok := tokenize(row, probeTokBuf[probed][:])
+		tokBase := probed * maxTokensPerRow
+		toks, ok := tokenize(row, probeTokBuf[tokBase:tokBase+maxTokensPerRow])
 		if !ok {
 			tooManyTokens++
 			probed++
@@ -404,14 +704,20 @@ func EncodeInto(dst []byte, rows [][]byte, nulls []uint64, opts Options) ([]byte
 		h := signatureHash(row, toks)
 		matched := false
 		for g := range numProbeGroups {
-			if probeGroups[g].hash == h && signatureEqual(row, toks, rows[probeGroups[g].repIdx], probeGroups[g].repToks) {
+			pg := &probeGroups[g]
+			if pg.hash == h && signatureEqual(row, toks, rows[pg.repIdx], probeTokBuf[pg.tokOff:pg.tokOff+pg.tokLen]) {
 				repeated++
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			probeGroups[numProbeGroups] = rowGroup{hash: h, repIdx: i, repToks: toks}
+			probeGroups[numProbeGroups] = probeGroup{
+				hash:   h,
+				repIdx: i,
+				tokOff: tokBase,
+				tokLen: len(toks),
+			}
 			numProbeGroups++
 		}
 		probed++
@@ -436,158 +742,182 @@ func EncodeInto(dst []byte, rows [][]byte, nulls []uint64, opts Options) ([]byte
 	}
 
 	// Step 2: Group all non-null rows by structural signature.
-	var groups []rowGroup
-	var tokArena []token
 	var scratchToks [maxTokensPerRow]token
-	var emptyRows []int
-	var outlierRows []int
-
 	for i := range n {
 		if isBitSet(nulls, i) {
 			continue
 		}
 		row := rows[i]
 		if len(row) == 0 {
-			emptyRows = append(emptyRows, i)
+			sc.emptyRows = append(sc.emptyRows, i)
 			continue
 		}
 		toks, ok := tokenize(row, scratchToks[:])
 		if !ok {
-			outlierRows = append(outlierRows, i)
+			sc.outlierRows = append(sc.outlierRows, i)
 			continue
 		}
 		h := signatureHash(row, toks)
 		found := -1
-		for g := range groups {
-			if groups[g].hash == h && signatureEqual(row, toks, rows[groups[g].repIdx], groups[g].repToks) {
+		for g := range sc.groups {
+			grp := &sc.groups[g]
+			if grp.hash == h && signatureEqual(row, toks, rows[grp.repIdx], sc.tokArena[grp.tokOff:grp.tokOff+grp.tokLen]) {
 				found = g
 				break
 			}
 		}
 		if found >= 0 {
-			groups[found].rowIDs = append(groups[found].rowIDs, i)
+			pid := sc.groups[found].poolID
+			sc.groupRowIDs[pid] = append(sc.groupRowIDs[pid], i)
 			continue
 		}
 		// Limit distinct groups tracked so pathological inputs stay fast.
-		if len(groups) >= MaxTemplates*3 {
-			outlierRows = append(outlierRows, i)
+		if len(sc.groups) >= maxTrackedGroup {
+			sc.outlierRows = append(sc.outlierRows, i)
 			continue
 		}
-		start := len(tokArena)
-		tokArena = append(tokArena, toks...)
-		groups = append(groups, rowGroup{
-			hash:    h,
-			repIdx:  i,
-			repToks: tokArena[start : start+len(toks)],
-			rowIDs:  []int{i},
+		pid := len(sc.groups)
+		sc.groupRowIDs[pid] = append(sc.groupRowIDs[pid], i)
+		start := len(sc.tokArena)
+		sc.tokArena = append(sc.tokArena, toks...)
+		sc.groups = append(sc.groups, rowGroup{
+			hash:   h,
+			repIdx: i,
+			tokOff: start,
+			tokLen: len(toks),
+			poolID: pid,
 		})
 	}
 
 	// Sort groups by descending row count so dominant templates get priority.
-	slices.SortFunc(groups, func(a, b rowGroup) int {
-		if len(a.rowIDs) != len(b.rowIDs) {
-			return len(b.rowIDs) - len(a.rowIDs)
-		}
-		return a.repIdx - b.repIdx
-	})
+	sortRowGroups(sc.groups, &sc.groupRowIDs)
 
 	// Reserve room for optional empty-string template and optional raw outlier template.
 	maxRealGroups := MaxTemplates
-	hasEmpty := len(emptyRows) > 0
+	hasEmpty := len(sc.emptyRows) > 0
 	if hasEmpty {
 		maxRealGroups--
 	}
 
 	// Keep groups with >= 2 rows (or single group covering all non-empty rows).
-	kept := make([]rowGroup, 0, min(len(groups), maxRealGroups))
-	for _, g := range groups {
-		if len(kept) < maxRealGroups && (len(g.rowIDs) >= 2 || len(groups) == 1) {
-			kept = append(kept, g)
+	for _, g := range sc.groups {
+		gRows := sc.groupRowIDs[g.poolID]
+		if len(sc.kept) < maxRealGroups && (len(gRows) >= 2 || len(sc.groups) == 1) {
+			sc.kept = append(sc.kept, g)
 		} else {
-			outlierRows = append(outlierRows, g.rowIDs...)
+			sc.outlierRows = append(sc.outlierRows, gRows...)
 		}
 	}
 
 	// Need space for outlier catch-all template if outliers remain.
-	if len(outlierRows) > 0 {
-		for len(kept)+boolToInt(hasEmpty)+1 > MaxTemplates && len(kept) > 0 {
-			last := kept[len(kept)-1]
-			kept = kept[:len(kept)-1]
-			outlierRows = append(outlierRows, last.rowIDs...)
+	if len(sc.outlierRows) > 0 {
+		for len(sc.kept)+boolToInt(hasEmpty)+1 > MaxTemplates && len(sc.kept) > 0 {
+			last := sc.kept[len(sc.kept)-1]
+			sc.kept = sc.kept[:len(sc.kept)-1]
+			sc.outlierRows = append(sc.outlierRows, sc.groupRowIDs[last.poolID]...)
 		}
 	}
-	if len(kept) == 0 && !hasEmpty {
+	if len(sc.kept) == 0 && !hasEmpty {
 		return nil, ErrNoTemplate
 	}
 	// If too many rows fell into the raw outlier bucket, bail out unless tiny page.
-	if len(kept) == 0 && hasEmpty && len(outlierRows)*2 > nonNull {
+	if len(sc.kept) == 0 && hasEmpty && len(sc.outlierRows)*2 > nonNull {
 		return nil, ErrNoTemplate
 	}
-	if len(outlierRows)*2 > nonNull {
+	if len(sc.outlierRows)*2 > nonNull {
 		return nil, ErrNoTemplate
 	}
 
 	// Step 3: Build compiled templates for each kept group.
-	templates := make([]plannedTemplate, 0, len(kept)+2)
-	for gIdx := range kept {
-		g := &kept[gIdx]
-		slices.Sort(g.rowIDs)
-		tpl, ok := buildTemplateFromGroup(rows, g, slack)
+	for gIdx := range sc.kept {
+		g := &sc.kept[gIdx]
+		gRowIDs := sc.groupRowIDs[g.poolID]
+		slices.Sort(gRowIDs)
+		tIdx := len(sc.templates)
+		tpl, ok := buildTemplateFromGroup(rows, g, gRowIDs, tIdx, slack, sc)
 		if !ok {
-			outlierRows = append(outlierRows, g.rowIDs...)
+			sc.outlierRows = append(sc.outlierRows, gRowIDs...)
 			continue
 		}
-		templates = append(templates, tpl)
+		sc.templates = append(sc.templates, tpl)
 	}
 
 	if hasEmpty {
-		slices.Sort(emptyRows)
-		templates = append(templates, plannedTemplate{
-			rowIDs:   emptyRows,
-			literals: [][]byte{nil},
+		slices.Sort(sc.emptyRows)
+		tIdx := len(sc.templates)
+		sc.tplLits[tIdx] = append(sc.tplLits[tIdx][:0], litSpan{off: 0, len: 0})
+		sc.templates = append(sc.templates, plannedTemplate{
+			rowIDs: sc.emptyRows,
+			lits:   sc.tplLits[tIdx],
 		})
 	}
 
-	if len(outlierRows) > 0 {
-		if len(templates) >= MaxTemplates {
+	if len(sc.outlierRows) > 0 {
+		if len(sc.templates) >= MaxTemplates {
 			return nil, ErrNoTemplate
 		}
-		slices.Sort(outlierRows)
-		vals := make([][]byte, len(outlierRows))
-		for i, r := range outlierRows {
+		slices.Sort(sc.outlierRows)
+		vals := sc.ensureVals(len(sc.outlierRows))
+		for i, r := range sc.outlierRows {
 			vals[i] = rows[r]
 		}
-		part := buildRawOrDictPart(vals, nil, true, slack)
-		templates = append(templates, plannedTemplate{
-			rowIDs:   outlierRows,
-			literals: [][]byte{nil, nil},
-			parts:    []plannedPart{part},
+		best, ok := buildRawOrDictPart(vals, nil, true, slack, sc)
+		if !ok {
+			return nil, ErrNoTemplate
+		}
+		tIdx := len(sc.templates)
+		sc.tplLits[tIdx] = append(sc.tplLits[tIdx][:0], litSpan{off: 0, len: 0}, litSpan{off: 0, len: 0})
+		sOff := len(sc.streamArena)
+		sc.streamArena = append(sc.streamArena, sc.bestBuf[:best.streamLen]...)
+		sc.tplParts[tIdx] = append(sc.tplParts[tIdx][:0], plannedPart{
+			kind:      best.kind,
+			flags:     best.flags,
+			param:     best.param,
+			bitWidth:  best.bitWidth,
+			streamOff: sOff,
+			streamLen: best.streamLen,
+			streamCap: best.streamCap,
+		})
+		sc.templates = append(sc.templates, plannedTemplate{
+			rowIDs: sc.outlierRows,
+			lits:   sc.tplLits[tIdx],
+			parts:  sc.tplParts[tIdx],
 		})
 	}
 
-	if len(templates) == 0 || len(templates) > MaxTemplates {
+	if len(sc.templates) == 0 || len(sc.templates) > MaxTemplates {
 		return nil, ErrNoTemplate
 	}
 
 	// Build row-order template IDs for all non-null rows.
 	var tplIDs []uint32
-	if len(templates) > 1 {
-		rowToTpl := make([]uint32, n)
-		for tIdx := range templates {
-			for _, r := range templates[tIdx].rowIDs {
-				rowToTpl[r] = uint32(tIdx)
+	if len(sc.templates) > 1 {
+		if cap(sc.rowToTpl) < n {
+			sc.rowToTpl = make([]uint32, n)
+		} else {
+			sc.rowToTpl = sc.rowToTpl[:n]
+			clear(sc.rowToTpl)
+		}
+		for tIdx := range sc.templates {
+			for _, r := range sc.templates[tIdx].rowIDs {
+				sc.rowToTpl[r] = uint32(tIdx)
 			}
 		}
-		tplIDs = make([]uint32, 0, nonNull)
+		if cap(sc.tplIDs) < nonNull {
+			sc.tplIDs = make([]uint32, 0, nonNull)
+		} else {
+			sc.tplIDs = sc.tplIDs[:0]
+		}
 		for i := range n {
 			if isBitSet(nulls, i) {
 				continue
 			}
-			tplIDs = append(tplIDs, rowToTpl[i])
+			sc.tplIDs = append(sc.tplIDs, sc.rowToTpl[i])
 		}
+		tplIDs = sc.tplIDs
 	}
 
-	out := serializePage(dst, n, hasNulls, nulls, tplIDs, templates, baseline)
+	out := serializePage(dst, n, hasNulls, nulls, tplIDs, sc.templates, baseline, sc)
 	if len(out) >= baseline || len(out) > MaxPageBytes {
 		return nil, ErrNoTemplate
 	}
@@ -603,105 +933,90 @@ func boolToInt(b bool) int {
 
 // buildTemplateFromGroup compiles a group of rows with identical structural
 // signature into a canonical single-way-splittable plannedTemplate.
-func buildTemplateFromGroup(rows [][]byte, g *rowGroup, slack int) (plannedTemplate, bool) {
-	numToks := len(g.repToks)
-	gRows := len(g.rowIDs)
+func buildTemplateFromGroup(rows [][]byte, g *rowGroup, gRowIDs []int, tIdx int, slack int, sc *EncodeScratch) (plannedTemplate, bool) {
+	numToks := g.tokLen
+	gRows := len(gRowIDs)
 	if numToks == 0 || gRows == 0 {
 		return plannedTemplate{}, false
 	}
 
-	// Extract token slices for every row in the group.
-	tokMatrix := make([][]token, gRows)
-	tokFlat := make([]token, gRows*numToks)
-	for ri, rowIdx := range g.rowIDs {
-		toks, ok := tokenize(rows[rowIdx], tokFlat[ri*numToks:(ri+1)*numToks])
+	// Extract token slices for every row in the group into reusable scratch buffers.
+	flatNeed := gRows * numToks
+	if cap(sc.tokFlat) < flatNeed {
+		sc.tokFlat = make([]token, flatNeed)
+	} else {
+		sc.tokFlat = sc.tokFlat[:flatNeed]
+	}
+	if cap(sc.tokMatrix) < gRows {
+		sc.tokMatrix = make([][]token, gRows)
+	} else {
+		sc.tokMatrix = sc.tokMatrix[:gRows]
+	}
+	for ri, rowIdx := range gRowIDs {
+		toks, ok := tokenize(rows[rowIdx], sc.tokFlat[ri*numToks:(ri+1)*numToks])
 		if !ok || len(toks) != numToks {
 			return plannedTemplate{}, false
 		}
-		tokMatrix[ri] = toks
+		sc.tokMatrix[ri] = toks
 	}
 
 	// Determine which token positions are constant across all rows in the group.
-	isConst := make([]bool, numToks)
-	repRow := rows[g.rowIDs[0]]
+	if cap(sc.isConst) < numToks {
+		sc.isConst = make([]bool, numToks)
+	} else {
+		sc.isConst = sc.isConst[:numToks]
+	}
+	repToks := sc.tokArena[g.tokOff : g.tokOff+g.tokLen]
+	// Build alternating literal runs and variable slot ranges.
+	sc.tplLits[tIdx] = sc.tplLits[tIdx][:0]
+	sc.slots = sc.slots[:0]
+	sc.curLit = sc.curLit[:0]
+	repRow := rows[gRowIDs[0]]
 	for ti := range numToks {
-		tk := g.repToks[ti]
-		if tk.kind == tokDelim {
-			isConst[ti] = true
+		if repToks[ti].kind == tokDelim {
+			sc.isConst[ti] = true
 			continue
 		}
-		ref := repRow[tokMatrix[0][ti].start:tokMatrix[0][ti].end]
+		ref := repRow[sc.tokMatrix[0][ti].start:sc.tokMatrix[0][ti].end]
 		same := true
 		for ri := 1; ri < gRows; ri++ {
-			t := tokMatrix[ri][ti]
-			if !bytes.Equal(rows[g.rowIDs[ri]][t.start:t.end], ref) {
+			t := sc.tokMatrix[ri][ti]
+			if !bytes.Equal(rows[gRowIDs[ri]][t.start:t.end], ref) {
 				same = false
 				break
 			}
 		}
-		isConst[ti] = same
+		sc.isConst[ti] = same
 	}
 
-	// Special optimization: for constant-length tokHex positions where one leading
-	// prefix or suffix is constant (e.g. UUIDv4 version nibble '4' at index 14),
-	// keep the token whole so PartHex stays nibble-compact and clean.
-
-	// Build alternating literal runs and variable slot ranges.
-	type slotSpan struct {
-		startTok int // inclusive
-		endTok   int // exclusive
-		kind     tokKind
-		fixedLen int // >0 if all rows have identical byte length
-	}
-	var lits [][]byte
-	var slots []slotSpan
-
-	curLit := make([]byte, 0, 64)
 	ti := 0
 	for ti < numToks {
-		if isConst[ti] {
-			t := tokMatrix[0][ti]
-			curLit = append(curLit, repRow[t.start:t.end]...)
+		if sc.isConst[ti] {
+			t := sc.tokMatrix[0][ti]
+			sc.curLit = append(sc.curLit, repRow[t.start:t.end]...)
 			ti++
 			continue
 		}
-		// Flush preceding literal.
-		litCopy := make([]byte, len(curLit))
-		copy(litCopy, curLit)
-		lits = append(lits, litCopy)
-		curLit = curLit[:0]
+		if len(sc.curLit) > MaxLiteralLen {
+			return plannedTemplate{}, false
+		}
+		sc.tplLits[tIdx] = append(sc.tplLits[tIdx], sc.appendLit(sc.curLit))
+		sc.curLit = sc.curLit[:0]
 
-		slots = append(slots, slotSpan{
+		sc.slots = append(sc.slots, slotSpan{
 			startTok: ti,
 			endTok:   ti + 1,
-			kind:     tokMatrix[0][ti].kind,
+			kind:     sc.tokMatrix[0][ti].kind,
 		})
 		ti++
 	}
-	litCopy := make([]byte, len(curLit))
-	copy(litCopy, curLit)
-	lits = append(lits, litCopy)
-
-	// Merge adjacent variable slots when separated by an empty literal and the
-	// left slot is not strictly fixed-width (so split remains unambiguous).
-	// Also check literal length limit.
-	for i := 0; i < len(lits); i++ {
-		if len(lits[i]) > MaxLiteralLen {
-			return plannedTemplate{}, false
-		}
+	if len(sc.curLit) > MaxLiteralLen {
+		return plannedTemplate{}, false
 	}
-
-	// Helper to collect byte slices for a token span across all group rows.
-	collectSpan := func(sp slotSpan) [][]byte {
-		vals := make([][]byte, gRows)
-		for ri, rowIdx := range g.rowIDs {
-			r := rows[rowIdx]
-			a := tokMatrix[ri][sp.startTok].start
-			b := tokMatrix[ri][sp.endTok-1].end
-			vals[ri] = r[a:b]
-		}
-		return vals
-	}
+	sc.tplLits[tIdx] = append(sc.tplLits[tIdx], sc.appendLit(sc.curLit))
+	sc.curLit = sc.curLit[:0]
+	lits := sc.tplLits[tIdx]
+	slots := sc.slots
 
 	// Enforce MaxParts by merging tail slots if needed.
 	for len(slots) > MaxParts {
@@ -715,18 +1030,27 @@ func buildTemplateFromGroup(rows [][]byte, g *rowGroup, slack int) (plannedTempl
 		slots = slots[:len(slots)-1]
 		lits = append(lits[:len(lits)-2], lits[len(lits)-1])
 	}
+	sc.tplLits[tIdx] = lits
+	sc.slots = slots
 
 	// Choose the smallest canonical encoding for each slot.
-	parts := make([]plannedPart, len(slots))
-	// Merge adjacent variable slots separated by empty literal if needed for canonical split.
+	sc.tplParts[tIdx] = sc.tplParts[tIdx][:0]
+	vals := sc.ensureVals(gRows)
 	for si := 0; si < len(slots); si++ {
 		isLast := si == len(slots)-1
 		var nextLit []byte
 		if !isLast {
-			nextLit = lits[si+1]
+			sp := lits[si+1]
+			nextLit = sc.litArena[sp.off : sp.off+sp.len]
 		}
-		vals := collectSpan(slots[si])
-		p, ok := chooseBestPart(vals, slots[si].kind, nextLit, isLast, slack)
+		sp := slots[si]
+		for ri, rowIdx := range gRowIDs {
+			r := rows[rowIdx]
+			a := sc.tokMatrix[ri][sp.startTok].start
+			b := sc.tokMatrix[ri][sp.endTok-1].end
+			vals[ri] = r[a:b]
+		}
+		best, ok := chooseBestPart(vals, sp.kind, nextLit, isLast, slack, sc)
 		if !ok {
 			// If slot cannot be encoded unambiguously before an empty/colliding literal,
 			// merge it with the next slot (if any) and retry.
@@ -738,30 +1062,45 @@ func buildTemplateFromGroup(rows [][]byte, g *rowGroup, slack int) (plannedTempl
 				}
 				slots = append(slots[:si+1], slots[si+2:]...)
 				lits = append(lits[:si+1], lits[si+2:]...)
+				sc.slots = slots
+				sc.tplLits[tIdx] = lits
 				si--
 				continue
 			}
 			return plannedTemplate{}, false
 		}
-		parts[si] = p
+		sOff := len(sc.streamArena)
+		sc.streamArena = append(sc.streamArena, sc.bestBuf[:best.streamLen]...)
+		sc.tplParts[tIdx] = append(sc.tplParts[tIdx], plannedPart{
+			kind:      best.kind,
+			flags:     best.flags,
+			param:     best.param,
+			bitWidth:  best.bitWidth,
+			streamOff: sOff,
+			streamLen: best.streamLen,
+			streamCap: best.streamCap,
+		})
 	}
-	parts = parts[:len(slots)]
+	parts := sc.tplParts[tIdx]
 
 	// Final sanity check: every literal fits uint16 and every reconstructed row
 	// matches byte-for-byte (catches any subtle split edge case at encode time).
 	var chk Template
 	chk.RowCount = gRows
 	chk.NumParts = len(parts)
-	chk.Literals = lits
-	chk.Parts = make([]PartDesc, len(parts))
+	chk.Literals = sc.chkLits[:len(lits)]
+	for i, sp := range lits {
+		if int(sp.len) > MaxLiteralLen {
+			return plannedTemplate{}, false
+		}
+		chk.Literals[i] = sc.litArena[sp.off : sp.off+sp.len]
+	}
+	chk.Parts = sc.chkParts[:len(parts)]
 	for i, pp := range parts {
 		chk.Parts[i] = PartDesc{Kind: pp.kind, Flags: pp.flags, Param: pp.param, BitWidth: pp.bitWidth}
 	}
-	for i, lit := range lits {
-		if len(lit) > MaxLiteralLen {
-			return plannedTemplate{}, false
-		}
-		if i > 0 && i < len(lits)-1 && len(lit) == 0 {
+	for i, sp := range lits {
+		if i > 0 && i < len(lits)-1 && sp.len == 0 {
 			prev := parts[i-1]
 			isFixed := (prev.kind == PartUint && prev.param > 0) || prev.kind == PartHex || (prev.kind == PartRaw && prev.param > 0)
 			if !isFixed {
@@ -770,130 +1109,120 @@ func buildTemplateFromGroup(rows [][]byte, g *rowGroup, slack int) (plannedTempl
 		}
 	}
 	// Verify representative rows split cleanly back to the exact same values.
-	var splitOut [MaxParts][]byte
 	checkStep := max(1, gRows/16)
 	for ri := 0; ri < gRows; ri += checkStep {
-		if !chk.Split(rows[g.rowIDs[ri]], splitOut[:len(parts)]) {
+		if !chk.Split(rows[gRowIDs[ri]], sc.splitOut[:len(parts)]) {
 			return plannedTemplate{}, false
 		}
 	}
 
 	return plannedTemplate{
-		rowIDs:   g.rowIDs,
-		literals: lits,
-		parts:    parts,
+		rowIDs: gRowIDs,
+		lits:   lits,
+		parts:  parts,
 	}, true
 }
 
-// chooseBestPart selects the smallest canonically valid part encoding for vals.
-func chooseBestPart(vals [][]byte, hint tokKind, nextLit []byte, isLast bool, slack int) (plannedPart, bool) {
+// chooseBestPart selects the smallest canonically valid part encoding for vals,
+// leaving the winning encoded stream bytes in sc.bestBuf[:best.streamLen].
+func chooseBestPart(vals [][]byte, hint tokKind, nextLit []byte, isLast bool, slack int, sc *EncodeScratch) (builtPart, bool) {
 	hasNext := !isLast
 	emptyNext := hasNext && len(nextLit) == 0
 
-	var best plannedPart
+	var best builtPart
 	hasBest := false
-	consider := func(cand plannedPart) {
-		if !hasBest || len(cand.stream) < len(best.stream) {
+	consider := func(cand builtPart) {
+		if !hasBest || cand.streamLen < best.streamLen {
 			best = cand
 			hasBest = true
+			sc.candBuf, sc.bestBuf = sc.bestBuf, sc.candBuf
 		}
 	}
 
 	// 1. Check uniform fixed length (enables empty nextLit and zero-overhead PartRaw/PartHex/PartUint).
-	fixedLen := -1
-	if len(vals) > 0 {
-		fl := len(vals[0])
-		same := true
-		for _, v := range vals[1:] {
-			if len(v) != fl {
-				same = false
-				break
-			}
-		}
-		if same {
-			fixedLen = fl
-		}
-	}
+	fixedLen := uniformLen(vals)
 
 	// 2. Try PartUint (fixed-width zero-padded OR canonical var-width).
-	if p, ok := tryBuildUintPart(vals, fixedLen, nextLit, isLast, slack); ok {
+	if p, ok := tryBuildUintPart(vals, fixedLen, nextLit, isLast, slack, sc); ok {
 		consider(p)
 	}
 
 	// 3. Try PartInt (signed canonical int64).
 	if hint == tokSign || (!hasBest && len(vals) > 0 && len(vals[0]) > 0 && vals[0][0] == '-') {
-		if p, ok := tryBuildIntPart(vals, nextLit, isLast, slack); ok {
+		if p, ok := tryBuildIntPart(vals, nextLit, isLast, slack, sc); ok {
 			consider(p)
 		}
 	}
 
 	// 4. Try PartHex (fixed-length uniform-case ASCII hex, 4 bits/char).
 	if fixedLen > 0 && fixedLen <= MaxLiteralLen {
-		if p, ok := tryBuildHexPart(vals, fixedLen, slack); ok {
+		if p, ok := tryBuildHexPart(vals, fixedLen, slack, sc); ok {
 			consider(p)
 		}
 	}
 
 	// 5. Try PartDict (sorted short dictionary, only allowed if nextLit non-empty or isLast).
 	if !emptyNext {
-		if p, ok := tryBuildDictPart(vals, nextLit, isLast, slack); ok {
+		if p, ok := tryBuildDictPart(vals, nextLit, isLast, slack, sc); ok {
 			consider(p)
 		}
 	}
 
 	// 6. Try PartRaw (fixed-length allowed with empty nextLit; variable requires non-collision).
-	if p, ok := tryBuildRawPart(vals, fixedLen, nextLit, isLast, slack); ok {
+	if p, ok := tryBuildRawPart(vals, fixedLen, nextLit, isLast, slack, sc); ok {
 		consider(p)
 	}
 
 	return best, hasBest
 }
 
-func buildRawOrDictPart(vals [][]byte, nextLit []byte, isLast bool, slack int) plannedPart {
-	fixedLen := -1
-	if len(vals) > 0 {
-		fl := len(vals[0])
-		same := true
-		for _, v := range vals[1:] {
-			if len(v) != fl {
-				same = false
-				break
-			}
-		}
-		if same {
-			fixedLen = fl
+func uniformLen(vals [][]byte) int {
+	if len(vals) == 0 {
+		return -1
+	}
+	fl := len(vals[0])
+	for _, v := range vals[1:] {
+		if len(v) != fl {
+			return -1
 		}
 	}
-	if p, ok := tryBuildDictPart(vals, nextLit, isLast, slack); ok {
-		if rp, rok := tryBuildRawPart(vals, fixedLen, nextLit, isLast, slack); !rok || len(p.stream) < len(rp.stream) {
-			return p
-		} else {
-			return rp
-		}
-	}
-	p, _ := tryBuildRawPart(vals, fixedLen, nextLit, isLast, slack)
-	return p
+	return fl
 }
 
-func tryBuildUintPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, slack int) (plannedPart, bool) {
+func buildRawOrDictPart(vals [][]byte, nextLit []byte, isLast bool, slack int, sc *EncodeScratch) (builtPart, bool) {
+	fixedLen := uniformLen(vals)
+	var best builtPart
+	hasBest := false
+	if p, ok := tryBuildDictPart(vals, nextLit, isLast, slack, sc); ok {
+		best = p
+		hasBest = true
+		sc.candBuf, sc.bestBuf = sc.bestBuf, sc.candBuf
+	}
+	if rp, rok := tryBuildRawPart(vals, fixedLen, nextLit, isLast, slack, sc); rok {
+		if !hasBest || rp.streamLen <= best.streamLen {
+			best = rp
+			hasBest = true
+			sc.candBuf, sc.bestBuf = sc.bestBuf, sc.candBuf
+		}
+	}
+	return best, hasBest
+}
+
+func tryBuildUintPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, slack int, sc *EncodeScratch) (builtPart, bool) {
 	if len(vals) == 0 {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	// Check if fixed-width zero-padded uint fits.
 	if fixedLen > 0 && fixedLen <= MaxDigitWidth {
 		minV := uint64(math.MaxUint64)
 		maxV := uint64(0)
-		parsed := make([]uint64, len(vals))
+		parsed := sc.ensureU64(len(vals))
 		okAll := true
-		hasLeadingZero := false
 		for i, v := range vals {
 			u, ok := parseUintFixed(v, fixedLen)
 			if !ok {
 				okAll = false
 				break
-			}
-			if fixedLen > 1 && v[0] == '0' {
-				hasLeadingZero = true
 			}
 			parsed[i] = u
 			if u < minV {
@@ -904,23 +1233,19 @@ func tryBuildUintPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, 
 			}
 		}
 		if okAll {
-			// If no leading zeros AND nextLit is non-empty and doesn't start with digit,
-			// either fixedLen or canonical works — fixedLen is strictly safer for adjacent slots!
-			_ = hasLeadingZero
 			bw := bitWidth64(maxV - minV)
-			deltas := make([]uint64, len(parsed))
 			for i, u := range parsed {
-				deltas[i] = u - minV
+				parsed[i] = u - minV
 			}
 			streamLen := 8 + int(packedBytes64(len(parsed), bw))
-			stream := make([]byte, streamLen)
+			stream := sc.ensureCand(streamLen)
 			binary.LittleEndian.PutUint64(stream[:8], minV)
-			packUint64Safe(stream[8:], deltas, bw)
-			return plannedPart{
+			packUint64Safe(stream[8:], parsed, bw)
+			return builtPart{
 				kind:      PartUint,
 				param:     uint16(fixedLen),
 				bitWidth:  bw,
-				stream:    stream,
+				streamLen: streamLen,
 				streamCap: streamLen + slack,
 			}, true
 		}
@@ -928,15 +1253,15 @@ func tryBuildUintPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, 
 
 	// Variable-width canonical uint64 (cannot precede empty literal or ASCII digit).
 	if !isLast && (len(nextLit) == 0 || isASCIIDigit(nextLit[0])) {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	minV := uint64(math.MaxUint64)
 	maxV := uint64(0)
-	parsed := make([]uint64, len(vals))
+	parsed := sc.ensureU64(len(vals))
 	for i, v := range vals {
 		u, ok := parseUintCanonical(v)
 		if !ok {
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
 		parsed[i] = u
 		if u < minV {
@@ -947,37 +1272,36 @@ func tryBuildUintPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, 
 		}
 	}
 	bw := bitWidth64(maxV - minV)
-	deltas := make([]uint64, len(parsed))
 	for i, u := range parsed {
-		deltas[i] = u - minV
+		parsed[i] = u - minV
 	}
 	streamLen := 8 + int(packedBytes64(len(parsed), bw))
-	stream := make([]byte, streamLen)
+	stream := sc.ensureCand(streamLen)
 	binary.LittleEndian.PutUint64(stream[:8], minV)
-	packUint64Safe(stream[8:], deltas, bw)
-	return plannedPart{
+	packUint64Safe(stream[8:], parsed, bw)
+	return builtPart{
 		kind:      PartUint,
 		param:     0,
 		bitWidth:  bw,
-		stream:    stream,
+		streamLen: streamLen,
 		streamCap: streamLen + slack,
 	}, true
 }
 
-func tryBuildIntPart(vals [][]byte, nextLit []byte, isLast bool, slack int) (plannedPart, bool) {
+func tryBuildIntPart(vals [][]byte, nextLit []byte, isLast bool, slack int, sc *EncodeScratch) (builtPart, bool) {
 	if len(vals) == 0 {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	if !isLast && (len(nextLit) == 0 || isASCIIDigit(nextLit[0])) {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	var minV int64 = math.MaxInt64
 	var maxV int64 = math.MinInt64
-	parsed := make([]int64, len(vals))
+	parsed := sc.ensureI64(len(vals))
 	for i, v := range vals {
 		iv, ok := parseIntCanonical(v)
 		if !ok {
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
 		parsed[i] = iv
 		if iv < minV {
@@ -987,32 +1311,31 @@ func tryBuildIntPart(vals [][]byte, nextLit []byte, isLast bool, slack int) (pla
 			maxV = iv
 		}
 	}
-	span := uint64(maxV) - uint64(minV)
-	bw := bitWidth64(span)
-	deltas := make([]uint64, len(parsed))
+	bw := bitWidth64(uint64(maxV) - uint64(minV))
+	deltas := sc.ensureU64(len(parsed))
 	for i, iv := range parsed {
 		deltas[i] = uint64(iv) - uint64(minV)
 	}
 	streamLen := 8 + int(packedBytes64(len(parsed), bw))
-	stream := make([]byte, streamLen)
+	stream := sc.ensureCand(streamLen)
 	binary.LittleEndian.PutUint64(stream[:8], uint64(minV))
 	packUint64Safe(stream[8:], deltas, bw)
-	return plannedPart{
+	return builtPart{
 		kind:      PartInt,
 		bitWidth:  bw,
-		stream:    stream,
+		streamLen: streamLen,
 		streamCap: streamLen + slack,
 	}, true
 }
 
-func tryBuildHexPart(vals [][]byte, fixedLen int, slack int) (plannedPart, bool) {
+func tryBuildHexPart(vals [][]byte, fixedLen int, slack int, sc *EncodeScratch) (builtPart, bool) {
 	if len(vals) == 0 || fixedLen <= 0 || fixedLen > MaxLiteralLen {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	hasLower, hasUpper := false, false
 	for _, v := range vals {
 		if len(v) != fixedLen {
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
 		for _, c := range v {
 			if c >= '0' && c <= '9' {
@@ -1026,10 +1349,10 @@ func tryBuildHexPart(vals [][]byte, fixedLen int, slack int) (plannedPart, bool)
 				hasUpper = true
 				continue
 			}
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
 		if hasLower && hasUpper {
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
 	}
 	upper := hasUpper
@@ -1039,7 +1362,7 @@ func tryBuildHexPart(vals [][]byte, fixedLen int, slack int) (plannedPart, bool)
 	}
 	totalNibbles := uint64(len(vals)) * uint64(fixedLen)
 	streamLen := int((totalNibbles + 1) >> 1)
-	stream := make([]byte, streamLen)
+	stream := sc.ensureCand(streamLen)
 	nibIdx := uint64(0)
 	for _, v := range vals {
 		for _, c := range v {
@@ -1055,57 +1378,64 @@ func tryBuildHexPart(vals [][]byte, fixedLen int, slack int) (plannedPart, bool)
 	// Fixed-length hex streams never change size under valid same-width edits,
 	// so do not waste slack bytes on them.
 	_ = slack
-	return plannedPart{
+	return builtPart{
 		kind:      PartHex,
 		flags:     flags,
 		param:     uint16(fixedLen),
-		stream:    stream,
+		streamLen: streamLen,
 		streamCap: streamLen,
 	}, true
 }
 
-func tryBuildDictPart(vals [][]byte, nextLit []byte, isLast bool, slack int) (plannedPart, bool) {
+func tryBuildDictPart(vals [][]byte, nextLit []byte, isLast bool, slack int, sc *EncodeScratch) (builtPart, bool) {
 	if len(vals) == 0 {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	if !isLast && len(nextLit) == 0 {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
-	// Deduplicate using a small map only during build; enforce MaxDictEntries/MaxDictBytes.
-	seen := make(map[string]uint32, min(len(vals), 64))
-	entries := make([][]byte, 0, min(len(vals), 64))
+	sc.dictHash.reset(min(len(vals), 64))
+	sc.dictEntries = sc.dictEntries[:0]
 	totalBytes := 0
 	for _, v := range vals {
 		if len(v) > MaxLiteralLen {
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
-		if _, ok := seen[string(v)]; ok {
+		h := hashBytesFNV(v)
+		if _, ok := sc.dictHash.lookup(v, h, sc.dictEntries); ok {
 			continue
 		}
-		if len(entries) >= MaxDictEntries || totalBytes+len(v) > MaxDictBytes {
-			return plannedPart{}, false
+		if len(sc.dictEntries) >= MaxDictEntries || totalBytes+len(v) > MaxDictBytes {
+			return builtPart{}, false
 		}
 		if !isLast && containsBoundaryCollision(v, nextLit) {
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
-		seen[string(v)] = uint32(len(entries))
-		entries = append(entries, v)
+		if (len(sc.dictEntries)+1)*2 > len(sc.dictHash.slots) {
+			sc.dictHash.growAndRehash(sc.dictEntries)
+		}
+		sc.dictHash.insert(h, uint32(len(sc.dictEntries)))
+		sc.dictEntries = append(sc.dictEntries, v)
 		totalBytes += len(v)
 	}
+	entries := sc.dictEntries
+
 	// Sort entries lexicographically for canonical order & O(log D) filter search.
 	slices.SortFunc(entries, bytes.Compare)
+	sc.dictHash.reset(len(entries))
 	for idx, e := range entries {
-		seen[string(e)] = uint32(idx)
+		sc.dictHash.insert(hashBytesFNV(e), uint32(idx))
 	}
 	dc := len(entries)
 	bw := uint8(bits.Len(uint(dc - 1)))
-	codes := make([]uint32, len(vals))
+	codes := sc.ensureDictCodes(len(vals))
 	for i, v := range vals {
-		codes[i] = seen[string(v)]
+		code, _ := sc.dictHash.lookup(v, hashBytesFNV(v), entries)
+		codes[i] = code
 	}
 	codeBytes := bp128.PackedBytes(len(vals), bw)
 	streamLen := 2 + dc*2 + totalBytes + codeBytes
-	stream := make([]byte, streamLen)
+	stream := sc.ensureCand(streamLen)
 	binary.LittleEndian.PutUint16(stream[:2], uint16(dc))
 	cur := 2 + dc*2
 	for idx, e := range entries {
@@ -1114,21 +1444,21 @@ func tryBuildDictPart(vals [][]byte, nextLit []byte, isLast bool, slack int) (pl
 		cur += len(e)
 	}
 	bp128.Pack(stream[cur:], codes, bw)
-	return plannedPart{
+	return builtPart{
 		kind:      PartDict,
 		bitWidth:  bw,
-		stream:    stream,
+		streamLen: streamLen,
 		streamCap: streamLen + slack,
 	}, true
 }
 
-func tryBuildRawPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, slack int) (plannedPart, bool) {
+func tryBuildRawPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, slack int, sc *EncodeScratch) (builtPart, bool) {
 	if len(vals) == 0 {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	if fixedLen > 0 && fixedLen <= MaxLiteralLen {
 		streamLen := len(vals) * fixedLen
-		stream := make([]byte, streamLen)
+		stream := sc.ensureCand(streamLen)
 		pos := 0
 		for _, v := range vals {
 			copy(stream[pos:], v)
@@ -1136,26 +1466,26 @@ func tryBuildRawPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, s
 		}
 		// Fixed-length raw streams never change length in place.
 		_ = slack
-		return plannedPart{
+		return builtPart{
 			kind:      PartRaw,
 			param:     uint16(fixedLen),
-			stream:    stream,
+			streamLen: streamLen,
 			streamCap: streamLen,
 		}, true
 	}
 	if !isLast && len(nextLit) == 0 {
-		return plannedPart{}, false
+		return builtPart{}, false
 	}
 	dataLen := 0
 	for _, v := range vals {
 		if !isLast && containsBoundaryCollision(v, nextLit) {
-			return plannedPart{}, false
+			return builtPart{}, false
 		}
 		dataLen += len(v)
 	}
 	offBytes := (len(vals) + 1) * 4
 	streamLen := offBytes + dataLen
-	stream := make([]byte, streamLen)
+	stream := sc.ensureCand(streamLen)
 	cur := 0
 	for i, v := range vals {
 		binary.LittleEndian.PutUint32(stream[i*4:i*4+4], uint32(cur))
@@ -1163,10 +1493,10 @@ func tryBuildRawPart(vals [][]byte, fixedLen int, nextLit []byte, isLast bool, s
 		cur += len(v)
 	}
 	binary.LittleEndian.PutUint32(stream[len(vals)*4:(len(vals)+1)*4], uint32(cur))
-	return plannedPart{
+	return builtPart{
 		kind:      PartRaw,
 		param:     0,
-		stream:    stream,
+		streamLen: streamLen,
 		streamCap: streamLen + slack,
 	}, true
 }
@@ -1180,6 +1510,7 @@ func serializePage(
 	tplIDs []uint32,
 	templates []plannedTemplate,
 	baseline int,
+	sc *EncodeScratch,
 ) []byte {
 	numTpl := len(templates)
 	idBW := uint8(bits.Len(uint(numTpl - 1)))
@@ -1199,9 +1530,9 @@ func serializePage(
 	dirStart := total
 	for t := range numTpl {
 		tpl := &templates[t]
-		total += TemplateEntrySize + len(tpl.literals)*2
-		for _, lit := range tpl.literals {
-			total += len(lit)
+		total += TemplateEntrySize + len(tpl.lits)*2
+		for _, sp := range tpl.lits {
+			total += int(sp.len)
 		}
 		total += len(tpl.parts) * PartDescSize
 	}
@@ -1256,15 +1587,15 @@ func serializePage(
 		binary.LittleEndian.PutUint32(dst[pos:pos+4], uint32(len(tpl.rowIDs)))
 		dst[pos+4] = uint8(len(tpl.parts))
 		dst[pos+5] = 0
-		binary.LittleEndian.PutUint16(dst[pos+6:pos+8], uint16(len(tpl.literals)))
+		binary.LittleEndian.PutUint16(dst[pos+6:pos+8], uint16(len(tpl.lits)))
 		pos += TemplateEntrySize
-		for l, lit := range tpl.literals {
-			binary.LittleEndian.PutUint16(dst[pos+l*2:pos+l*2+2], uint16(len(lit)))
+		for l, sp := range tpl.lits {
+			binary.LittleEndian.PutUint16(dst[pos+l*2:pos+l*2+2], uint16(sp.len))
 		}
-		pos += len(tpl.literals) * 2
-		for _, lit := range tpl.literals {
-			copy(dst[pos:], lit)
-			pos += len(lit)
+		pos += len(tpl.lits) * 2
+		for _, sp := range tpl.lits {
+			copy(dst[pos:], sc.litArena[sp.off:sp.off+sp.len])
+			pos += int(sp.len)
 		}
 		for _, pp := range tpl.parts {
 			dst[pos] = byte(pp.kind)
@@ -1274,10 +1605,10 @@ func serializePage(
 			dst[pos+5] = 0
 			binary.LittleEndian.PutUint16(dst[pos+6:pos+8], 0)
 			binary.LittleEndian.PutUint32(dst[pos+8:pos+12], streamOff)
-			binary.LittleEndian.PutUint32(dst[pos+12:pos+16], uint32(len(pp.stream)))
+			binary.LittleEndian.PutUint32(dst[pos+12:pos+16], uint32(pp.streamLen))
 			binary.LittleEndian.PutUint32(dst[pos+16:pos+20], uint32(pp.streamCap))
 			pos += PartDescSize
-			copy(dst[streamOff:], pp.stream)
+			copy(dst[streamOff:], sc.streamArena[pp.streamOff:pp.streamOff+pp.streamLen])
 			streamOff += uint32(pp.streamCap)
 		}
 	}

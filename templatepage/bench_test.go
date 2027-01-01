@@ -16,16 +16,20 @@ func makeBenchURLRows(n int) [][]byte {
 	return rows
 }
 
-func BenchmarkEncode_URLs_4096(b *testing.B) {
+func BenchmarkEncodeIntoWithScratch_URLs_4096(b *testing.B) {
 	rows := makeBenchURLRows(4096)
 	raw := defaultBaseline(rows, nil)
 	dst := make([]byte, 0, raw)
+	var sc EncodeScratch
+	var err error
+	if dst, err = EncodeIntoWithScratch(dst[:0], rows, nil, Options{BaselineBytes: raw}, &sc); err != nil {
+		b.Fatal(err)
+	}
 	b.SetBytes(int64(raw))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		var err error
-		dst, err = EncodeInto(dst[:0], rows, nil, Options{BaselineBytes: raw})
+		dst, err = EncodeIntoWithScratch(dst[:0], rows, nil, Options{BaselineBytes: raw}, &sc)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -139,7 +143,7 @@ func BenchmarkFilter_LikePrefix_URLs_4096(b *testing.B) {
 	}
 }
 
-func BenchmarkUpdate_8Rows_URLs_4096(b *testing.B) {
+func BenchmarkUpdateRowsInto_8Rows_URLs_4096(b *testing.B) {
 	rows := makeBenchURLRows(4096)
 	enc, err := Encode(rows, nil, Options{StreamSlackBytes: 64})
 	if err != nil {
@@ -150,20 +154,28 @@ func BenchmarkUpdate_8Rows_URLs_4096(b *testing.B) {
 		r := i * 500
 		ups[i] = RowUpdate{Row: r, Value: rows[(r+1)%len(rows)]}
 	}
+	dst := make([]byte, 0, len(enc))
+	var sc UpdateScratch
+	res, err := UpdateRowsInto(dst[:0], enc, ups, &sc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dst = res.Page
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		res, err := UpdateRows(enc, ups)
+		res, err := UpdateRowsInto(dst[:0], enc, ups, &sc)
 		if err != nil {
 			b.Fatal(err)
 		}
 		if len(res.Page) == 0 {
 			b.Fatal("empty")
 		}
+		dst = res.Page
 	}
 }
 
-func BenchmarkUpdate_100Rows_URLs_4096(b *testing.B) {
+func BenchmarkUpdateRowsInto_100Rows_URLs_4096(b *testing.B) {
 	rows := makeBenchURLRows(4096)
 	enc, err := Encode(rows, nil, Options{StreamSlackBytes: 64})
 	if err != nil {
@@ -174,16 +186,24 @@ func BenchmarkUpdate_100Rows_URLs_4096(b *testing.B) {
 		r := i * 40
 		ups[i] = RowUpdate{Row: r, Value: rows[(r+1)%len(rows)]}
 	}
+	dst := make([]byte, 0, len(enc))
+	var sc UpdateScratch
+	res, err := UpdateRowsInto(dst[:0], enc, ups, &sc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dst = res.Page
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		res, err := UpdateRows(enc, ups)
+		res, err := UpdateRowsInto(dst[:0], enc, ups, &sc)
 		if err != nil {
 			b.Fatal(err)
 		}
 		if len(res.Page) == 0 {
 			b.Fatal("empty")
 		}
+		dst = res.Page
 	}
 }
 
@@ -204,10 +224,11 @@ func BenchmarkBailout_FreeText_4096(b *testing.B) {
 		rows[i] = buf.Bytes()
 	}
 	raw := defaultBaseline(rows, nil)
+	var sc EncodeScratch
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_, ok, err := EncodeIfSmaller(nil, rows, nil, raw)
+		_, ok, err := EncodeIfSmallerWithScratch(nil, rows, nil, raw, &sc)
 		if err != nil || ok {
 			b.Fatalf("expected bailout, ok=%v err=%v", ok, err)
 		}
