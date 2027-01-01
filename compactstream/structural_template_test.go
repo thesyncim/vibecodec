@@ -298,3 +298,52 @@ func TestCompactStreamStructuralTemplateZeroAllocsAndPoolBudget(t *testing.T) {
 		t.Fatalf("tryEncodeStructuralString warm allocs = %g, want 0", n)
 	}
 }
+
+func TestTryEncodeStructuralStringTemplateLosesSmallCandBufZeroAllocs(t *testing.T) {
+	urls := makeTemplateCorpus(256)[0].rows
+	inner := make([][]byte, len(urls))
+	for i, u := range urls {
+		inner[i] = u[1 : len(u)-1]
+	}
+	trialSc := acquireStructural()
+	full, ok := structural.TryEncodeTemplate(nil, inner, 1<<16, trialSc)
+	if !ok {
+		releaseStructural(trialSc)
+		t.Fatal("expected template to encode urls")
+	}
+	losingLimit := compactStreamHeader + len(full)
+	tiny := make([]byte, 0, 16)
+	trialSc.SetCandBuf(tiny[:0])
+	releaseStructural(trialSc)
+
+	var sc Scratch
+	// Warmup once so structuralBuf / fsst scratch are retained.
+	if _, ok := sc.tryEncodeStructuralString(urls, losingLimit, false); ok {
+		t.Fatalf("expected tryEncodeStructuralString to reject at losingLimit=%d", losingLimit)
+	}
+	sc.ClearBorrowed()
+
+	for _, tc := range []struct {
+		name string
+		buf  []byte
+	}{
+		{"nil_candbuf", nil},
+		{"tiny_candbuf", tiny},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := acquireStructural()
+			p.SetCandBuf(tc.buf)
+			releaseStructural(p)
+
+			allocs := testing.AllocsPerRun(20, func() {
+				if _, ok := sc.tryEncodeStructuralString(urls, losingLimit, false); ok {
+					t.Fatalf("expected rejection at losingLimit=%d", losingLimit)
+				}
+				sc.ClearBorrowed()
+			})
+			if allocs != 0 {
+				t.Fatalf("%s tryEncodeStructuralString losing template warm allocs=%v, want 0", tc.name, allocs)
+			}
+		})
+	}
+}

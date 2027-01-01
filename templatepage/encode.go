@@ -696,7 +696,7 @@ func EncodeIntoWithScratch(dst []byte, rows [][]byte, nulls []uint64, opts Optio
 		sc.tplLits[0] = append(sc.tplLits[0], litSpan{off: 0, len: 0})
 		sc.templates = append(sc.templates, plannedTemplate{lits: sc.tplLits[0]})
 		out := serializePage(dst, n, hasNulls, nulls, nil, sc.templates, baseline, sc)
-		if len(out) >= baseline || len(out) > MaxPageBytes {
+		if len(out) == 0 {
 			return nil, ErrNoTemplate
 		}
 		return out, nil
@@ -957,7 +957,7 @@ func EncodeIntoWithScratch(dst []byte, rows [][]byte, nulls []uint64, opts Optio
 	}
 
 	out := serializePage(dst, n, hasNulls, nulls, tplIDs, sc.templates, baseline, sc)
-	if len(out) >= baseline || len(out) > MaxPageBytes {
+	if len(out) == 0 {
 		return nil, ErrNoTemplate
 	}
 	return out, nil
@@ -1580,6 +1580,10 @@ func serializePage(
 		for _, pp := range templates[t].parts {
 			total += pp.streamCap
 		}
+	}
+
+	if total >= baseline || total > MaxPageBytes {
+		return nil
 	}
 
 	if cap(dst) < total {
