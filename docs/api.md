@@ -490,3 +490,14 @@ emit each winning trial before starting the next. The workspace owns
 decoded scalar values for independent bases. A dependent dictionary still
 borrows the original spellings. Reset releases the bases and retains bounded
 scalar capacity for the next shape.
+
+## `templatepage` (`VTP1` Pattern-Template Page Format)
+
+- Constants: `Magic` (`"VTP1"`), `FormatVersion` (`1`), `HeaderSize` (`24`), `TemplateEntrySize` (`8`), `PartDescSize` (`20`), `MaxTemplates` (`16`), `MaxParts` (`32`), `MaxPageRows` (`65536`), `MaxPageBytes` (`16 << 20`), `MaxDictEntries` (`2048`), `MaxDictBytes` (`65535`), `MaxLiteralLen` (`65535`), `MaxDigitWidth` (`20`), `DefaultProbeRows` (`24`).
+- Part kinds (`PartKind`): `PartUint` (bit-packed unsigned integer; `Param > 0` fixed zero-padded width, `Param == 0` canonical decimal), `PartInt` (bit-packed signed canonical `int64`), `PartDict` (strictly sorted short dictionary + `bp128` codes), `PartHex` (fixed-length uniform-case nibble-packed hex; `UpperHex()`), `PartRaw` (fixed or variable inline raw bytes).
+- Errors: `ErrCorrupt`, `ErrBounds`, `ErrNoTemplate`, `ErrInvalidPredicate`, `ErrInvalidUpdate`.
+- Encoding: `Options{BaselineBytes, StreamSlackBytes}`, `Encode(rows, nulls, opts)`, `EncodeInto(dst, rows, nulls, opts)`, `EncodeIfSmaller(dst, rows, nulls, baselineBytes)`. Strictly size-gated against `BaselineBytes` (or uncompressed raw baseline).
+- Validation & view: `Validate(src)`, `Open(src)`, `OpenInto(dst, src)` (0 B/op, 0 allocs/op), `Page` (`Bytes`, `RowCount`, `NonNullCount`, `NullCount`, `TemplateCount`, `IDBitWidth`, `OrigBaselineBytes`, `InitEncodedBytes`, `SavingsBytes`, `GrowthBytes`, `NeedsReencode`, `TemplateAt`, `IsNull`), `Template.Split(s, out)`.
+- Decoding: `(*Page).DecodeRow(row, dst)`, `(*Page).DecodeAll(dst)`, `(*Page).DecodeAllInto(arena, dst)` (0 B/op, 0 allocs/op warm).
+- Part-level filter pushdown: `BitsetWords(n)`, `PredOp` (`PredEq`, `PredIn`, `PredLike`, `PredLT`, `PredLE`, `PredGT`, `PredGE`, `PredAnd`, `PredOr`), `Predicate` constructors (`Eq`, `EqString`, `In`, `Like`, `LT`, `LE`, `GT`, `GE`, `And`, `Or`), `FilterScratch`, `(*Page).EvalPredicate(pred, dst, sc) (exact bool, err error)`, `(*Page).EvalPredicateRows(pred, dst, sc) ([]uint32, bool, error)`. When `exact == true`, matches are bit-identical to decoded string evaluation; when `exact == false`, matches form a conservative superset (0 false negatives).
+- Partial in-place updates: `RowUpdate{Row, IsNull, Value}`, `UpdateResult{Page, NeedsReencode, ChangedParts, ReusedParts, InPlace}`, `UpdateRows(src, updates)`. Reuses unchanged part streams verbatim, patches fixed-size edits via `crc32cpatch.PatchBytes`, and sets `NeedsReencode = true` once cumulative growth exceeds 75% of original savings (`growth*4 > saved*3`).
