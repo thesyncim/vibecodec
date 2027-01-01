@@ -236,52 +236,71 @@ func (dec *fsstDecoder) parseMode(body []byte, rows int, validate bool) error {
 }
 
 // validateFSST checks the offset directory and verifies that every code and
-// escape is valid within its own row.
+// escape is valid within its own row. It scans escape-free runs across rows in
+// bulk using SIMD/SWAR and verifies row boundaries whenever an escape appears.
 func (idx rawOffsetIndex) validateFSST(data []byte, symCnt int) error {
 	if err := idx.validate(len(data)); err != nil {
 		return err
 	}
+	if symCnt < 0 || symCnt > fsstMaxSymbols {
+		return ErrStructuralCorrupt
+	}
+	n := len(data)
+	if n == 0 {
+		return nil
+	}
+	if symCnt == 0 {
+		pos := 0
+		for row := range idx.rows {
+			end := pos + idx.RowLen(row)
+			if (end-pos)&1 != 0 {
+				return ErrStructuralCorrupt
+			}
+			for ; pos < end; pos += 2 {
+				if data[pos] != fsstEscapeCode {
+					return ErrStructuralCorrupt
+				}
+			}
+		}
+		return nil
+	}
+	row := -1
+	rowEnd := 0
+	pos := 0
 	if symCnt == fsstMaxSymbols {
-		// Every code 0..254 is valid; only escape bytes (255) need a following byte.
-		for row := range idx.rows {
-			s, e, err := idx.rowSpan(row, len(data))
-			if err != nil {
-				return err
+		for pos < n {
+			esc := pos + fsstNextEscapeImpl(data[pos:])
+			if esc >= n {
+				break
 			}
-			p := s
-			for p < e {
-				esc := p + fsstNextEscapeImpl(data[p:e])
-				if esc >= e {
-					break
-				}
-				if esc+1 >= e {
-					return ErrStructuralCorrupt
-				}
-				p = esc + 2
+			for esc >= rowEnd {
+				row++
+				rowEnd += idx.RowLen(row)
 			}
+			if esc+1 >= rowEnd {
+				return ErrStructuralCorrupt
+			}
+			pos = esc + 2
 		}
-	} else {
-		for row := range idx.rows {
-			s, e, err := idx.rowSpan(row, len(data))
-			if err != nil {
-				return err
-			}
-			p := s
-			for p < e {
-				code := data[p]
-				if code == fsstEscapeCode {
-					if p+1 >= e {
-						return ErrStructuralCorrupt
-					}
-					p += 2
-					continue
-				}
-				if int(code) >= symCnt {
-					return ErrStructuralCorrupt
-				}
-				p++
-			}
+		return nil
+	}
+	limit := uint8(symCnt)
+	for pos < n {
+		bad := pos + fsstNextCodeGEImpl(data[pos:], limit)
+		if bad >= n {
+			break
 		}
+		if data[bad] != fsstEscapeCode {
+			return ErrStructuralCorrupt
+		}
+		for bad >= rowEnd {
+			row++
+			rowEnd += idx.RowLen(row)
+		}
+		if bad+1 >= rowEnd {
+			return ErrStructuralCorrupt
+		}
+		pos = bad + 2
 	}
 	return nil
 }

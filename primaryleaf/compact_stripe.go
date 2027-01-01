@@ -931,16 +931,42 @@ func (v *CompactPrimaryStripeView) validate(
 	if int(previous) != len(v.shapeData) {
 		return corrupt("shape section length")
 	}
-	var previousKey [CommonPrimaryLeafMaxKeyBytes]byte
+	var keyBufs [2][CommonPrimaryLeafMaxKeyBytes]byte
 	previousLength := 0
-	var keyScratch [CommonPrimaryLeafMaxKeyBytes]byte
+	var keyState compactstream.SeqState
+	keyKind := v.key.Kind()
+	keyData := v.key.Data()
+	frontRestartEnd := 4 * ((v.rows + compactstream.RestartRows - 1) / compactstream.RestartRows)
 	for row := 0; row < v.rows; row++ {
-		key, ok := v.key.AppendValue(keyScratch[:0], row)
+		curBuf := keyBufs[row&1][:0]
+		prev := keyBufs[(row&1)^1][:previousLength]
+		var key []byte
+		var ok bool
+		if keyKind == compactstream.KindFront {
+			if row%compactstream.RestartRows == 0 {
+				block := row / compactstream.RestartRows
+				wantOff := frontRestartEnd
+				if row > 0 {
+					wantOff = keyState.Cursor()
+				}
+				if block*4+4 > len(keyData) || int(binary.LittleEndian.Uint32(keyData[block*4:])) != wantOff {
+					return corrupt("key order")
+				}
+			}
+			key, ok = keyState.AppendFrontKey(curBuf, &v.key, row, prev)
+		} else if keyKind == compactstream.KindPrefixInt && len(keyData) == 18 && keyData[0]&2 != 0 {
+			key, ok = keyState.AppendArithmeticPrefixKey(curBuf, &v.key, row)
+		} else {
+			key, ok = keyState.AppendValue(curBuf, &v.key, row)
+		}
 		if !ok || len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes ||
-			row != 0 && bytes.Compare(previousKey[:previousLength], key) >= 0 {
+			row != 0 && bytes.Compare(prev, key) >= 0 {
 			return corrupt("key order")
 		}
-		previousLength = copy(previousKey[:], key)
+		previousLength = len(key)
+	}
+	if v.rows > 0 && keyKind == compactstream.KindFront && keyState.Cursor() != len(keyData) {
+		return corrupt("key order")
 	}
 	return nil
 }

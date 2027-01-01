@@ -2,13 +2,7 @@
 
 package structuralfsst
 
-var fsstNextEscapeImpl = fsstNextEscapeScalar
-
-func fsstNextEscapeScalar(src []byte) int {
-	for i, b := range src {
-		if b == fsstEscapeCode {
-			return i
-		}
-	}
-	return len(src)
-}
+var (
+	fsstNextEscapeImpl = fsstNextEscapeSWAR
+	fsstNextCodeGEImpl = fsstNextCodeGESWAR
+)

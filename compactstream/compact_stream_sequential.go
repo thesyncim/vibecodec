@@ -113,6 +113,9 @@ func (s *compactStreamSequentialState) appendFrontKey(
 			return dst, false
 		}
 		s.cursor = int(binary.LittleEndian.Uint32(v.data[block*4:]))
+		if s.cursor < 0 || s.cursor > len(v.data) {
+			return dst, false
+		}
 		length, n, ok := readCompactUvarint(v.data[s.cursor:])
 		if !ok || length > uint64(len(v.data)) {
 			return dst, false

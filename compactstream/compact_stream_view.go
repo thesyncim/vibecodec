@@ -151,10 +151,8 @@ func (v compactStreamView) validate() error {
 		if !ok || need != len(v.data) {
 			return corrupt("dictionary ids")
 		}
-		for row := 0; row < v.count; row++ {
-			if compactReadBits(v.data, row*int(v.width), int(v.width)) >= uint64(v.dictCount) {
-				return corrupt("dictionary id")
-			}
+		if !validatePackedCodesBelow(v.data, v.count, int(v.width), uint64(v.dictCount)) {
+			return corrupt("dictionary id")
 		}
 	case compactStreamFront:
 		if v.width != 0 || v.dictCount != 0 {
@@ -398,16 +396,269 @@ func validateCompactAlphabet(data []byte, count, width, alphabet int) bool {
 		if packed > len(data)-cursor {
 			return false
 		}
-		if !fullDomain {
-			for at := 0; at < characters; at++ {
-				if compactReadBits(data[cursor:cursor+packed], at*width, width) >= uint64(alphabet) {
-					return false
-				}
-			}
+		if !fullDomain && !validatePackedCodesBelow(data[cursor:cursor+packed], characters, width, uint64(alphabet)) {
+			return false
 		}
 		cursor += packed
 	}
 	return cursor == len(data)
+}
+
+const (
+	swarLo8   uint64 = 0x0101010101010101
+	swarHi8   uint64 = 0x8080808080808080
+	swarMid8  uint64 = 0x7f7f7f7f7f7f7f7f
+	swarLo4   uint64 = 0x1111111111111111
+	swarHi4   uint64 = 0x8888888888888888
+	swarMid4  uint64 = 0x7777777777777777
+	swarEven2 uint64 = 0x5555555555555555
+)
+
+// spreadPacked3 expands eight packed 3-bit codes (24 bits) into 8 byte lanes.
+func spreadPacked3(packed uint64) uint64 {
+	x := (packed & 0x0fff) | (((packed >> 12) & 0x0fff) << 32)
+	x = (x & 0x0000003f0000003f) | ((x & 0x00000fc000000fc0) << 10)
+	return (x & 0x0007000700070007) | ((x & 0x0038003800380038) << 5)
+}
+
+// spreadPacked6 expands eight packed 6-bit codes (48 bits) into 8 byte lanes.
+func spreadPacked6(packed uint64) uint64 {
+	x := (packed & 0xffffff) | (((packed >> 24) & 0xffffff) << 32)
+	x = (x & 0x00000fff00000fff) | ((x & 0x00fff00000fff000) << 4)
+	return (x & 0x003f003f003f003f) | ((x & 0x0fc00fc00fc00fc0) << 2)
+}
+
+// spreadPacked7 expands eight packed 7-bit codes (56 bits) into 8 byte lanes.
+func spreadPacked7(packed uint64) uint64 {
+	x := (packed & 0x0fffffff) | (((packed >> 28) & 0x0fffffff) << 32)
+	x = (x & 0x00003fff00003fff) | ((x & 0x0fffc0000fffc000) << 2)
+	return (x & 0x007f007f007f007f) | ((x & 0x3f803f803f803f80) << 1)
+}
+
+// validatePackedCodesBelow reports whether every width-bit little-endian packed
+// code in src[:count*width bits] is strictly less than limit. It is fail-closed
+// and mathematically identical to checking compactReadBits(src, i*width, width) < limit
+// for every 0 <= i < count, using borrow-free SWAR and batched word checks.
+func validatePackedCodesBelow(src []byte, count, width int, limit uint64) bool {
+	if count <= 0 {
+		return true
+	}
+	if limit == 0 || width < 0 || width > 64 {
+		return false
+	}
+	if width == 0 {
+		return true
+	}
+	if width < 64 && limit >= uint64(1)<<uint(width) {
+		return true
+	}
+	need := (uint64(count)*uint64(width) + 7) / 8
+	if need > uint64(len(src)) {
+		return false
+	}
+	at := 0
+	switch width {
+	case 1:
+		// Only limit == 1 reaches here; every bit must be zero.
+		fullBytes := count >> 3
+		i := 0
+		for i+8 <= fullBytes {
+			if binary.LittleEndian.Uint64(src[i:]) != 0 {
+				return false
+			}
+			i += 8
+		}
+		for ; i < fullBytes; i++ {
+			if src[i] != 0 {
+				return false
+			}
+		}
+		if rem := uint(count & 7); rem != 0 {
+			if src[fullBytes]&((byte(1)<<rem)-1) != 0 {
+				return false
+			}
+		}
+		return true
+	case 2:
+		// 32 codes per 64-bit word (matches columnbatch/swar_filter.go swarOOB2).
+		fullWords := count >> 5
+		for w := range fullWords {
+			word := binary.LittleEndian.Uint64(src[w*8:])
+			switch limit {
+			case 1:
+				if word != 0 {
+					return false
+				}
+			case 2:
+				if ((word >> 1) & swarEven2) != 0 {
+					return false
+				}
+			case 3:
+				if (word & (word >> 1) & swarEven2) != 0 {
+					return false
+				}
+			}
+		}
+		at = fullWords << 5
+	case 3:
+		add := uint64(128-limit) * swarLo8
+		bit := 0
+		for at+8 <= count && (bit>>3)+8 <= len(src) {
+			packed := binary.LittleEndian.Uint64(src[bit>>3:]) >> uint(bit&7)
+			if (spreadPacked3(packed)+add)&swarHi8 != 0 {
+				return false
+			}
+			at += 8
+			bit += 24
+		}
+	case 4:
+		// 16 nibbles per 64-bit word, borrow-free (matches columnbatch/swar_filter.go).
+		fullWords := count >> 4
+		if limit <= 8 {
+			add := uint64(8-limit) * swarLo4
+			for w := range fullWords {
+				word := binary.LittleEndian.Uint64(src[w*8:])
+				if (((word&swarMid4)+add)|word)&swarHi4 != 0 {
+					return false
+				}
+			}
+		} else {
+			add := uint64(16-limit) * swarLo4
+			for w := range fullWords {
+				word := binary.LittleEndian.Uint64(src[w*8:])
+				if (((word&swarMid4)+add)&word)&swarHi4 != 0 {
+					return false
+				}
+			}
+		}
+		at = fullWords << 4
+	case 5:
+		add := uint64(128-limit) * swarLo8
+		bit := 0
+		for at+8 <= count && (bit>>3)+8 <= len(src) {
+			packed := binary.LittleEndian.Uint64(src[bit>>3:]) >> uint(bit&7)
+			if (compactSpreadAlphabet5(packed)+add)&swarHi8 != 0 {
+				return false
+			}
+			at += 8
+			bit += 40
+		}
+	case 6:
+		add := uint64(128-limit) * swarLo8
+		bit := 0
+		for at+8 <= count && (bit>>3)+8 <= len(src) {
+			packed := binary.LittleEndian.Uint64(src[bit>>3:]) >> uint(bit&7)
+			if (spreadPacked6(packed)+add)&swarHi8 != 0 {
+				return false
+			}
+			at += 8
+			bit += 48
+		}
+	case 7:
+		add := uint64(128-limit) * swarLo8
+		bit := 0
+		for at+8 <= count && (bit>>3)+8 <= len(src) {
+			packed := binary.LittleEndian.Uint64(src[bit>>3:]) >> uint(bit&7)
+			if (spreadPacked7(packed)+add)&swarHi8 != 0 {
+				return false
+			}
+			at += 8
+			bit += 56
+		}
+	case 8:
+		// 8 bytes per 64-bit word, borrow-free (matches columnbatch/swar_filter.go).
+		fullWords := count >> 3
+		if limit <= 128 {
+			add := uint64(128-limit) * swarLo8
+			for w := range fullWords {
+				word := binary.LittleEndian.Uint64(src[w*8:])
+				if (((word&swarMid8)+add)|word)&swarHi8 != 0 {
+					return false
+				}
+			}
+		} else {
+			add := uint64(256-limit) * swarLo8
+			for w := range fullWords {
+				word := binary.LittleEndian.Uint64(src[w*8:])
+				if (((word&swarMid8)+add)&word)&swarHi8 != 0 {
+					return false
+				}
+			}
+		}
+		at = fullWords << 3
+	case 16:
+		fullWords := count >> 2
+		for w := range fullWords {
+			word := binary.LittleEndian.Uint64(src[w*8:])
+			c0 := word & 0xffff
+			c1 := (word >> 16) & 0xffff
+			c2 := (word >> 32) & 0xffff
+			c3 := word >> 48
+			if (c0 | c1 | c2 | c3) >= limit {
+				if c0 >= limit || c1 >= limit || c2 >= limit || c3 >= limit {
+					return false
+				}
+			}
+		}
+		at = fullWords << 2
+	case 64:
+		for i := range count {
+			if binary.LittleEndian.Uint64(src[i*8:]) >= limit {
+				return false
+			}
+		}
+		return true
+	default:
+		if width <= 15 {
+			w := uint(width)
+			mask := (uint64(1) << w) - 1
+			bit := 0
+			for at+4 <= count && (bit>>3)+8 <= len(src) {
+				sh := uint(bit & 7)
+				if int(sh)+4*width > 64 {
+					break
+				}
+				packed := binary.LittleEndian.Uint64(src[bit>>3:]) >> sh
+				c0 := packed & mask
+				c1 := (packed >> w) & mask
+				c2 := (packed >> (2 * w)) & mask
+				c3 := (packed >> (3 * w)) & mask
+				if (c0 | c1 | c2 | c3) >= limit {
+					if c0 >= limit || c1 >= limit || c2 >= limit || c3 >= limit {
+						return false
+					}
+				}
+				at += 4
+				bit += 4 * width
+			}
+		} else if width <= 31 {
+			w := uint(width)
+			mask := (uint64(1) << w) - 1
+			bit := 0
+			for at+2 <= count && (bit>>3)+8 <= len(src) {
+				sh := uint(bit & 7)
+				if int(sh)+2*width > 64 {
+					break
+				}
+				packed := binary.LittleEndian.Uint64(src[bit>>3:]) >> sh
+				c0 := packed & mask
+				c1 := (packed >> w) & mask
+				if (c0 | c1) >= limit {
+					if c0 >= limit || c1 >= limit {
+						return false
+					}
+				}
+				at += 2
+				bit += 2 * width
+			}
+		}
+	}
+	for ; at < count; at++ {
+		if compactReadBits(src, at*width, width) >= limit {
+			return false
+		}
+	}
+	return true
 }
 
 func validateCompactPackedDeltas(data []byte, count, prefix int) bool {
