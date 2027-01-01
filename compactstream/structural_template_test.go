@@ -347,3 +347,90 @@ func TestTryEncodeStructuralStringTemplateLosesSmallCandBufZeroAllocs(t *testing
 		})
 	}
 }
+
+func TestCompactStreamStructuralTemplateSpellingEqual(t *testing.T) {
+	corpus := makeTemplateCorpus(512)
+	for _, tc := range []struct {
+		name string
+		rows [][]byte
+	}{
+		{"urls", corpus[0].rows},
+		{"escapes_utf8_empty_zeros", corpus[6].rows},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sc Scratch
+			enc := sc.EncodeInto(tc.rows)
+			raw, err := enc.AppendBinary(nil)
+			if err != nil {
+				t.Fatalf("AppendBinary: %v", err)
+			}
+			sc.ClearBorrowed()
+
+			view, err := Open(raw)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if view.Kind() != KindStructural {
+				t.Fatalf("got kind %d, want KindStructural", view.Kind())
+			}
+			var col structural.StructuralColumn
+			if err := structural.DecodeStructuralColumnAdmittedInto(&col, view.Data()); err != nil {
+				t.Fatalf("decode structural: %v", err)
+			}
+			if col.Kind() != structural.StructuralTemplate {
+				t.Fatalf("got structural kind %s, want template", col.Kind())
+			}
+
+			// Count exact ground-truth matches for multiple needles.
+			needles := [][]byte{
+				tc.rows[0],
+				tc.rows[17],
+				[]byte(`"definitely-missing-needle"`),
+				[]byte(`""`),
+			}
+			var scratch []byte
+			for _, needle := range needles {
+				want := 0
+				for _, r := range tc.rows {
+					if bytes.Equal(r, needle) {
+						want++
+					}
+				}
+				var got int
+				var ok bool
+				got, scratch, ok = view.SpellingEqual(needle, scratch)
+				if !ok {
+					t.Fatalf("SpellingEqual(%s): supported=false, want true", needle)
+				}
+				if got != want {
+					t.Fatalf("SpellingEqual(%s): got=%d, want=%d", needle, got, want)
+				}
+			}
+
+			// Non-quoted needle must return supported=false.
+			if _, _, ok := view.SpellingEqual([]byte(`123`), scratch); ok {
+				t.Fatal("SpellingEqual(123): expected supported=false for non-quoted needle")
+			}
+
+			// Zero-alloc warm path.
+			wantMatch := 0
+			matchNeedle := tc.rows[17]
+			for _, r := range tc.rows {
+				if bytes.Equal(r, matchNeedle) {
+					wantMatch++
+				}
+			}
+			allocs := testing.AllocsPerRun(20, func() {
+				var got int
+				var ok bool
+				got, scratch, ok = view.SpellingEqual(matchNeedle, scratch)
+				if !ok || got != wantMatch {
+					t.Fatalf("SpellingEqual warm: got=%d ok=%v want=%d", got, ok, wantMatch)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("SpellingEqual warm allocs=%v, want 0", allocs)
+			}
+		})
+	}
+}

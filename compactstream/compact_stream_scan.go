@@ -4,11 +4,44 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibecodec/structural"
+	"github.com/thesyncim/vibecodec/templatepage"
 	"github.com/thesyncim/vibejson/x/jsoncmp"
+	"github.com/thesyncim/vibemem/scratchlease"
 )
+
+var templateFilterPool scratchlease.Pool[templatepage.FilterScratch]
+
+func countTemplateEqual(pg *templatepage.Page, target []byte) (int, bool) {
+	words := templatepage.BitsetWords(pg.RowCount())
+	if words == 0 {
+		return 0, true
+	}
+	var stackBits [64]uint64
+	var bitsBuf []uint64
+	if words <= len(stackBits) {
+		bitsBuf = stackBits[:words]
+	} else {
+		bitsBuf = make([]uint64, words)
+	}
+	fsc := templateFilterPool.Get()
+	if fsc == nil {
+		fsc = new(templatepage.FilterScratch)
+	}
+	exact, err := pg.EvalPredicate(templatepage.Eq(target), bitsBuf, fsc)
+	templateFilterPool.Put(fsc)
+	if err != nil || !exact {
+		return 0, false
+	}
+	matched := 0
+	for _, w := range bitsBuf {
+		matched += bits.OnesCount64(w)
+	}
+	return matched, true
+}
 
 func countPrefixIntegerArithmetic(first, step int64, count int, needle int64) int {
 	if count <= 0 || needle < 0 {
@@ -417,21 +450,33 @@ func (v compactStreamView) countSpellingEqual(
 			return 0, scratch, false
 		}
 		var col structural.StructuralColumn
-		if err := structural.DecodeStructuralColumnAdmittedInto(&col, v.data); err != nil || col.Kind() != structural.StructuralTimestamp {
+		if err := structural.DecodeStructuralColumnAdmittedInto(&col, v.data); err != nil {
 			return 0, scratch, false
 		}
-		nanos, sep, frac, suffix, ok := structural.ParseTimestampStrict(needle[1 : len(needle)-1])
-		if !ok {
+		switch col.Kind() {
+		case structural.StructuralTimestamp:
+			nanos, sep, frac, suffix, ok := structural.ParseTimestampStrict(needle[1 : len(needle)-1])
+			if !ok {
+				return 0, scratch, false
+			}
+			if sep != col.TimestampSep() || frac != col.TimestampFrac() || !bytes.Equal(suffix, col.TimestampSuffix()) {
+				return 0, scratch, true
+			}
+			cnt, err := col.CountTimestampEqual(nanos)
+			if err != nil {
+				return 0, scratch, false
+			}
+			return cnt, scratch, true
+		case structural.StructuralTemplate:
+			pg, ok := col.TemplatePage()
+			if !ok {
+				return 0, scratch, false
+			}
+			cnt, ok := countTemplateEqual(pg, needle[1:len(needle)-1])
+			return cnt, scratch, ok
+		default:
 			return 0, scratch, false
 		}
-		if sep != col.TimestampSep() || frac != col.TimestampFrac() || !bytes.Equal(suffix, col.TimestampSuffix()) {
-			return 0, scratch, true
-		}
-		cnt, err := col.CountTimestampEqual(nanos)
-		if err != nil {
-			return 0, scratch, false
-		}
-		return cnt, scratch, true
 	default:
 		return 0, scratch, false
 	}
