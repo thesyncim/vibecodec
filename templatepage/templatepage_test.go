@@ -475,3 +475,42 @@ func TestEncodeIfSmallerWithScratchWarmZeroAllocs(t *testing.T) {
 		t.Fatalf("EncodeIfSmallerWithScratch bailout warm allocs=%v, want 0", allocs)
 	}
 }
+
+func TestEncodeIfSmallerWithScratchTinyDstSizeGateZeroAllocs(t *testing.T) {
+	patRows := makeBenchURLRows(1024)
+	var sc EncodeScratch
+	// Measure true encoded size, then set baseline equal to it so serializePage
+	// reaches the size gate and rejects the candidate.
+	full, err := EncodeIntoWithScratch(nil, patRows, nil, Options{BaselineBytes: defaultBaseline(patRows, nil)}, &sc)
+	if err != nil || len(full) == 0 {
+		t.Fatalf("size probe failed: len=%d err=%v", len(full), err)
+	}
+	losingBaseline := len(full)
+	if losingBaseline <= HeaderSize {
+		t.Fatalf("unexpected encoded size %d", losingBaseline)
+	}
+
+	tinyDst := make([]byte, 0, 16)
+	for _, tc := range []struct {
+		name string
+		dst  []byte
+	}{
+		{"nil_dst", nil},
+		{"tiny_dst", tinyDst},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, ok, err := EncodeIfSmallerWithScratch(tc.dst, patRows, nil, losingBaseline, &sc); err != nil || ok || out != nil {
+				t.Fatalf("warmup: outLen=%d ok=%v err=%v", len(out), ok, err)
+			}
+			allocs := testing.AllocsPerRun(20, func() {
+				out, ok, err := EncodeIfSmallerWithScratch(tc.dst, patRows, nil, losingBaseline, &sc)
+				if err != nil || ok || out != nil {
+					t.Fatalf("outLen=%d ok=%v err=%v", len(out), ok, err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s EncodeIfSmallerWithScratch losing size-gate warm allocs=%v, want 0", tc.name, allocs)
+			}
+		})
+	}
+}

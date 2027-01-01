@@ -26,15 +26,17 @@ func TryEncodeTemplate(dst []byte, values [][]byte, limit int, sc *StructuralScr
 	}
 	start := len(dst)
 	bodyLimit := limit - structuralHdrLen
-	dst = appendStructuralHeader(dst, StructuralTemplate, len(values))
-	hdrEnd := len(dst)
-	tail := dst[hdrEnd:hdrEnd]
+	var tail []byte
+	if cap(dst) >= start+structuralHdrLen {
+		tail = dst[start+structuralHdrLen : start+structuralHdrLen]
+	}
 	page, ok, err := templatepage.EncodeIfSmallerWithScratch(tail, values, nil, bodyLimit, &sc.template)
 	if err != nil || !ok || len(page) >= bodyLimit {
 		return dst[:start], false
 	}
+	dst = appendStructuralHeader(dst, StructuralTemplate, len(values))
 	if len(page) > 0 && cap(tail) >= len(page) {
-		return dst[:hdrEnd+len(page)], true
+		return dst[:start+structuralHdrLen+len(page)], true
 	}
 	return append(dst, page...), true
 }

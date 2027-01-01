@@ -528,3 +528,40 @@ func TestStructuralTemplateZeroAllocsWarm(t *testing.T) {
 		t.Fatal("Template() returned nil")
 	}
 }
+
+func TestTryEncodeTemplateTinyDstSizeGateZeroAllocs(t *testing.T) {
+	rows := makePatternedURLRows(256)
+	raw := 0
+	for _, r := range rows {
+		raw += len(r)
+	}
+	var sc StructuralScratch
+	full, ok := TryEncodeTemplate(nil, rows, raw, &sc)
+	if !ok || len(full) <= structuralHdrLen+templatepage.HeaderSize {
+		t.Fatalf("size probe failed: ok=%v len=%d", ok, len(full))
+	}
+	losingLimit := len(full)
+	tinyDst := make([]byte, 0, 16)
+	for _, tc := range []struct {
+		name string
+		dst  []byte
+	}{
+		{"nil_dst", nil},
+		{"tiny_dst", tinyDst},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, ok := TryEncodeTemplate(tc.dst, rows, losingLimit, &sc); ok || len(out) != 0 {
+				t.Fatalf("warmup: ok=%v len=%d", ok, len(out))
+			}
+			allocs := testing.AllocsPerRun(20, func() {
+				out, ok := TryEncodeTemplate(tc.dst, rows, losingLimit, &sc)
+				if ok || len(out) != 0 {
+					t.Fatalf("ok=%v len=%d", ok, len(out))
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s TryEncodeTemplate losing size-gate warm allocs=%v, want 0", tc.name, allocs)
+			}
+		})
+	}
+}
