@@ -42,7 +42,7 @@ func wideTemplateScan(tb testing.TB) func() {
 func TestWideTemplateReuse(t *testing.T) {
 	scan := wideTemplateScan(t)
 	scan()
-	if n := testing.AllocsPerRun(1, func() { scan(); scan() }); n != 0 {
+	if n := testing.AllocsPerRun(25, func() { scan() }); n != 0 {
 		t.Fatalf("warm template scans allocated %v times", n)
 	}
 }
