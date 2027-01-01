@@ -106,52 +106,9 @@ func DecodedLenWithTables(src []byte, lens *[256]uint8) int {
 }
 
 // ValidateOffsets verifies the offset directory and ensures every FSST code and
-// escape byte sequence is valid within its row bounds. When symCnt == MaxSymbols
-// it uses the SIMD escape scanner directly.
+// escape byte sequence is valid within its row bounds.
 func ValidateOffsets(idx OffsetIndex, data []byte, symCnt int) error {
-	if err := idx.validate(len(data)); err != nil {
-		return err
-	}
-	if symCnt == MaxSymbols {
-		for row := range idx.rows {
-			s, e, err := idx.rowSpan(row, len(data))
-			if err != nil {
-				return err
-			}
-			for p := s; p < e; {
-				esc := p + NextEscape(data[p:e])
-				if esc >= e {
-					break
-				}
-				if esc+1 >= e {
-					return ErrStructuralCorrupt
-				}
-				p = esc + 2
-			}
-		}
-		return nil
-	}
-	for row := range idx.rows {
-		s, e, err := idx.rowSpan(row, len(data))
-		if err != nil {
-			return err
-		}
-		for p := s; p < e; {
-			code := data[p]
-			if code == EscapeCode {
-				if p+1 >= e {
-					return ErrStructuralCorrupt
-				}
-				p += 2
-				continue
-			}
-			if int(code) >= symCnt {
-				return ErrStructuralCorrupt
-			}
-			p++
-		}
-	}
-	return nil
+	return idx.validateFSST(data, symCnt)
 }
 
 // BuildSampleInto builds a bounded <=16 KiB training sample from rows into dst.

@@ -7,8 +7,8 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/thesyncim/vibedb-corpus v0.3.2
 	github.com/thesyncim/vibejson v0.12.1
-	github.com/thesyncim/vibekit v0.11.0
-	github.com/thesyncim/vibemem v0.6.1
+	github.com/thesyncim/vibekit v0.11.1
+	github.com/thesyncim/vibemem v0.6.2
 )
 
 require golang.org/x/sys v0.51.0 // indirect
