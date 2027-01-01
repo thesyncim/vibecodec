@@ -211,6 +211,45 @@ func (sc *EncodeScratch) Reset() {
 	sc.streamArena = sc.streamArena[:0]
 }
 
+// ClearBorrowed clears borrowed input slice references while retaining owned
+// buffer capacities for zero-allocation reuse. Safe to call on a nil receiver.
+func (sc *EncodeScratch) ClearBorrowed() {
+	if sc == nil {
+		return
+	}
+	sc.Reset()
+	clear(sc.dictEntries[:cap(sc.dictEntries)])
+	clear(sc.vals[:cap(sc.vals)])
+	clear(sc.chkLits[:])
+	clear(sc.splitOut[:])
+}
+
+// RetainedBytes reports the approximate backing capacity held by owned scratch
+// slices so callers can enforce pool retention budgets. Returns 0 if sc is nil.
+func (sc *EncodeScratch) RetainedBytes() int {
+	if sc == nil {
+		return 0
+	}
+	n := cap(sc.groups)*40 + cap(sc.kept)*40 +
+		cap(sc.tokArena)*12 + cap(sc.emptyRows)*8 + cap(sc.outlierRows)*8 +
+		cap(sc.templates)*72 +
+		cap(sc.litArena) + cap(sc.curLit) +
+		cap(sc.tokMatrix)*24 + cap(sc.tokFlat)*12 +
+		cap(sc.isConst) + cap(sc.slots)*24 + cap(sc.vals)*24 +
+		cap(sc.rowToTpl)*4 + cap(sc.tplIDs)*4 +
+		cap(sc.u64Buf)*8 + cap(sc.i64Buf)*8 +
+		cap(sc.dictEntries)*24 + cap(sc.dictCodes)*4 +
+		cap(sc.dictHash.slots)*16 +
+		cap(sc.candBuf) + cap(sc.bestBuf) + cap(sc.streamArena)
+	for i := range sc.groupRowIDs {
+		n += cap(sc.groupRowIDs[i]) * 8
+	}
+	for i := range sc.tplLits {
+		n += cap(sc.tplLits[i])*8 + cap(sc.tplParts[i])*32
+	}
+	return n
+}
+
 func (sc *EncodeScratch) ensureCand(n int) []byte {
 	if cap(sc.candBuf) < n {
 		sc.candBuf = make([]byte, n)

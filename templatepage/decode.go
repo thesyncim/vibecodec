@@ -2,6 +2,7 @@ package templatepage
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/thesyncim/vibecodec/bp128"
 )
@@ -140,23 +141,97 @@ func (p *Page) templateIDAt(row int) (tplID int, subIdx int) {
 	return tplID, subIdx
 }
 
+// AppendRow appends the decoded bytes of row to dst without truncating dst,
+// returning (out, isNull, err).
+func (p *Page) AppendRow(row int, dst []byte) ([]byte, bool, error) {
+	if row < 0 || row >= p.rowCount {
+		return dst, false, ErrBounds
+	}
+	if p.IsNull(row) {
+		return dst, true, nil
+	}
+	tplID, subIdx := p.templateIDAt(row)
+	tpl := p.templateValue(tplID)
+	for i := range tpl.NumParts {
+		dst = append(dst, tpl.Literals[i]...)
+		dst = p.appendPartValue(dst, &tpl.Parts[i], subIdx, nil)
+	}
+	dst = append(dst, tpl.Literals[tpl.NumParts]...)
+	return dst, false, nil
+}
+
+// partValueLen returns the exact decoded byte length of row subIdx from pd without allocating.
+func (p *Page) partValueLen(pd *PartDesc, subIdx int) int {
+	stream := p.raw[pd.StreamOff : pd.StreamOff+pd.StreamLen]
+	switch pd.Kind {
+	case PartUint:
+		if pd.Param > 0 {
+			return int(pd.Param)
+		}
+		delta := unpackUint64At(stream[8:], subIdx, pd.BitWidth)
+		return uintDecimalLen(pd.base + delta)
+
+	case PartInt:
+		delta := unpackUint64At(stream[8:], subIdx, pd.BitWidth)
+		val := int64(pd.base + delta)
+		if val < 0 {
+			if val == math.MinInt64 {
+				return 1 + uintDecimalLen(uint64(1)<<63)
+			}
+			return 1 + uintDecimalLen(uint64(-val))
+		}
+		return uintDecimalLen(uint64(val))
+
+	case PartDict:
+		var code uint32
+		if pd.BitWidth > 0 {
+			var one [1]uint32
+			bp128.UnpackSlice(stream[pd.dictCodeOff:], one[:], subIdx, 1, pd.BitWidth)
+			code = one[0]
+		}
+		return int(binary.LittleEndian.Uint16(stream[int(pd.dictLenOff)+int(code)*2:]))
+
+	case PartHex:
+		return int(pd.Param)
+
+	case PartRaw:
+		if pd.Param > 0 {
+			return int(pd.Param)
+		}
+		a := binary.LittleEndian.Uint32(stream[subIdx*4 : subIdx*4+4])
+		b := binary.LittleEndian.Uint32(stream[(subIdx+1)*4 : (subIdx+1)*4+4])
+		return int(b - a)
+
+	default:
+		return 0
+	}
+}
+
+// RowLen returns the exact decoded byte length of row without allocating.
+// NULL rows return (0, true, nil).
+func (p *Page) RowLen(row int) (int, bool, error) {
+	if row < 0 || row >= p.rowCount {
+		return 0, false, ErrBounds
+	}
+	if p.IsNull(row) {
+		return 0, true, nil
+	}
+	tplID, subIdx := p.templateIDAt(row)
+	tpl := p.templateValue(tplID)
+	n := 0
+	for i := range tpl.NumParts {
+		n += len(tpl.Literals[i]) + p.partValueLen(&tpl.Parts[i], subIdx)
+	}
+	n += len(tpl.Literals[tpl.NumParts])
+	return n, false, nil
+}
+
 // DecodeRow decodes a single row into dst[:0], returning (value, isNull, err).
 func (p *Page) DecodeRow(row int, dst []byte) ([]byte, bool, error) {
 	if row < 0 || row >= p.rowCount {
 		return nil, false, ErrBounds
 	}
-	if p.IsNull(row) {
-		return dst[:0], true, nil
-	}
-	tplID, subIdx := p.templateIDAt(row)
-	tpl := &p.templates[tplID]
-	out := dst[:0]
-	for i := range tpl.NumParts {
-		out = append(out, tpl.Literals[i]...)
-		out = p.appendPartValue(out, &tpl.Parts[i], subIdx, nil)
-	}
-	out = append(out, tpl.Literals[tpl.NumParts]...)
-	return out, false, nil
+	return p.AppendRow(row, dst[:0])
 }
 
 // DecodeAll decodes all rows into newly allocated slices (or reusing dst if large enough).
@@ -188,7 +263,7 @@ func (p *Page) DecodeAllInto(arena []byte, dst [][]byte) ([]byte, [][]byte, erro
 	offUsed := 0
 	var dictOffs [MaxTemplates][MaxParts][]uint32
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		for i := range tpl.NumParts {
 			pd := &tpl.Parts[i]
 			if pd.Kind == PartDict {
@@ -238,7 +313,7 @@ func (p *Page) DecodeAllInto(arena []byte, dst [][]byte) ([]byte, [][]byte, erro
 		subIdx := tplCursor[tplID]
 		tplCursor[tplID]++
 
-		tpl := &p.templates[tplID]
+		tpl := p.templateValue(tplID)
 		s := len(arena)
 		for i := range tpl.NumParts {
 			arena = append(arena, tpl.Literals[i]...)

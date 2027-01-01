@@ -173,7 +173,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 		copy(out, src)
 		totalParts := 0
 		for t := range int(p.numTemplates) {
-			totalParts += p.templates[t].NumParts
+			totalParts += p.tplMeta[t].numParts
 		}
 		return UpdateResult{
 			Page:          out,
@@ -245,7 +245,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 		if u.IsNull && isNull {
 			continue
 		}
-		tpl := &p.templates[tid]
+		tpl := p.templateValue(tid)
 		if !tpl.Split(u.Value, sc.splitBuf[:tpl.NumParts]) {
 			needFallbackReencode = true
 			break
@@ -287,7 +287,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 
 	totalParts := 0
 	for t := range int(p.numTemplates) {
-		totalParts += p.templates[t].NumParts
+		totalParts += p.tplMeta[t].numParts
 	}
 
 	// No actual value changes: return untouched copy.
@@ -306,7 +306,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 	// Attempt to update ONLY the changed part streams.
 	allInPlace := true
 	for idx, key := range sc.activeKeys {
-		tpl := &p.templates[key.tpl]
+		tpl := p.templateValue(key.tpl)
 		pd := &tpl.Parts[key.part]
 		var nextLit []byte
 		isLast := key.part == tpl.NumParts-1
@@ -341,7 +341,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 		crc := binary.LittleEndian.Uint32(out[20:24])
 		for idx, key := range sc.activeKeys {
 			up := &sc.rebuilt[idx]
-			pd := &p.templates[key.tpl].Parts[key.part]
+			pd := &p.partBuf[p.tplMeta[key.tpl].partOff+key.part]
 			off := int(pd.StreamOff)
 			oldSlice := src[off : off+int(pd.StreamCap)]
 			newSlice := out[off : off+int(pd.StreamCap)]
@@ -368,7 +368,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 	prefixLen := int(p.streamsStart)
 	totalStreams := 0
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		for pi := range tpl.NumParts {
 			if idx := int(sc.partMap[t*MaxParts+pi]) - 1; idx >= 0 {
 				totalStreams += sc.rebuilt[idx].streamCap
@@ -388,7 +388,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 	descPos := HeaderSize + len(p.nullBitmap) + len(p.idStream)
 	curOff := uint32(prefixLen)
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		descPos += TemplateEntrySize + (tpl.NumParts+1)*2
 		for _, lit := range tpl.Literals {
 			descPos += len(lit)

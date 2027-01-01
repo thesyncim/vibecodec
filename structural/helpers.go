@@ -107,6 +107,7 @@ func (s *StructuralScratch) ClearBorrowed() {
 		return
 	}
 	s.fsst.ClearBorrowed()
+	s.template.ClearBorrowed()
 }
 
 // RetainedBytes reports the approximate capacity held by owned scratch slices
@@ -120,7 +121,8 @@ func (s *StructuralScratch) RetainedBytes() int {
 		cap(s.uuidRaws) + cap(s.uuidBits) + cap(s.ipRaws) +
 		8*cap(s.decodeEnds) +
 		s.fsst.RetainedBytes() +
-		s.alp.RetainedBytes()
+		s.alp.RetainedBytes() +
+		s.template.RetainedBytes()
 }
 
 func decodedFSSTLen(dec *structuralfsst.Decoder, src []byte) int {

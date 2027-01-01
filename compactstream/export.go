@@ -3,7 +3,7 @@
 //
 // Supported reversible encodings: Dictionary, Front, FOR, Delta, Date,
 // PrefixInt, DeltaPack, Alphabet, RankAffine, Structural (Timestamp, UUID, IP,
-// ALP, FSST, VRT1), DictFSST, and VCC1 cross-column CrossDelta and CrossFD.
+// ALP, FSST, VRT1, Template), DictFSST, and VCC1 cross-column CrossDelta and CrossFD.
 //
 // All hot-path scanners and decoders are zero-CGO, zero-unsafe, bounds-safe
 // pure Go with optional Go 1.27 GOEXPERIMENT=simd (NEON/AVX2) kernels and
