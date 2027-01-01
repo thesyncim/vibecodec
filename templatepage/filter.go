@@ -356,7 +356,7 @@ func (p *Page) allocTplBits(sc *FilterScratch, need [MaxTemplates]bool) (offsets
 	for t := range int(p.numTemplates) {
 		if need[t] {
 			offsets[t] = total
-			total += BitsetWords(p.tplMeta[t].rowCount)
+			total += BitsetWords(int(p.tplMeta[t].rowCount))
 		}
 	}
 	sc.tplBits = sc.ensureBits(sc.tplBits, total)
@@ -388,8 +388,10 @@ func (p *Page) evalEq(target []byte, dst []uint64, sc *FilterScratch) bool {
 	var tplAll, tplNone, needBits [MaxTemplates]bool
 	var splitVals [MaxTemplates][MaxParts][]byte
 
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		if !tpl.Split(target, splitVals[t][:tpl.NumParts]) {
 			tplNone[t] = true
 			continue
@@ -406,7 +408,7 @@ func (p *Page) evalEq(target []byte, dst []uint64, sc *FilterScratch) bool {
 		if !needBits[t] {
 			continue
 		}
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		fillAllBits(tBits, tpl.RowCount)
@@ -424,8 +426,10 @@ func (p *Page) evalEq(target []byte, dst []uint64, sc *FilterScratch) bool {
 
 func (p *Page) evalIn(vals [][]byte, dst []uint64, sc *FilterScratch) bool {
 	var tplAll, tplNone, needBits [MaxTemplates]bool
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		matchedAny := false
 		for _, v := range vals {
 			if tpl.Split(v, sc.splitBuf[:tpl.NumParts]) {
@@ -448,7 +452,7 @@ func (p *Page) evalIn(vals [][]byte, dst []uint64, sc *FilterScratch) bool {
 		if !needBits[t] {
 			continue
 		}
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		clear(tBits)
@@ -679,8 +683,10 @@ func (p *Page) evalCmp(op PredOp, target []byte, dst []uint64, sc *FilterScratch
 	var tplRem [MaxTemplates][]byte
 	exact := true
 
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		l0 := tpl.Literals[0]
 		minL := min(len(l0), len(target))
 		if c := bytes.Compare(l0[:minL], target[:minL]); c != 0 {
@@ -722,7 +728,7 @@ func (p *Page) evalCmp(op PredOp, target []byte, dst []uint64, sc *FilterScratch
 		if !needBits[t] {
 			continue
 		}
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		clear(tBits)
@@ -1453,8 +1459,10 @@ func (p *Page) evalLike(pat string, dst []uint64, sc *FilterScratch) bool {
 	var tplAll, tplNone, needBits [MaxTemplates]bool
 	_ = tplAll
 	exact := true
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		// Necessary condition 1: prefix vs L_0.
 		if len(pfx) > 0 {
 			l0 := tpl.Literals[0]
@@ -1561,8 +1569,10 @@ func (p *Page) evalLikeContains(sub []byte, dst []uint64, sc *FilterScratch) boo
 	var singlePart [MaxTemplates]int
 	exact := true
 
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		// Static literal hit -> ALL rows match (exact)!
 		hitStatic := false
 		for _, l := range tpl.Literals {
@@ -1621,7 +1631,7 @@ func (p *Page) evalLikeContains(sub []byte, dst []uint64, sc *FilterScratch) boo
 		if !needBits[t] {
 			continue
 		}
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		clear(tBits)
@@ -1700,8 +1710,10 @@ func (p *Page) evalLikePrefixSuffix(pfx, sfx []byte, hasPfx, hasSfx bool, dst []
 	var pfxState, sfxState [MaxTemplates]uint8 // 0=skip, 1=hitAll, 2=check
 	exact := true
 
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		// Prefix check vs L_0.
 		ps := uint8(1)
 		if hasPfx {
@@ -1761,7 +1773,7 @@ func (p *Page) evalLikePrefixSuffix(pfx, sfx []byte, hasPfx, hasSfx bool, dst []
 		if !needBits[t] {
 			continue
 		}
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		fillAllBits(tBits, tpl.RowCount)

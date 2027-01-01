@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"testing"
+	"unsafe"
 
 	"github.com/thesyncim/vibecodec/templatepage"
 )
@@ -561,6 +562,108 @@ func TestTryEncodeTemplateTinyDstSizeGateZeroAllocs(t *testing.T) {
 			})
 			if allocs != 0 {
 				t.Fatalf("%s TryEncodeTemplate losing size-gate warm allocs=%v, want 0", tc.name, allocs)
+			}
+		})
+	}
+}
+
+func TestStructuralColumnSizeAndAppendAdmittedRow(t *testing.T) {
+	sz := unsafe.Sizeof(StructuralColumn{})
+	t.Logf("structural.StructuralColumn size = %d bytes", sz)
+	if sz > 8192 {
+		t.Fatalf("StructuralColumn grew to %d bytes (limit 8192 B)", sz)
+	}
+
+	var sc StructuralScratch
+	cases := []struct {
+		name string
+		rows [][]byte
+		enc  func() ([]byte, bool)
+	}{
+		{
+			name: "template",
+			rows: makePatternedURLRows(64),
+			enc: func() ([]byte, bool) {
+				r := makePatternedURLRows(64)
+				return TryEncodeTemplate(nil, r, 1<<20, &sc)
+			},
+		},
+		{
+			name: "timestamp",
+			rows: func() [][]byte {
+				out := make([][]byte, 64)
+				for i := range out {
+					out[i] = fmt.Appendf(nil, "2026-03-14T%02d:%02d:%02dZ", (i/3600)%24, (i/60)%60, i%60)
+				}
+				return out
+			}(),
+			enc: func() ([]byte, bool) {
+				out := make([][]byte, 64)
+				for i := range out {
+					out[i] = fmt.Appendf(nil, "2026-03-14T%02d:%02d:%02dZ", (i/3600)%24, (i/60)%60, i%60)
+				}
+				return TryEncodeTimestamps(nil, out, &sc)
+			},
+		},
+		{
+			name: "uuid",
+			rows: func() [][]byte {
+				out := make([][]byte, 64)
+				for i := range out {
+					out[i] = fmt.Appendf(nil, "550e8400-e29b-41d4-a716-%012x", i)
+				}
+				return out
+			}(),
+			enc: func() ([]byte, bool) {
+				out := make([][]byte, 64)
+				for i := range out {
+					out[i] = fmt.Appendf(nil, "550e8400-e29b-41d4-a716-%012x", i)
+				}
+				return TryEncodeUUIDs(nil, out, &sc)
+			},
+		},
+		{
+			name: "ip4",
+			rows: func() [][]byte {
+				out := make([][]byte, 64)
+				for i := range out {
+					out[i] = fmt.Appendf(nil, "10.0.%d.%d", i/16, i%16)
+				}
+				return out
+			}(),
+			enc: func() ([]byte, bool) {
+				out := make([][]byte, 64)
+				for i := range out {
+					out[i] = fmt.Appendf(nil, "10.0.%d.%d", i/16, i%16)
+				}
+				return TryEncodeIPs(nil, out, &sc)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enc, ok := tc.enc()
+			if !ok {
+				t.Fatalf("encode %s failed", tc.name)
+			}
+			buf := make([]byte, 0, 128)
+			for i, want := range tc.rows {
+				var err error
+				buf, err = AppendAdmittedRow(buf[:0], enc, i)
+				if err != nil || !bytes.Equal(buf, want) {
+					t.Fatalf("row %d: got %q err=%v want %q", i, buf, err, want)
+				}
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				var err error
+				buf, err = AppendAdmittedRow(buf[:0], enc, 17)
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("AppendAdmittedRow(%s) warm allocs=%v, want 0", tc.name, allocs)
 			}
 		})
 	}

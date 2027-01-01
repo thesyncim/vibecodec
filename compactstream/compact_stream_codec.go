@@ -474,12 +474,19 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 	}
 	// Compete VTP1 pattern templates strictly on encoded byte size against limit
 	// and every other structural string candidate.
-	enc, ok := structural.TryEncodeTemplate(sc.CandBuf()[:0], rows, bestLen, sc)
-	sc.SetCandBuf(enc)
-	if ok && len(enc) < bestLen {
-		dst = append(dst[:0], enc...)
-		bestKind = structural.StructuralTemplate
-		bestStreamKind = compactStreamStructural
+	// Skip when skipFSST is true (hint already indicates a non-structural codec
+	// won) or when StructuralTimestamp already won (FOR-delta beats VTP1 on
+	// timestamps and preserves typed timestamp scans). Do not skip
+	// StructuralUUID or StructuralIP: VTP1 empirically beats them on
+	// v7/prefixed UUIDs and structured/private IPv4.
+	if !s.skipFSST && bestKind != structural.StructuralTimestamp {
+		enc, ok := structural.TryEncodeTemplate(sc.CandBuf()[:0], rows, bestLen, sc)
+		sc.SetCandBuf(enc)
+		if ok && len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestKind = structural.StructuralTemplate
+			bestStreamKind = compactStreamStructural
+		}
 	}
 	s.structuralBuf = dst
 	if bestStreamKind == compactStreamDictFSST {

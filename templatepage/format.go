@@ -155,14 +155,15 @@ type Template struct {
 	Parts []PartDesc
 }
 
-// templateMeta stores non-pointer offsets into Page.litBuf and Page.partBuf so
-// OpenInto never creates self-referential pointers that cause Go escape analysis
-// to move caller-owned stack Pages (or embedding StructuralColumns) to the heap.
+// templateMeta stores compact byte offsets into Page.raw so Page stays ~450 B
+// (instead of embedding 40+ KiB of inline literal/part arrays) and OpenInto
+// allocates zero heap memory.
 type templateMeta struct {
-	rowCount int
-	numParts int
-	litOff   int
-	partOff  int
+	rowCount   int32
+	numParts   uint8
+	dirOff     uint32 // offset of TemplateEntry in Page.raw
+	litDataOff uint32 // offset of concatenated literal bytes in Page.raw
+	partsOff   uint32 // offset of PartDesc wire array in Page.raw
 }
 
 // Page is a validated, zero-copy view over an encoded VTP1 byte slice.
@@ -180,10 +181,6 @@ type Page struct {
 	idStream     []byte
 	streamsStart uint32
 	tplMeta      [MaxTemplates]templateMeta
-
-	// Inline flat backing slices so OpenInto allocates zero heap memory.
-	litBuf  [MaxTemplates * (MaxParts + 1)][]byte
-	partBuf [MaxTemplates * MaxParts]PartDesc
 }
 
 // BitsetWords returns the number of uint64 words required to hold n row bits.
@@ -247,20 +244,90 @@ func needsReencode(baseline, initEncoded, curLen int64) bool {
 	return growth*4 > saved*3
 }
 
-func (p *Page) templateValue(i int) Template {
+func (p *Page) readPartDesc(off uint32, rows int) PartDesc {
+	b := p.raw[off : off+PartDescSize]
+	pd := PartDesc{
+		Kind:      PartKind(b[0]),
+		Flags:     b[1],
+		Param:     binary.LittleEndian.Uint16(b[2:4]),
+		BitWidth:  b[4],
+		StreamOff: binary.LittleEndian.Uint32(b[8:12]),
+		StreamLen: binary.LittleEndian.Uint32(b[12:16]),
+		StreamCap: binary.LittleEndian.Uint32(b[16:20]),
+	}
+	stream := p.raw[pd.StreamOff : pd.StreamOff+pd.StreamLen]
+	switch pd.Kind {
+	case PartUint, PartInt:
+		pd.base = binary.LittleEndian.Uint64(stream[:8])
+	case PartDict:
+		dc := int(binary.LittleEndian.Uint16(stream[:2]))
+		lenTableEnd := 2 + dc*2
+		var dataLen uint32
+		for d := range dc {
+			dataLen += uint32(binary.LittleEndian.Uint16(stream[2+d*2 : 4+d*2]))
+		}
+		pd.dictCount = uint16(dc)
+		pd.dictLenOff = 2
+		pd.dictDataOff = uint32(lenTableEnd)
+		pd.dictDataLen = dataLen
+		pd.dictCodeOff = uint32(lenTableEnd) + dataLen
+	case PartRaw:
+		if pd.Param == 0 {
+			pd.rawDataOff = uint32(rows+1) * 4
+		}
+	}
+	return pd
+}
+
+func (p *Page) readTemplate(i int, litOut *[MaxParts + 1][]byte, partOut *[MaxParts]PartDesc) Template {
 	m := &p.tplMeta[i]
+	numParts := int(m.numParts)
+	numLits := numParts + 1
+	lenOff := int(m.dirOff) + TemplateEntrySize
+	cur := int(m.litDataOff)
+	for l := range numLits {
+		ll := int(binary.LittleEndian.Uint16(p.raw[lenOff+l*2 : lenOff+l*2+2]))
+		litOut[l] = p.raw[cur : cur+ll]
+		cur += ll
+	}
+	pOff := m.partsOff
+	for pi := range numParts {
+		partOut[pi] = p.readPartDesc(pOff, int(m.rowCount))
+		pOff += PartDescSize
+	}
 	return Template{
-		RowCount: m.rowCount,
-		NumParts: m.numParts,
-		Literals: p.litBuf[m.litOff : m.litOff+m.numParts+1],
-		Parts:    p.partBuf[m.partOff : m.partOff+m.numParts],
+		RowCount: int(m.rowCount),
+		NumParts: numParts,
+		Literals: litOut[:numLits],
+		Parts:    partOut[:numParts],
 	}
 }
 
 // TemplateAt returns the i-th template descriptor (0 <= i < TemplateCount()).
 func (p *Page) TemplateAt(i int) *Template {
-	t := p.templateValue(i)
-	return &t
+	m := &p.tplMeta[i]
+	numParts := int(m.numParts)
+	numLits := numParts + 1
+	lits := make([][]byte, numLits)
+	parts := make([]PartDesc, numParts)
+	lenOff := int(m.dirOff) + TemplateEntrySize
+	cur := int(m.litDataOff)
+	for l := range numLits {
+		ll := int(binary.LittleEndian.Uint16(p.raw[lenOff+l*2 : lenOff+l*2+2]))
+		lits[l] = p.raw[cur : cur+ll]
+		cur += ll
+	}
+	pOff := m.partsOff
+	for pi := range numParts {
+		parts[pi] = p.readPartDesc(pOff, int(m.rowCount))
+		pOff += PartDescSize
+	}
+	return &Template{
+		RowCount: int(m.rowCount),
+		NumParts: numParts,
+		Literals: lits,
+		Parts:    parts,
+	}
 }
 
 // IsNull reports whether row is NULL. Caller must pass 0 <= row < RowCount().

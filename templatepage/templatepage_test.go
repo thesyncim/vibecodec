@@ -6,7 +6,16 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+	"unsafe"
 )
+
+func TestPageSizeCompact(t *testing.T) {
+	sz := unsafe.Sizeof(Page{})
+	t.Logf("templatepage.Page size = %d bytes", sz)
+	if sz > 1024 {
+		t.Fatalf("templatepage.Page grew to %d bytes (limit 1024 B)", sz)
+	}
+}
 
 func assertRoundTrip(t *testing.T, rows [][]byte, nulls []uint64, pageBytes []byte) *Page {
 	t.Helper()
