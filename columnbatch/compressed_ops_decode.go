@@ -28,7 +28,7 @@ func DecodeSelectedRowsInto(
 	if err != nil {
 		return err
 	}
-	if err := validateSelection(sel, numRows); err != nil {
+	if err := validateSelection(sel, numRows, MaxBatchRows); err != nil {
 		return err
 	}
 	outCols, err := projectionSize(projCols, numCols)
@@ -658,7 +658,7 @@ func (vs *VerifiedStripe) DecodeSelectedRowsInto(
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	if err := validateSelection(sel, vs.rows); err != nil {
+	if err := validateSelection(sel, vs.rows, MaxBatchRows); err != nil {
 		return err
 	}
 	outCols, err := projectionSize(projCols, vs.cols)
@@ -703,8 +703,8 @@ func DecodeWideStripeChunkWithScratchInto(
 	return dst.decodeWideChunk(src, rowStart, rowCount, cols, &sc.wideBatch, &sc.wideCol)
 }
 
-func validateSelection(sel []uint32, rows int) error {
-	if len(sel) > MaxBatchRows {
+func validateSelection(sel []uint32, rows, maxLen int) error {
+	if len(sel) > maxLen {
 		return ErrBoundsExceeded
 	}
 	for i, r := range sel {

@@ -237,6 +237,134 @@ func TestAggregateEncodedTimeBucketDictRejectsInvalidSel(t *testing.T) {
 	}
 }
 
+func TestAggregateEncodedTimeBucketDictWideSelection(t *testing.T) {
+	groups := [][]byte{[]byte("g0"), []byte("g1"), []byte("g2"), []byte("g3")}
+	makeWide := func(t *testing.T, rows int, dod bool) []byte {
+		t.Helper()
+		var wb WideBatch
+		wb.ResetSchema(
+			ColSpec{Name: "ts", Type: TypeInt64},
+			ColSpec{Name: "g", Type: TypeBytes},
+			ColSpec{Name: "v", Type: TypeInt64},
+		)
+		nw := NullWords(rows)
+		wb.Rows = rows
+		wb.Cols[0].Rows = rows
+		wb.Cols[0].Nulls = make([]uint64, nw)
+		wb.Cols[0].I64 = make([]int64, rows)
+		wb.Cols[1].Rows = rows
+		wb.Cols[1].Nulls = make([]uint64, nw)
+		wb.Cols[1].Refs = make([]uint64, rows)
+		wb.Cols[2].Rows = rows
+		wb.Cols[2].Nulls = make([]uint64, nw)
+		wb.Cols[2].I64 = make([]int64, rows)
+		ts := int64(1_000_000)
+		for i := range rows {
+			if dod {
+				// Steady step with occasional large jumps so EncDoD beats EncDeltaFOR.
+				if i > 0 && i%128 == 0 {
+					ts += 500_000
+				} else {
+					ts += 1000
+				}
+				wb.Cols[0].I64[i] = ts
+			} else {
+				// Wide pseudo-random jumps avoid EncDoD / EncDeltaFOR / EncConst.
+				wb.Cols[0].I64[i] = int64((i*2654435761)%10_000_000) * 1000
+			}
+			g := groups[i%len(groups)]
+			off := len(wb.Cols[1].Arena)
+			wb.Cols[1].Arena = append(wb.Cols[1].Arena, g...)
+			wb.Cols[1].Refs[i] = PackRef(off, len(g))
+			wb.Cols[2].I64[i] = int64((i % 7) + 1)
+		}
+		stripe, err := EncodeWideStripe(nil, &wb)
+		if err != nil {
+			t.Fatalf("EncodeWideStripe(rows=%d, dod=%v): %v", rows, dod, err)
+		}
+		var vs VerifiedStripe
+		if err := OpenVerifiedStripe(stripe, &vs); err != nil {
+			t.Fatalf("OpenVerifiedStripe: %v", err)
+		}
+		gotEnc := vs.column(0).enc
+		if dod && gotEnc != EncDoD {
+			t.Fatalf("expected EncDoD for dod fixture, got %v", gotEnc)
+		}
+		if !dod && gotEnc == EncDoD {
+			t.Fatalf("expected non-DoD encoding for non-DoD fixture, got %v", gotEnc)
+		}
+		return stripe
+	}
+
+	specs := []TimeBucketAggSpec{
+		{Col: -1, Op: TimeBucketAggCountStar},
+		{Col: 2, Op: TimeBucketAggSum},
+	}
+	const bucketWidth = int64(10_000)
+
+	for _, tc := range []struct {
+		name string
+		rows int
+		dod  bool
+		step int
+	}{
+		{"dod_8192_sel_5000", 8192, true, 1},
+		{"non_dod_8192_sel_5000", 8192, false, 1},
+		{"dod_65536_sel_all", MaxWideStripeRows, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stripe := makeWide(t, tc.rows, tc.dod)
+			selLen := 5000
+			if tc.rows == MaxWideStripeRows {
+				selLen = tc.rows
+			}
+			sel := make([]uint32, 0, selLen)
+			for i := 0; i < tc.rows && len(sel) < selLen; i += tc.step {
+				sel = append(sel, uint32(i))
+			}
+			if len(sel) <= MaxBatchRows {
+				t.Fatalf("test bug: len(sel)=%d must exceed MaxBatchRows=%d", len(sel), MaxBatchRows)
+			}
+
+			var res TimeBucketDictResult
+			var sc CompressedOpScratch
+			ok, err := AggregateEncodedTimeBucketDict(stripe, 0, bucketWidth, true, 1, specs, sel, true, &res, &sc)
+			if err != nil || !ok {
+				t.Fatalf("AggregateEncodedTimeBucketDict: ok=%v err=%v", ok, err)
+			}
+
+			// Verify totals match selected rows exactly.
+			var gotCount, gotSum int64
+			for gi := range res.Keys {
+				base := gi * len(specs)
+				gotCount += res.Aggs[base].Count
+				gotSum += res.Aggs[base+1].SumI64
+			}
+			var wantSum int64
+			for _, r := range sel {
+				wantSum += int64((int(r) % 7) + 1)
+			}
+			if gotCount != int64(len(sel)) || gotSum != wantSum {
+				t.Fatalf("got (count=%d, sum=%d), want (%d, %d)", gotCount, gotSum, len(sel), wantSum)
+			}
+
+			// Invalid selections must still fail closed on wide stripes.
+			for _, bad := range []struct {
+				name string
+				sel  []uint32
+			}{
+				{"oob", []uint32{0, uint32(tc.rows)}},
+				{"duplicate", []uint32{1, 4096, 4096}},
+				{"non_increasing", []uint32{5000, 4999}},
+			} {
+				if _, err := AggregateEncodedTimeBucketDict(stripe, 0, bucketWidth, true, 1, specs, bad.sel, true, &res, &sc); !errors.Is(err, ErrBoundsExceeded) {
+					t.Fatalf("%s: got err=%v, want ErrBoundsExceeded", bad.name, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSWARFilterPackedBW1OversizedTail(t *testing.T) {
 	var noNulls *stripeColInfo
 	// 70 rows -> 9 bytes required; pass 16 extra trailing bytes filled with 0xFF.

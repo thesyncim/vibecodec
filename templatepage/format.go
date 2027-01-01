@@ -303,13 +303,29 @@ func (p *Page) readTemplate(i int, litOut *[MaxParts + 1][]byte, partOut *[MaxPa
 	}
 }
 
-// TemplateAt returns the i-th template descriptor (0 <= i < TemplateCount()).
-func (p *Page) TemplateAt(i int) *Template {
+// TemplateInto populates dst with the i-th template descriptor
+// (0 <= i < TemplateCount()), reusing dst.Literals and dst.Parts backing arrays
+// so warm calls allocate 0 B/op. Returns false if p or dst is nil or i is out
+// of range.
+func (p *Page) TemplateInto(i int, dst *Template) bool {
+	if p == nil || dst == nil || i < 0 || i >= int(p.numTemplates) {
+		return false
+	}
 	m := &p.tplMeta[i]
 	numParts := int(m.numParts)
 	numLits := numParts + 1
-	lits := make([][]byte, numLits)
-	parts := make([]PartDesc, numParts)
+	lits := dst.Literals
+	if cap(lits) < numLits {
+		lits = make([][]byte, numLits)
+	} else {
+		lits = lits[:numLits]
+	}
+	parts := dst.Parts
+	if cap(parts) < numParts {
+		parts = make([]PartDesc, numParts)
+	} else {
+		parts = parts[:numParts]
+	}
 	lenOff := int(m.dirOff) + TemplateEntrySize
 	cur := int(m.litDataOff)
 	for l := range numLits {
@@ -322,12 +338,20 @@ func (p *Page) TemplateAt(i int) *Template {
 		parts[pi] = p.readPartDesc(pOff, int(m.rowCount))
 		pOff += PartDescSize
 	}
-	return &Template{
-		RowCount: int(m.rowCount),
-		NumParts: numParts,
-		Literals: lits,
-		Parts:    parts,
+	dst.RowCount = int(m.rowCount)
+	dst.NumParts = numParts
+	dst.Literals = lits
+	dst.Parts = parts
+	return true
+}
+
+// TemplateAt returns the i-th template descriptor (0 <= i < TemplateCount()).
+func (p *Page) TemplateAt(i int) *Template {
+	var tpl Template
+	if !p.TemplateInto(i, &tpl) {
+		panic("templatepage: template index out of range")
 	}
+	return &tpl
 }
 
 // IsNull reports whether row is NULL. Caller must pass 0 <= row < RowCount().

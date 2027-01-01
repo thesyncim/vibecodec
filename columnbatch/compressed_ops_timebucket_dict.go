@@ -284,7 +284,7 @@ func AggregateEncodedTimeBucketDict(
 	if !hasSel {
 		sel = nil
 	}
-	if err := validateSelection(sel, rows); err != nil {
+	if err := validateSelection(sel, rows, rows); err != nil {
 		return false, err
 	}
 	switch tci.enc {
