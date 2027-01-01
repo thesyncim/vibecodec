@@ -713,6 +713,16 @@ func (ci *stripeColInfo) filterCodesBitsetU32(
 		return (matchBits[c>>6] >> (c & 63)) & 1
 	}
 	i := rowLo
+	for ; i < rowHi && (i&7) != 0; i++ {
+		c := codes[i]
+		if c >= dc {
+			return out[:pos], ErrCorruptStream
+		}
+		if hit(c) != 0 && (!hasNulls || !ci.isNull(i)) {
+			out[pos] = uint32(i)
+			pos++
+		}
+	}
 	for ; i+8 <= rowHi; i += 8 {
 		cw := codes[i : i+8 : i+8]
 		c0, c1, c2, c3 := cw[0], cw[1], cw[2], cw[3]

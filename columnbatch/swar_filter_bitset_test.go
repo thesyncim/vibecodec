@@ -388,6 +388,79 @@ func TestSWARCompactHelpersAndAll2BitMasks(t *testing.T) {
 	}
 }
 
+func TestFilterCodesBitsetU32UnalignedNulls(t *testing.T) {
+	const totalRows = 192
+	nullRows := []int{0, 7, 8, 55, 56, 57, 63, 64, 65, 71, 72, 127, 128, 191}
+	ci := stripeColInfo{
+		rows:     totalRows,
+		hasNulls: true,
+		nullData: make([]byte, NullWords(totalRows)*8),
+	}
+	for _, r := range nullRows {
+		ci.nullData[r>>3] |= 1 << uint(r&7)
+	}
+
+	rng := rand.New(rand.NewPCG(91, 37))
+	var dst []uint32
+	for _, card := range []int{16, 64, 65, 130} {
+		codes := make([]uint32, totalRows)
+		for i := range codes {
+			codes[i] = uint32(rng.IntN(card))
+		}
+		mask := make([]uint64, NullWords(card))
+		for d := 0; d < card; d++ {
+			if d%2 == 0 || d == card-1 {
+				mask[d>>6] |= uint64(1) << uint(d&63)
+			}
+		}
+
+		// Precompute exact scalar match bitmap for all rows to keep the exhaustive
+		// (rowLo, rowHi) sweep fast under -race.
+		wantAll := make([]bool, totalRows)
+		for i, c := range codes {
+			if !ci.isNull(i) && (mask[c>>6]>>(c&63))&1 != 0 {
+				wantAll[i] = true
+			}
+		}
+
+		var want []uint32
+		for rowLo := 0; rowLo <= 71; rowLo++ {
+			for rowHi := rowLo; rowHi <= totalRows; rowHi++ {
+				want = want[:0]
+				for i := rowLo; i < rowHi; i++ {
+					if wantAll[i] {
+						want = append(want, uint32(i))
+					}
+				}
+				var err error
+				dst, err = ci.filterCodesBitsetU32(codes, rowLo, rowHi, card, mask, dst[:0])
+				if err != nil {
+					t.Fatalf("card=%d [%d,%d) unexpected err: %v", card, rowLo, rowHi, err)
+				}
+				if !slices.Equal(dst, want) {
+					t.Fatalf("card=%d [%d,%d) mismatch: got=%v want=%v", card, rowLo, rowHi, dst, want)
+				}
+			}
+		}
+
+		// Verify corrupt code c >= dictCount fails closed in unaligned prefix,
+		// aligned 8-wide body, and tail positions.
+		for _, badPos := range []int{57, 64, 72, 127, 128} {
+			badCodes := append([]uint32(nil), codes...)
+			badCodes[badPos] = uint32(card)
+			if _, err := ci.filterCodesBitsetU32(badCodes, 57, 131, card, mask, nil); err != ErrCorruptStream {
+				t.Fatalf("card=%d badPos=%d expected ErrCorruptStream, got %v", card, badPos, err)
+			}
+		}
+		// Corrupt code inside prefix when rowHi does not enter 8-wide loop.
+		badPrefix := append([]uint32(nil), codes...)
+		badPrefix[60] = uint32(card)
+		if _, err := ci.filterCodesBitsetU32(badPrefix, 59, 64, card, mask, nil); err != ErrCorruptStream {
+			t.Fatalf("card=%d prefix-only expected ErrCorruptStream, got %v", card, err)
+		}
+	}
+}
+
 func BenchmarkSWARFilterPackedBitset_4096(b *testing.B) {
 	var noNulls *stripeColInfo
 	for _, bw := range []int{2, 4, 8} {
