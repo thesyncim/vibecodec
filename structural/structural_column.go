@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/alp"
 	"github.com/thesyncim/vibecodec/structuralfsst"
+	"github.com/thesyncim/vibecodec/templatepage"
 )
 
 // StructuralKind identifies the lossless binary representation chosen for a
@@ -36,6 +37,10 @@ const (
 	// byte-plane transposition (const / linear-step / dict16 / RLE / raw)
 	// over the shared fixed prefix and FSST/raw over variable-length tails.
 	StructuralVRT1
+	// StructuralTemplate stores semi-structured text columns using a VTP1
+	// pattern-template page (static literals separated from typed variable
+	// part streams with direct part-level filtering and partial updates).
+	StructuralTemplate
 )
 
 func (k StructuralKind) String() string {
@@ -54,6 +59,8 @@ func (k StructuralKind) String() string {
 		return "alp"
 	case StructuralVRT1:
 		return "vrt1"
+	case StructuralTemplate:
+		return "template"
 	default:
 		return "unknown"
 	}
@@ -124,6 +131,9 @@ type StructuralColumn struct {
 
 	// VRT1 byte-transposed binary tuple metadata.
 	vrt structuralVRT1Meta
+
+	// VTP1 pattern-template page view.
+	tpl templatepage.Page
 }
 
 // Kind returns the encoding kind.
@@ -144,6 +154,7 @@ type StructuralScratch struct {
 	decodeEnds []int
 	fsst       structuralfsst.Scratch
 	alp        alp.ALPScratch
+	template   templatepage.EncodeScratch
 }
 
 // EncodeStructuralStrings encodes rows with the smallest lossless
@@ -268,6 +279,8 @@ func (c *StructuralColumn) open(src []byte, validate bool) error {
 		err = c.parseALP(body)
 	case StructuralVRT1:
 		err = c.parseVRT1(body, validate)
+	case StructuralTemplate:
+		err = c.parseTemplate(body)
 	default:
 		err = ErrStructuralCorrupt
 	}
@@ -282,6 +295,9 @@ func (c *StructuralColumn) open(src []byte, validate bool) error {
 // zeroing the 2.3 KiB FSST symbol arrays on non-FSST decodes. parseFSSTMode
 // overwrites active entries [0:symCnt] and clears the unused tail.
 func (c *StructuralColumn) resetMetadata() {
+	if c.kind == StructuralTemplate {
+		c.tpl = templatepage.Page{}
+	}
 	c.kind = 0
 	c.rows = 0
 	c.raw = nil
@@ -379,6 +395,8 @@ func (c *StructuralColumn) rowLen(row int) (int, bool) {
 		return len(b), err == nil
 	case StructuralVRT1:
 		return c.vrt1RowLen(row)
+	case StructuralTemplate:
+		return c.templateRowLen(row)
 	default:
 		return 0, false
 	}
@@ -426,6 +444,8 @@ func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 		return c.alp.DecodeALPDecimalStringInto(dst, row)
 	case StructuralVRT1:
 		return c.decodeVRT1Row(dst, row)
+	case StructuralTemplate:
+		return c.decodeTemplateRow(dst, row)
 	default:
 		return dst, ErrStructuralCorrupt
 	}
@@ -440,6 +460,13 @@ func (c *StructuralColumn) DecodeAll(dst []byte, out [][]byte) ([]byte, [][]byte
 // DecodeAllInto decodes every row into dst using scratch so warm calls perform
 // zero heap allocations.
 func (c *StructuralColumn) DecodeAllInto(dst []byte, out [][]byte, scratch *StructuralScratch) ([]byte, [][]byte, error) {
+	if c.kind == StructuralTemplate && c.rows <= 4096 {
+		var err error
+		if dst, out, err = c.tpl.DecodeAllInto(dst[:0], out); err != nil {
+			return dst, nil, ErrStructuralCorrupt
+		}
+		return dst, out, nil
+	}
 	if cap(out) < c.rows {
 		out = make([][]byte, c.rows)
 	} else {

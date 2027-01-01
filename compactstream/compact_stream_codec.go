@@ -115,9 +115,11 @@ type compactStreamScratch struct {
 	tableDictScratch *tabledict.TableDictScratch
 }
 
-// The FSST tables alone take about 192 KiB. Only a structural trial
-// needs them. A winner always lives in the stream's structuralBuf,
-// independent of the trial lease, including VRT1 and ALP candidates.
+// The FSST tables alone take about 192 KiB; adding templatepage.EncodeScratch
+// for up to MaxStripeRows patterned rows reaches ~1.7–2.5 MiB. Only a
+// structural trial needs them. A winner always lives in the stream's
+// structuralBuf, independent of the trial lease, including VRT1, ALP, and
+// Template candidates.
 var structuralTrials scratchlease.Pool[structural.StructuralScratch]
 
 func acquireStructural() *structural.StructuralScratch {
@@ -129,7 +131,7 @@ func acquireStructural() *structural.StructuralScratch {
 
 func releaseStructural(sc *structural.StructuralScratch) {
 	sc.ClearBorrowed()
-	if sc.RetainedBytes() <= 256<<10 {
+	if sc.RetainedBytes() <= 4<<20 {
 		structuralTrials.Put(sc)
 	}
 }
@@ -399,9 +401,9 @@ func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, li
 }
 
 // tryEncodeStructural compresses JSON-quoted string columns using Timestamp,
-// UUID, IP, or FSST encoding only when the complete stream is strictly smaller
-// than limit bytes. Inner string bytes are kept verbatim (no unescape/re-escape)
-// for exact byte-for-byte round-trip fidelity.
+// UUID, IP, DictFSST, FSST, or VTP1 Template encoding only when the complete
+// stream is strictly smaller than limit bytes. Inner string bytes are kept
+// verbatim (no unescape/re-escape) for exact byte-for-byte round-trip fidelity.
 func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (compactStreamEncoding, bool) {
 	return s.tryEncodeStructuralString(values, limit, false)
 }
@@ -423,6 +425,7 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 	defer releaseStructural(sc)
 	bestLen := maxPayload
 	bestKind := structural.StructuralRaw
+	bestStreamKind := compactStreamStructural
 	dst := s.structuralBuf[:0]
 	for _, cand := range [3]struct {
 		kind structural.StructuralKind
@@ -449,18 +452,14 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 				s.tableDictScratch = new(tabledict.TableDictScratch)
 			}
 			enc, err := s.tableDict.EncodeFSSTColumnInto(dst[:0], dictID, rows, s.tableDictScratch)
-			s.structuralBuf = enc
-			if err == nil && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
-				return compactStreamEncoding{
-					kind:  compactStreamDictFSST,
-					count: len(values),
-					data:  enc,
-				}, true
-			}
 			dst = enc
+			if err == nil && len(enc) < bestLen && len(enc) <= int(^uint16(0)) {
+				bestLen = len(enc)
+				bestStreamKind = compactStreamDictFSST
+			}
 		}
 	}
-	if bestKind == structural.StructuralRaw && !s.skipFSST {
+	if bestStreamKind == compactStreamStructural && bestKind == structural.StructuralRaw && !s.skipFSST {
 		if len(s.fsstHintBody) > 0 {
 			sc.FSST().SetHintBody(s.fsstHintBody)
 		}
@@ -469,10 +468,30 @@ func (s *compactStreamScratch) tryEncodeStructuralString(values [][]byte, limit 
 			dst = enc
 		}
 		if ok && len(enc) < bestLen {
+			bestLen = len(enc)
 			bestKind = structural.StructuralFSST
 		}
 	}
+	// Compete VTP1 pattern templates strictly on encoded byte size against limit
+	// and every other structural string candidate.
+	enc, ok := structural.TryEncodeTemplate(sc.CandBuf()[:0], rows, bestLen, sc)
+	sc.SetCandBuf(enc)
+	if ok && len(enc) < bestLen {
+		dst = append(dst[:0], enc...)
+		bestKind = structural.StructuralTemplate
+		bestStreamKind = compactStreamStructural
+	}
 	s.structuralBuf = dst
+	if bestStreamKind == compactStreamDictFSST {
+		if len(dst) > int(^uint16(0)) {
+			return compactStreamEncoding{}, false
+		}
+		return compactStreamEncoding{
+			kind:  compactStreamDictFSST,
+			count: len(values),
+			data:  dst,
+		}, true
+	}
 	if bestKind == structural.StructuralRaw || len(dst) > int(^uint16(0)) {
 		return compactStreamEncoding{}, false
 	}

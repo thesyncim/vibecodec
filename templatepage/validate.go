@@ -136,6 +136,7 @@ func OpenInto(dst *Page, src []byte) error {
 	partCursor := 0
 	totalTplRows := uint64(0)
 	var templates [MaxTemplates]Template
+	var tplMeta [MaxTemplates]templateMeta
 
 	for t := range int(numTemplates) {
 		if pos+TemplateEntrySize > len(src) {
@@ -231,6 +232,12 @@ func OpenInto(dst *Page, src []byte) error {
 			}
 		}
 
+		tplMeta[t] = templateMeta{
+			rowCount: int(tplRowsU32),
+			numParts: numParts,
+			litOff:   litCursor - numLits,
+			partOff:  partCursor - numParts,
+		}
 		templates[t] = Template{
 			RowCount: int(tplRowsU32),
 			NumParts: numParts,
@@ -293,7 +300,7 @@ func OpenInto(dst *Page, src []byte) error {
 	dst.nullBitmap = nullBitmap
 	dst.idStream = idStream
 	dst.streamsStart = uint32(streamsStart)
-	dst.templates = templates
+	dst.tplMeta = tplMeta
 	return nil
 }
 

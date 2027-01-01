@@ -155,6 +155,16 @@ type Template struct {
 	Parts []PartDesc
 }
 
+// templateMeta stores non-pointer offsets into Page.litBuf and Page.partBuf so
+// OpenInto never creates self-referential pointers that cause Go escape analysis
+// to move caller-owned stack Pages (or embedding StructuralColumns) to the heap.
+type templateMeta struct {
+	rowCount int
+	numParts int
+	litOff   int
+	partOff  int
+}
+
 // Page is a validated, zero-copy view over an encoded VTP1 byte slice.
 type Page struct {
 	raw          []byte
@@ -169,7 +179,7 @@ type Page struct {
 	nullBitmap   []byte
 	idStream     []byte
 	streamsStart uint32
-	templates    [MaxTemplates]Template
+	tplMeta      [MaxTemplates]templateMeta
 
 	// Inline flat backing slices so OpenInto allocates zero heap memory.
 	litBuf  [MaxTemplates * (MaxParts + 1)][]byte
@@ -237,9 +247,20 @@ func needsReencode(baseline, initEncoded, curLen int64) bool {
 	return growth*4 > saved*3
 }
 
+func (p *Page) templateValue(i int) Template {
+	m := &p.tplMeta[i]
+	return Template{
+		RowCount: m.rowCount,
+		NumParts: m.numParts,
+		Literals: p.litBuf[m.litOff : m.litOff+m.numParts+1],
+		Parts:    p.partBuf[m.partOff : m.partOff+m.numParts],
+	}
+}
+
 // TemplateAt returns the i-th template descriptor (0 <= i < TemplateCount()).
 func (p *Page) TemplateAt(i int) *Template {
-	return &p.templates[i]
+	t := p.templateValue(i)
+	return &t
 }
 
 // IsNull reports whether row is NULL. Caller must pass 0 <= row < RowCount().

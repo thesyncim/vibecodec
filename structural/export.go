@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibecodec/alp"
 	"github.com/thesyncim/vibecodec/structuralfsst"
+	"github.com/thesyncim/vibecodec/templatepage"
 )
 
 const (
@@ -143,6 +144,9 @@ func (s *StructuralScratch) FSST() *structuralfsst.Scratch { return &s.fsst }
 
 // ALP returns the embedded ALP scratch workspace.
 func (s *StructuralScratch) ALP() *alp.ALPScratch { return &s.alp }
+
+// Template returns the embedded VTP1 templatepage encode scratch workspace.
+func (s *StructuralScratch) Template() *templatepage.EncodeScratch { return &s.template }
 
 // Open decodes and optionally validates a structural VS v1 column from src.
 func (c *StructuralColumn) Open(src []byte, validate bool) error {

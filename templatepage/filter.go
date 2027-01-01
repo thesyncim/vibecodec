@@ -356,7 +356,7 @@ func (p *Page) allocTplBits(sc *FilterScratch, need [MaxTemplates]bool) (offsets
 	for t := range int(p.numTemplates) {
 		if need[t] {
 			offsets[t] = total
-			total += BitsetWords(p.templates[t].RowCount)
+			total += BitsetWords(p.tplMeta[t].rowCount)
 		}
 	}
 	sc.tplBits = sc.ensureBits(sc.tplBits, total)
@@ -389,7 +389,7 @@ func (p *Page) evalEq(target []byte, dst []uint64, sc *FilterScratch) bool {
 	var splitVals [MaxTemplates][MaxParts][]byte
 
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		if !tpl.Split(target, splitVals[t][:tpl.NumParts]) {
 			tplNone[t] = true
 			continue
@@ -406,7 +406,7 @@ func (p *Page) evalEq(target []byte, dst []uint64, sc *FilterScratch) bool {
 		if !needBits[t] {
 			continue
 		}
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		fillAllBits(tBits, tpl.RowCount)
@@ -425,7 +425,7 @@ func (p *Page) evalEq(target []byte, dst []uint64, sc *FilterScratch) bool {
 func (p *Page) evalIn(vals [][]byte, dst []uint64, sc *FilterScratch) bool {
 	var tplAll, tplNone, needBits [MaxTemplates]bool
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		matchedAny := false
 		for _, v := range vals {
 			if tpl.Split(v, sc.splitBuf[:tpl.NumParts]) {
@@ -448,7 +448,7 @@ func (p *Page) evalIn(vals [][]byte, dst []uint64, sc *FilterScratch) bool {
 		if !needBits[t] {
 			continue
 		}
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		clear(tBits)
@@ -680,7 +680,7 @@ func (p *Page) evalCmp(op PredOp, target []byte, dst []uint64, sc *FilterScratch
 	exact := true
 
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		l0 := tpl.Literals[0]
 		minL := min(len(l0), len(target))
 		if c := bytes.Compare(l0[:minL], target[:minL]); c != 0 {
@@ -722,11 +722,11 @@ func (p *Page) evalCmp(op PredOp, target []byte, dst []uint64, sc *FilterScratch
 		if !needBits[t] {
 			continue
 		}
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		clear(tBits)
-		ex := p.evalCmpPart0(tpl, op, tplRem[t], tBits, sc)
+		ex := p.evalCmpPart0(&tpl, op, tplRem[t], tBits, sc)
 		exact = exact && ex
 		if !anyBitSet(tBits) {
 			tplNone[t] = true
@@ -1454,7 +1454,7 @@ func (p *Page) evalLike(pat string, dst []uint64, sc *FilterScratch) bool {
 	_ = tplAll
 	exact := true
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		// Necessary condition 1: prefix vs L_0.
 		if len(pfx) > 0 {
 			l0 := tpl.Literals[0]
@@ -1474,7 +1474,7 @@ func (p *Page) evalLike(pat string, dst []uint64, sc *FilterScratch) bool {
 			}
 		}
 		// Necessary condition 3: longest literal must appear in some static literal or part.
-		if len(lit) > 0 && !p.templateCanContain(tpl, lit, sc) {
+		if len(lit) > 0 && !p.templateCanContain(&tpl, lit, sc) {
 			tplNone[t] = true
 			continue
 		}
@@ -1562,7 +1562,7 @@ func (p *Page) evalLikeContains(sub []byte, dst []uint64, sc *FilterScratch) boo
 	exact := true
 
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		// Static literal hit -> ALL rows match (exact)!
 		hitStatic := false
 		for _, l := range tpl.Literals {
@@ -1575,7 +1575,7 @@ func (p *Page) evalLikeContains(sub []byte, dst []uint64, sc *FilterScratch) boo
 			tplAll[t] = true
 			continue
 		}
-		if !litContainedInSinglePart(tpl, sub) {
+		if !litContainedInSinglePart(&tpl, sub) {
 			// Could cross a literal boundary: conservative superset.
 			tplAll[t] = true
 			exact = false
@@ -1621,7 +1621,7 @@ func (p *Page) evalLikeContains(sub []byte, dst []uint64, sc *FilterScratch) boo
 		if !needBits[t] {
 			continue
 		}
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		clear(tBits)
@@ -1701,7 +1701,7 @@ func (p *Page) evalLikePrefixSuffix(pfx, sfx []byte, hasPfx, hasSfx bool, dst []
 	exact := true
 
 	for t := range int(p.numTemplates) {
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		// Prefix check vs L_0.
 		ps := uint8(1)
 		if hasPfx {
@@ -1761,18 +1761,18 @@ func (p *Page) evalLikePrefixSuffix(pfx, sfx []byte, hasPfx, hasSfx bool, dst []
 		if !needBits[t] {
 			continue
 		}
-		tpl := &p.templates[t]
+		tpl := p.templateValue(t)
 		w := BitsetWords(tpl.RowCount)
 		tBits := buf[offsets[t] : offsets[t]+w]
 		fillAllBits(tBits, tpl.RowCount)
 		if pfxState[t] == 2 {
 			rem := pfx[len(tpl.Literals[0]):]
-			ex := p.intersectPartPrefix(tpl, rem, tBits, sc)
+			ex := p.intersectPartPrefix(&tpl, rem, tBits, sc)
 			exact = exact && ex
 		}
 		if sfxState[t] == 2 && anyBitSet(tBits) {
 			rem := sfx[:len(sfx)-len(tpl.Literals[tpl.NumParts])]
-			ex := p.intersectPartSuffix(tpl, rem, tBits, sc)
+			ex := p.intersectPartSuffix(&tpl, rem, tBits, sc)
 			exact = exact && ex
 		}
 		if !anyBitSet(tBits) {
