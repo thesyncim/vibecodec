@@ -402,6 +402,125 @@ func (c *StructuralColumn) rowLen(row int) (int, bool) {
 	}
 }
 
+// AppendAdmittedRow appends row's exact original UTF-8 bytes from an
+// already-validated structural column src to dst without instantiating a full
+// StructuralColumn on the stack or re-running full-page validation.
+func AppendAdmittedRow(dst, src []byte, row int) ([]byte, error) {
+	if !hasStructuralHeader(src) {
+		return dst, ErrStructuralCorrupt
+	}
+	kind := StructuralKind(src[3])
+	rows := int(binary.LittleEndian.Uint32(src[4:8]))
+	if row < 0 || row >= rows {
+		return dst, ErrStructuralRowOutOfRange
+	}
+	body := src[structuralHdrLen:]
+	switch kind {
+	case StructuralUUID:
+		if len(body) < 1 {
+			return dst, ErrStructuralCorrupt
+		}
+		mode := body[0]
+		body = body[1:]
+		if mode > 2 {
+			return dst, ErrStructuralCorrupt
+		}
+		upper := mode == 1
+		if mode == 2 {
+			bmBytes := (rows + 7) / 8
+			if len(body) < bmBytes {
+				return dst, ErrStructuralCorrupt
+			}
+			upper = (body[row>>3]>>(uint(row)&7))&1 != 0
+			body = body[bmBytes:]
+		}
+		off := row * 16
+		if off+16 > len(body) {
+			return dst, ErrStructuralCorrupt
+		}
+		return formatUUID(dst, body[off:off+16], upper), nil
+	case StructuralIP:
+		if len(body) < 1 {
+			return dst, ErrStructuralCorrupt
+		}
+		sz := int(body[0])
+		if sz != 4 && sz != 16 {
+			return dst, ErrStructuralCorrupt
+		}
+		data := body[1:]
+		off := row * sz
+		if off+sz > len(data) {
+			return dst, ErrStructuralCorrupt
+		}
+		if sz == 4 {
+			var b [4]byte
+			copy(b[:], data[off:off+4])
+			return netip.AddrFrom4(b).AppendTo(dst), nil
+		}
+		var b [16]byte
+		copy(b[:], data[off:off+16])
+		return netip.AddrFrom16(b).AppendTo(dst), nil
+	case StructuralTimestamp:
+		if len(body) < 4 {
+			return dst, ErrStructuralCorrupt
+		}
+		sep, frac, sufLen, width := body[0], body[1], int(body[2]), body[3]
+		if (sep != 'T' && sep != ' ') || frac > 9 || width > 64 || len(body) < 4+sufLen+16 {
+			return dst, ErrStructuralCorrupt
+		}
+		suffix := body[4 : 4+sufLen]
+		rest := body[4+sufLen:]
+		base := int64(binary.LittleEndian.Uint64(rest[0:8]))
+		data := rest[16:]
+		if len(data) < packedByteLen(rows, width) {
+			return dst, ErrStructuralCorrupt
+		}
+		scale := timestampUnitScale(frac)
+		delta := unpackBitsAt(data, row, width)
+		nanos := base + int64(delta)*scale
+		return formatTimestamp(dst, nanos, sep, frac, suffix), nil
+	case StructuralTemplate:
+		out, isNull, err := templatepage.AppendAdmittedRow(dst, body, row)
+		if err != nil || isNull {
+			return dst, ErrStructuralCorrupt
+		}
+		return out, nil
+	case StructuralFSST:
+		var col StructuralColumn
+		if err := col.open(src, false); err != nil {
+			return dst, err
+		}
+		return col.DecodeRow(dst, row)
+	case StructuralRaw:
+		var col StructuralColumn
+		if err := col.parseRaw(body); err != nil {
+			return dst, err
+		}
+		col.kind = StructuralRaw
+		col.rows = rows
+		col.raw = src
+		return col.DecodeRow(dst, row)
+	case StructuralALP:
+		var view alp.ALPView
+		rest, err := alp.OpenALP(body, &view)
+		if err != nil || len(rest) != 0 || view.Rows() != rows {
+			return dst, ErrStructuralCorrupt
+		}
+		return view.DecodeALPDecimalStringInto(dst, row)
+	case StructuralVRT1:
+		var col StructuralColumn
+		col.kind = StructuralVRT1
+		col.rows = rows
+		col.raw = src
+		if err := col.parseVRT1(body, false); err != nil {
+			return dst, err
+		}
+		return col.decodeVRT1Row(dst, row)
+	default:
+		return dst, ErrStructuralCorrupt
+	}
+}
+
 // DecodeRow appends row's exact original UTF-8 bytes to dst.
 func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 	if row < 0 || row >= c.rows {

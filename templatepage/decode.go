@@ -151,7 +151,9 @@ func (p *Page) AppendRow(row int, dst []byte) ([]byte, bool, error) {
 		return dst, true, nil
 	}
 	tplID, subIdx := p.templateIDAt(row)
-	tpl := p.templateValue(tplID)
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
+	tpl := p.readTemplate(tplID, &litBuf, &partBuf)
 	for i := range tpl.NumParts {
 		dst = append(dst, tpl.Literals[i]...)
 		dst = p.appendPartValue(dst, &tpl.Parts[i], subIdx, nil)
@@ -217,7 +219,9 @@ func (p *Page) RowLen(row int) (int, bool, error) {
 		return 0, true, nil
 	}
 	tplID, subIdx := p.templateIDAt(row)
-	tpl := p.templateValue(tplID)
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
+	tpl := p.readTemplate(tplID, &litBuf, &partBuf)
 	n := 0
 	for i := range tpl.NumParts {
 		n += len(tpl.Literals[i]) + p.partValueLen(&tpl.Parts[i], subIdx)
@@ -232,6 +236,193 @@ func (p *Page) DecodeRow(row int, dst []byte) ([]byte, bool, error) {
 		return nil, false, ErrBounds
 	}
 	return p.AppendRow(row, dst[:0])
+}
+
+// AppendAdmittedRow appends row from an already-validated VTP1 page src to dst
+// without running CRC/full-page validation or allocating a Page struct.
+// Returns (out, isNull, err).
+func AppendAdmittedRow(dst, src []byte, row int) ([]byte, bool, error) {
+	if len(src) < HeaderSize || row < 0 {
+		return dst, false, ErrBounds
+	}
+	flags := src[5]
+	numTemplates := int(src[6])
+	idBW := src[7]
+	rowCount := int(binary.LittleEndian.Uint32(src[8:12]))
+	if row >= rowCount || numTemplates == 0 || numTemplates > MaxTemplates {
+		return dst, false, ErrBounds
+	}
+	pos := HeaderSize
+	hasNulls := flags&flagHasNulls != 0
+	var nullBitmap []byte
+	nonNullCount := rowCount
+	if hasNulls {
+		nbLen := (rowCount + 7) >> 3
+		if pos+nbLen > len(src) {
+			return dst, false, ErrCorrupt
+		}
+		nullBitmap = src[pos : pos+nbLen]
+		pos += nbLen
+		if (nullBitmap[row>>3]>>(uint(row)&7))&1 != 0 {
+			return dst, true, nil
+		}
+		nonNullCount = 0
+		for r := range rowCount {
+			if (nullBitmap[r>>3]>>(uint(r)&7))&1 == 0 {
+				nonNullCount++
+			}
+		}
+	}
+	var idStream []byte
+	if idBW > 0 {
+		idLen := bp128.PackedBytes(nonNullCount, idBW)
+		if pos+idLen > len(src) {
+			return dst, false, ErrCorrupt
+		}
+		idStream = src[pos : pos+idLen]
+		pos += idLen
+	}
+	nonNullIdx := row
+	if hasNulls {
+		nonNullIdx = 0
+		for r := range row {
+			if (nullBitmap[r>>3]>>(uint(r)&7))&1 == 0 {
+				nonNullIdx++
+			}
+		}
+	}
+	tplID, subIdx := 0, nonNullIdx
+	if idBW > 0 {
+		var one [1]uint32
+		bp128.UnpackSlice(idStream, one[:], nonNullIdx, 1, idBW)
+		tplID = int(one[0])
+		if tplID >= numTemplates {
+			return dst, false, ErrCorrupt
+		}
+		subIdx = 0
+		var chunk [128]uint32
+		for off := 0; off < nonNullIdx; off += len(chunk) {
+			n := min(len(chunk), nonNullIdx-off)
+			bp128.UnpackSlice(idStream, chunk[:n], off, n, idBW)
+			for i := range n {
+				if int(chunk[i]) == tplID {
+					subIdx++
+				}
+			}
+		}
+	}
+	// Walk template entries up to tplID to find its offsets.
+	var tplRows, numParts, lenOff, litDataOff, partsOff int
+	for t := 0; t <= tplID; t++ {
+		if pos+TemplateEntrySize > len(src) {
+			return dst, false, ErrCorrupt
+		}
+		tplRows = int(binary.LittleEndian.Uint32(src[pos : pos+4]))
+		numParts = int(src[pos+4])
+		numLits := int(binary.LittleEndian.Uint16(src[pos+6 : pos+8]))
+		pos += TemplateEntrySize
+		lenOff = pos
+		lenTableBytes := numLits * 2
+		if pos+lenTableBytes > len(src) {
+			return dst, false, ErrCorrupt
+		}
+		litTotal := 0
+		for l := range numLits {
+			litTotal += int(binary.LittleEndian.Uint16(src[pos+l*2 : pos+l*2+2]))
+		}
+		litDataOff = pos + lenTableBytes
+		partsOff = litDataOff + litTotal
+		pdBytes := numParts * PartDescSize
+		if partsOff+pdBytes > len(src) {
+			return dst, false, ErrCorrupt
+		}
+		pos = partsOff + pdBytes
+	}
+	if subIdx >= tplRows {
+		return dst, false, ErrCorrupt
+	}
+	litCur := litDataOff
+	for i := range numParts {
+		ll := int(binary.LittleEndian.Uint16(src[lenOff+i*2 : lenOff+i*2+2]))
+		dst = append(dst, src[litCur:litCur+ll]...)
+		litCur += ll
+
+		b := src[partsOff+i*PartDescSize : partsOff+(i+1)*PartDescSize]
+		kind := PartKind(b[0])
+		pFlags := b[1]
+		param := binary.LittleEndian.Uint16(b[2:4])
+		bw := b[4]
+		sOff := int(binary.LittleEndian.Uint32(b[8:12]))
+		sLen := int(binary.LittleEndian.Uint32(b[12:16]))
+		stream := src[sOff : sOff+sLen]
+		switch kind {
+		case PartUint:
+			base := binary.LittleEndian.Uint64(stream[:8])
+			val := base + unpackUint64At(stream[8:], subIdx, bw)
+			if param > 0 {
+				dst = appendUintFixed(dst, val, int(param))
+			} else {
+				dst = appendUintCanonical(dst, val)
+			}
+		case PartInt:
+			base := binary.LittleEndian.Uint64(stream[:8])
+			val := int64(base + unpackUint64At(stream[8:], subIdx, bw))
+			dst = appendIntCanonical(dst, val)
+		case PartDict:
+			dc := int(binary.LittleEndian.Uint16(stream[:2]))
+			lenTableEnd := 2 + dc*2
+			var dataLen uint32
+			for d := range dc {
+				dataLen += uint32(binary.LittleEndian.Uint16(stream[2+d*2 : 4+d*2]))
+			}
+			var code uint32
+			if bw > 0 {
+				var one [1]uint32
+				bp128.UnpackSlice(stream[lenTableEnd+int(dataLen):], one[:], subIdx, 1, bw)
+				code = one[0]
+			}
+			off := lenTableEnd
+			for d := range int(code) {
+				off += int(binary.LittleEndian.Uint16(stream[2+d*2 : 4+d*2]))
+			}
+			el := int(binary.LittleEndian.Uint16(stream[2+int(code)*2 : 4+int(code)*2]))
+			dst = append(dst, stream[off:off+el]...)
+		case PartHex:
+			w := int(param)
+			digits := hexDigitsLower
+			if pFlags&partFlagUpperHex != 0 {
+				digits = hexDigitsUpper
+			}
+			nibOff := uint64(subIdx) * uint64(w)
+			for range w {
+				byteIdx := nibOff >> 1
+				var nib byte
+				if nibOff&1 == 0 {
+					nib = stream[byteIdx] >> 4
+				} else {
+					nib = stream[byteIdx] & 0x0F
+				}
+				dst = append(dst, digits[nib])
+				nibOff++
+			}
+		case PartRaw:
+			if param > 0 {
+				w := int(param)
+				off := subIdx * w
+				dst = append(dst, stream[off:off+w]...)
+			} else {
+				a := binary.LittleEndian.Uint32(stream[subIdx*4 : subIdx*4+4])
+				b := binary.LittleEndian.Uint32(stream[(subIdx+1)*4 : (subIdx+1)*4+4])
+				dataBase := (tplRows + 1) * 4
+				dst = append(dst, stream[dataBase+int(a):dataBase+int(b)]...)
+			}
+		default:
+			return dst, false, ErrCorrupt
+		}
+	}
+	ll := int(binary.LittleEndian.Uint16(src[lenOff+numParts*2 : lenOff+(numParts+1)*2]))
+	dst = append(dst, src[litCur:litCur+ll]...)
+	return dst, false, nil
 }
 
 // DecodeAll decodes all rows into newly allocated slices (or reusing dst if large enough).
@@ -262,8 +453,10 @@ func (p *Page) DecodeAllInto(arena []byte, dst [][]byte) ([]byte, [][]byte, erro
 	offBuf := dictOffStack[:]
 	offUsed := 0
 	var dictOffs [MaxTemplates][MaxParts][]uint32
+	var litBuf [MaxParts + 1][]byte
+	var partBuf [MaxParts]PartDesc
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &litBuf, &partBuf)
 		for i := range tpl.NumParts {
 			pd := &tpl.Parts[i]
 			if pd.Kind == PartDict {
@@ -293,6 +486,9 @@ func (p *Page) DecodeAllInto(arena []byte, dst [][]byte) ([]byte, [][]byte, erro
 	var tplCursor [MaxTemplates]int
 	nonNullIdx := 0
 
+	cachedTplID := -1
+	var cachedTpl Template
+
 	for r := range n {
 		if p.IsNull(r) {
 			starts[r] = -1
@@ -313,7 +509,11 @@ func (p *Page) DecodeAllInto(arena []byte, dst [][]byte) ([]byte, [][]byte, erro
 		subIdx := tplCursor[tplID]
 		tplCursor[tplID]++
 
-		tpl := p.templateValue(tplID)
+		if tplID != cachedTplID {
+			cachedTpl = p.readTemplate(tplID, &litBuf, &partBuf)
+			cachedTplID = tplID
+		}
+		tpl := &cachedTpl
 		s := len(arena)
 		for i := range tpl.NumParts {
 			arena = append(arena, tpl.Literals[i]...)

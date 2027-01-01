@@ -133,7 +133,7 @@ func TestCompactStreamStructuralTemplateSkipsFSSTAndDictCompete(t *testing.T) {
 	corpus := makeTemplateCorpus(256)
 	urls := corpus[0].rows
 
-	// With skipFSST=true, StructuralTemplate still encodes patterned strings.
+	// With skipFSST=true, TryEncodeTemplate is skipped (hint says non-structural won).
 	var sc Scratch
 	sc.SetSkipFSST(true)
 	enc := sc.EncodeInto(urls)
@@ -146,15 +146,111 @@ func TestCompactStreamStructuralTemplateSkipsFSSTAndDictCompete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Kind() != KindStructural {
-		t.Fatalf("got kind %d, want KindStructural", view.Kind())
+	if view.Kind() == KindStructural {
+		var col structural.StructuralColumn
+		if err := structural.DecodeStructuralColumnInto(&col, view.Data()); err != nil {
+			t.Fatal(err)
+		}
+		if col.Kind() == structural.StructuralTemplate {
+			t.Fatalf("skipFSST=true must skip StructuralTemplate, got template")
+		}
 	}
-	var col structural.StructuralColumn
-	if err := structural.DecodeStructuralColumnInto(&col, view.Data()); err != nil {
+	// Verify exact round-trip and warm 0 allocs with skipFSST=true.
+	var got []byte
+	for i, want := range urls {
+		var ok bool
+		got, ok = view.AppendValue(got[:0], i)
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("skipFSST row %d: got %q ok=%v want %q", i, got, ok, want)
+		}
+	}
+	if n := testing.AllocsPerRun(20, func() {
+		_, _ = sc.tryEncodeStructuralString(urls, 1<<16, false)
+		sc.ClearBorrowed()
+	}); n != 0 {
+		t.Fatalf("skipFSST tryEncodeStructuralString warm allocs=%v, want 0", n)
+	}
+
+	// StructuralTimestamp skips TryEncodeTemplate and keeps typed timestamp encoding.
+	ts := makeQuotedTimestamps(256)
+	sc.SetSkipFSST(false)
+	tsEnc := sc.EncodeInto(ts)
+	tsRaw, err := tsEnc.AppendBinary(nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if col.Kind() != structural.StructuralTemplate {
-		t.Fatalf("got structural kind %s, want template", col.Kind())
+	sc.ClearBorrowed()
+	tsView, err := Open(tsRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tsView.Kind() != KindStructural {
+		t.Fatalf("timestamp kind=%d, want KindStructural", tsView.Kind())
+	}
+	var tsCol structural.StructuralColumn
+	if err := structural.DecodeStructuralColumnInto(&tsCol, tsView.Data()); err != nil {
+		t.Fatal(err)
+	}
+	if tsCol.Kind() != structural.StructuralTimestamp {
+		t.Fatalf("timestamp structural kind=%s, want timestamp", tsCol.Kind())
+	}
+	for i, want := range ts {
+		var ok bool
+		got, ok = tsView.AppendValue(got[:0], i)
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("timestamp row %d: got %q ok=%v want %q", i, got, ok, want)
+		}
+	}
+	if n := testing.AllocsPerRun(20, func() {
+		e, ok := sc.tryEncodeStructuralString(ts, 1<<16, false)
+		if !ok || e.Kind() != KindStructural {
+			t.Fatalf("timestamp tryEncodeStructuralString failed: ok=%v", ok)
+		}
+		sc.ClearBorrowed()
+	}); n != 0 {
+		t.Fatalf("timestamp tryEncodeStructuralString warm allocs=%v, want 0", n)
+	}
+
+	// UUIDv7 and private IPv4 still allow StructuralTemplate to beat binary size.
+	uuidV7 := make([][]byte, 512)
+	ip4Priv := make([][]byte, 512)
+	for i := range 512 {
+		uuidV7[i] = fmt.Appendf(nil, `"018f%04x-%04x-7%03x-8%03x-%012x"`, 0x1234+(i>>8), (i&0xff)<<4, i%0x1000, i%0x1000, uint64(i)*0x9e3779b97f4a&0xffffffffffff)
+		ip4Priv[i] = fmt.Appendf(nil, `"10.0.%d.%d"`, i/256, i%256)
+	}
+	for _, tc := range []struct {
+		name string
+		rows [][]byte
+	}{
+		{"uuid_v7", uuidV7},
+		{"ip4_priv", ip4Priv},
+	} {
+		e, ok := sc.tryEncodeStructuralString(tc.rows, 1<<16, false)
+		if !ok {
+			t.Fatalf("%s: expected structural winner", tc.name)
+		}
+		b, err := e.AppendBinary(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.ClearBorrowed()
+		v, err := Open(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var col structural.StructuralColumn
+		if err := structural.DecodeStructuralColumnInto(&col, v.Data()); err != nil {
+			t.Fatal(err)
+		}
+		if col.Kind() != structural.StructuralTemplate {
+			t.Fatalf("%s: got %s, want template (strictly smaller than binary)", tc.name, col.Kind())
+		}
+		for i, want := range tc.rows {
+			got, ok = v.AppendValue(got[:0], i)
+			if !ok || !bytes.Equal(got, want) {
+				t.Fatalf("%s row %d mismatch: got %q ok=%v want %q", tc.name, i, got, ok, want)
+			}
+		}
 	}
 
 	// Compete against TableDict DictFSST: whichever is strictly smaller wins.
@@ -432,5 +528,121 @@ func TestCompactStreamStructuralTemplateSpellingEqual(t *testing.T) {
 				t.Fatalf("SpellingEqual warm allocs=%v, want 0", allocs)
 			}
 		})
+	}
+}
+
+func makeQuotedTimestamps(n int) [][]byte {
+	rows := make([][]byte, n)
+	for i := range n {
+		rows[i] = fmt.Appendf(nil, `"2026-03-14T%02d:%02d:%02dZ"`, (i/3600)%24, (i/60)%60, i%60)
+	}
+	return rows
+}
+
+func BenchmarkTryEncodeStructuralString_SkipFSST_URLs(b *testing.B) {
+	urls := makeTemplateCorpus(512)[0].rows
+	var sc Scratch
+	sc.SetSkipFSST(true)
+	_, _ = sc.tryEncodeStructuralString(urls, 1<<16, false)
+	sc.ClearBorrowed()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, _ = sc.tryEncodeStructuralString(urls, 1<<16, false)
+		sc.ClearBorrowed()
+	}
+}
+
+func BenchmarkTryEncodeStructuralString_SkipFSST_FreeText(b *testing.B) {
+	freetext := makeTemplateCorpus(512)[7].rows
+	var sc Scratch
+	sc.SetSkipFSST(true)
+	_, _ = sc.tryEncodeStructuralString(freetext, 1<<16, false)
+	sc.ClearBorrowed()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, _ = sc.tryEncodeStructuralString(freetext, 1<<16, false)
+		sc.ClearBorrowed()
+	}
+}
+
+func BenchmarkTryEncodeStructuralString_Timestamp(b *testing.B) {
+	ts := makeQuotedTimestamps(512)
+	var sc Scratch
+	_, _ = sc.tryEncodeStructuralString(ts, 1<<16, false)
+	sc.ClearBorrowed()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, _ = sc.tryEncodeStructuralString(ts, 1<<16, false)
+		sc.ClearBorrowed()
+	}
+}
+
+func BenchmarkAppendValue_Sequential_UUID_200k(b *testing.B) {
+	const rowsN = 2000
+	rows := make([][]byte, rowsN)
+	for i := range rowsN {
+		rows[i] = fmt.Appendf(nil, `"%08x-%04x-4%03x-8%03x-%012x"`, uint32(i)*2654435761, (i*17)&0xffff, (i*31)&0xfff, (i*13)&0xfff, uint64(i)*0x9e3779b97f4a&0xffffffffffff)
+	}
+	var sc Scratch
+	enc := sc.EncodeInto(rows)
+	raw, err := enc.AppendBinary(nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sc.ClearBorrowed()
+	view, err := Open(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var dst []byte
+	dst, _ = view.AppendValue(dst[:0], 0)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		for pass := range 100 {
+			_ = pass
+			for r := range rowsN {
+				var ok bool
+				dst, ok = view.AppendValue(dst[:0], r)
+				if !ok {
+					b.Fatal("AppendValue failed")
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkAppendValue_Sequential_Template_200k(b *testing.B) {
+	const rowsN = 2000
+	rows := makeTemplateCorpus(rowsN)[0].rows
+	var sc Scratch
+	enc := sc.EncodeInto(rows)
+	raw, err := enc.AppendBinary(nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sc.ClearBorrowed()
+	view, err := Open(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var dst []byte
+	dst, _ = view.AppendValue(dst[:0], 0)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		for pass := range 100 {
+			_ = pass
+			for r := range rowsN {
+				var ok bool
+				dst, ok = view.AppendValue(dst[:0], r)
+				if !ok {
+					b.Fatal("AppendValue failed")
+				}
+			}
+		}
 	}
 }

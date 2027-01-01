@@ -131,17 +131,16 @@ func OpenInto(dst *Page, src []byte) error {
 		idCounts[0] = nonNullCount
 	}
 
-	// Parse template directory and literal tables + part descriptors.
-	litCursor := 0
-	partCursor := 0
+	// Parse template directory offsets and validate bounds without caching
+	// 40+ KiB of literal/part arrays inside Page.
 	totalTplRows := uint64(0)
-	var templates [MaxTemplates]Template
 	var tplMeta [MaxTemplates]templateMeta
 
 	for t := range int(numTemplates) {
 		if pos+TemplateEntrySize > len(src) {
 			return ErrCorrupt
 		}
+		dirOff := uint32(pos)
 		tplRowsU32 := binary.LittleEndian.Uint32(src[pos : pos+4])
 		numParts := int(src[pos+4])
 		reserved := src[pos+5]
@@ -167,35 +166,56 @@ func OpenInto(dst *Page, src []byte) error {
 		if pos+lenTableBytes > len(src) {
 			return ErrCorrupt
 		}
-		lits := dst.litBuf[litCursor : litCursor+numLits]
-		litCursor += numLits
 		var litTotal uint64
 		for l := range numLits {
-			ll := uint64(binary.LittleEndian.Uint16(src[pos+l*2 : pos+l*2+2]))
-			litTotal += ll
+			litTotal += uint64(binary.LittleEndian.Uint16(src[pos+l*2 : pos+l*2+2]))
 		}
 		litDataStart := pos + lenTableBytes
 		if uint64(len(src)-litDataStart) < litTotal {
 			return ErrCorrupt
 		}
-		cur := litDataStart
-		for l := range numLits {
-			ll := int(binary.LittleEndian.Uint16(src[pos+l*2 : pos+l*2+2]))
-			lits[l] = src[cur : cur+ll]
-			cur += ll
-		}
-		pos = cur
+		pos = litDataStart + int(litTotal)
 
 		// Part descriptors.
 		pdBytes := numParts * PartDescSize
 		if pos+pdBytes > len(src) {
 			return ErrCorrupt
 		}
-		parts := dst.partBuf[partCursor : partCursor+numParts]
-		partCursor += numParts
+		partsOff := uint32(pos)
+		pos += pdBytes
+
+		tplMeta[t] = templateMeta{
+			rowCount:   int32(tplRowsU32),
+			numParts:   uint8(numParts),
+			dirOff:     dirOff,
+			litDataOff: uint32(litDataStart),
+			partsOff:   partsOff,
+		}
+	}
+	if totalTplRows != uint64(nonNullCount) {
+		return ErrCorrupt
+	}
+
+	// Validate stream region contiguity, zero slack, canonical split rules,
+	// and per-part payloads.
+	streamsStart := uint64(pos)
+	curOff := streamsStart
+	var lits [MaxParts + 1][]byte
+	for t := range int(numTemplates) {
+		m := &tplMeta[t]
+		numParts := int(m.numParts)
+		numLits := numParts + 1
+		lenOff := int(m.dirOff) + TemplateEntrySize
+		cur := int(m.litDataOff)
+		for l := range numLits {
+			ll := int(binary.LittleEndian.Uint16(src[lenOff+l*2 : lenOff+l*2+2]))
+			lits[l] = src[cur : cur+ll]
+			cur += ll
+		}
+		pdPos := int(m.partsOff)
 		for i := range numParts {
-			b := src[pos : pos+PartDescSize]
-			pos += PartDescSize
+			b := src[pdPos : pdPos+PartDescSize]
+			pdPos += PartDescSize
 			kind := PartKind(b[0])
 			pFlags := b[1]
 			param := binary.LittleEndian.Uint16(b[2:4])
@@ -221,7 +241,21 @@ func OpenInto(dst *Page, src []byte) error {
 			if sLen > sCap {
 				return ErrCorrupt
 			}
-			parts[i] = PartDesc{
+			if uint64(sOff) != curOff {
+				return ErrCorrupt
+			}
+			if uint64(sCap) > uint64(len(src))-curOff {
+				return ErrCorrupt
+			}
+			activeEnd := curOff + uint64(sLen)
+			capEnd := curOff + uint64(sCap)
+			// Verify slack bytes are strictly zero.
+			for j := activeEnd; j < capEnd; j++ {
+				if src[j] != 0 {
+					return ErrCorrupt
+				}
+			}
+			pd := PartDesc{
 				Kind:      kind,
 				Flags:     pFlags,
 				Param:     param,
@@ -230,54 +264,13 @@ func OpenInto(dst *Page, src []byte) error {
 				StreamLen: sLen,
 				StreamCap: sCap,
 			}
-		}
-
-		tplMeta[t] = templateMeta{
-			rowCount: int(tplRowsU32),
-			numParts: numParts,
-			litOff:   litCursor - numLits,
-			partOff:  partCursor - numParts,
-		}
-		templates[t] = Template{
-			RowCount: int(tplRowsU32),
-			NumParts: numParts,
-			Literals: lits,
-			Parts:    parts,
-		}
-	}
-	if totalTplRows != uint64(nonNullCount) {
-		return ErrCorrupt
-	}
-
-	// Validate stream region contiguity, zero slack, canonical split rules,
-	// and per-part payloads.
-	streamsStart := uint64(pos)
-	curOff := streamsStart
-	for t := range int(numTemplates) {
-		tpl := &templates[t]
-		for i := range tpl.NumParts {
-			pd := &tpl.Parts[i]
-			if uint64(pd.StreamOff) != curOff {
-				return ErrCorrupt
-			}
-			if uint64(pd.StreamCap) > uint64(len(src))-curOff {
-				return ErrCorrupt
-			}
-			activeEnd := curOff + uint64(pd.StreamLen)
-			capEnd := curOff + uint64(pd.StreamCap)
-			// Verify slack bytes are strictly zero.
-			for j := activeEnd; j < capEnd; j++ {
-				if src[j] != 0 {
-					return ErrCorrupt
-				}
-			}
 			stream := src[curOff:activeEnd]
 			var nextLit []byte
-			isLast := i == tpl.NumParts-1
+			isLast := i == numParts-1
 			if !isLast {
-				nextLit = tpl.Literals[i+1]
+				nextLit = lits[i+1]
 			}
-			if err := validatePart(pd, tpl.RowCount, stream, nextLit, isLast); err != nil {
+			if err := validatePart(&pd, int(m.rowCount), stream, nextLit, isLast); err != nil {
 				return err
 			}
 			curOff = capEnd

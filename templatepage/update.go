@@ -74,6 +74,8 @@ type updatedPart struct {
 //   - UpdateScratch is not safe for concurrent use by multiple goroutines.
 type UpdateScratch struct {
 	page        Page
+	litBuf      [MaxParts + 1][]byte
+	partBuf     [MaxParts]PartDesc
 	sorted      []RowUpdate
 	splitBuf    [MaxParts][]byte
 	curVal      []byte
@@ -173,7 +175,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 		copy(out, src)
 		totalParts := 0
 		for t := range int(p.numTemplates) {
-			totalParts += p.tplMeta[t].numParts
+			totalParts += int(p.tplMeta[t].numParts)
 		}
 		return UpdateResult{
 			Page:          out,
@@ -206,59 +208,20 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 		}
 	}
 
-	// Map each updated row to (tplID, subIdx) in one linear pass and verify
-	// NULL status & template compatibility (canonical single-way split).
-	needFallbackReencode := false
-	var tplCursor [MaxTemplates]int
-	var idChunk [128]uint32
-	chunkOff, chunkLen, chunkPos := 0, 0, 0
-	uIdx := 0
-	lastDictTpl, lastDictPart := -1, -1
-
-	for r := 0; r < p.rowCount && uIdx < len(sorted); r++ {
-		isNull := p.IsNull(r)
-		var tid, sub int
-		if !isNull {
-			if p.idBitWidth > 0 {
-				if chunkPos >= chunkLen {
-					chunkLen = min(len(idChunk), p.nonNullCount-chunkOff)
-					bp128.UnpackSlice(p.idStream, idChunk[:chunkLen], chunkOff, chunkLen, p.idBitWidth)
-					chunkOff += chunkLen
-					chunkPos = 0
-				}
-				tid = int(idChunk[chunkPos])
-				chunkPos++
-			}
-			sub = tplCursor[tid]
-			tplCursor[tid]++
+	// Helper to queue edits only for parts whose value actually differs.
+	queueRowEdits := func(tid, sub int, val []byte, lastDictTpl, lastDictPart *int) bool {
+		tpl := p.readTemplate(tid, &sc.litBuf, &sc.partBuf)
+		if !tpl.Split(val, sc.splitBuf[:tpl.NumParts]) {
+			return false
 		}
-		if r != sorted[uIdx].Row {
-			continue
-		}
-		u := sorted[uIdx]
-		uIdx++
-
-		if u.IsNull != isNull {
-			needFallbackReencode = true
-			break
-		}
-		if u.IsNull && isNull {
-			continue
-		}
-		tpl := p.templateValue(tid)
-		if !tpl.Split(u.Value, sc.splitBuf[:tpl.NumParts]) {
-			needFallbackReencode = true
-			break
-		}
-		// Queue edits only for parts whose value actually differs from current row.
 		for pi := range tpl.NumParts {
 			pd := &tpl.Parts[pi]
 			var dictOffs []uint32
 			if pd.Kind == PartDict {
-				if tid != lastDictTpl || pi != lastDictPart {
+				if tid != *lastDictTpl || pi != *lastDictPart {
 					sc.dictOffs = p.fillDictOffsets(pd, sc.dictOffs)
-					lastDictTpl = tid
-					lastDictPart = pi
+					*lastDictTpl = tid
+					*lastDictPart = pi
 				}
 				dictOffs = sc.dictOffs
 			}
@@ -279,6 +242,60 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 			}
 			sc.editBuckets[idx] = append(sc.editBuckets[idx], subEdit{subIdx: sub, val: sc.splitBuf[pi]})
 		}
+		return true
+	}
+
+	// Map each updated row to (tplID, subIdx) and verify NULL status &
+	// template compatibility (canonical single-way split).
+	needFallbackReencode := false
+	lastDictTpl, lastDictPart := -1, -1
+	if len(p.nullBitmap) == 0 && p.idBitWidth == 0 {
+		// Single-template non-null page: subIdx == u.Row in O(len(updates)).
+		for _, u := range sorted {
+			if u.IsNull || !queueRowEdits(0, u.Row, u.Value, &lastDictTpl, &lastDictPart) {
+				needFallbackReencode = true
+				break
+			}
+		}
+	} else {
+		var tplCursor [MaxTemplates]int
+		var idChunk [128]uint32
+		chunkOff, chunkLen, chunkPos := 0, 0, 0
+		uIdx := 0
+		for r := 0; r < p.rowCount && uIdx < len(sorted); r++ {
+			isNull := p.IsNull(r)
+			var tid, sub int
+			if !isNull {
+				if p.idBitWidth > 0 {
+					if chunkPos >= chunkLen {
+						chunkLen = min(len(idChunk), p.nonNullCount-chunkOff)
+						bp128.UnpackSlice(p.idStream, idChunk[:chunkLen], chunkOff, chunkLen, p.idBitWidth)
+						chunkOff += chunkLen
+						chunkPos = 0
+					}
+					tid = int(idChunk[chunkPos])
+					chunkPos++
+				}
+				sub = tplCursor[tid]
+				tplCursor[tid]++
+			}
+			if r != sorted[uIdx].Row {
+				continue
+			}
+			u := sorted[uIdx]
+			uIdx++
+			if u.IsNull != isNull {
+				needFallbackReencode = true
+				break
+			}
+			if u.IsNull && isNull {
+				continue
+			}
+			if !queueRowEdits(tid, sub, u.Value, &lastDictTpl, &lastDictPart) {
+				needFallbackReencode = true
+				break
+			}
+		}
 	}
 
 	if needFallbackReencode {
@@ -287,7 +304,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 
 	totalParts := 0
 	for t := range int(p.numTemplates) {
-		totalParts += p.tplMeta[t].numParts
+		totalParts += int(p.tplMeta[t].numParts)
 	}
 
 	// No actual value changes: return untouched copy.
@@ -306,7 +323,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 	// Attempt to update ONLY the changed part streams.
 	allInPlace := true
 	for idx, key := range sc.activeKeys {
-		tpl := p.templateValue(key.tpl)
+		tpl := p.readTemplate(key.tpl, &sc.litBuf, &sc.partBuf)
 		pd := &tpl.Parts[key.part]
 		var nextLit []byte
 		isLast := key.part == tpl.NumParts-1
@@ -334,23 +351,35 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 	reusedParts := totalParts - changedParts
 
 	// Fast path: all edits fit inside existing stream caps -> patch a copy of src
-	// in place and update CRC-32C using crc32cpatch.PatchBytes.
+	// in place. Use GF(2) crc32cpatch.PatchBytes for small dirty spans; use
+	// hardware computePageCRC once when dirty spans are large relative to len(out).
 	if allInPlace {
 		out := allocDst(dst, len(src))
 		copy(out, src)
+		totalPatched := 0
+		for _, key := range sc.activeKeys {
+			pd := p.readPartDesc(p.tplMeta[key.tpl].partsOff+uint32(key.part*PartDescSize), int(p.tplMeta[key.tpl].rowCount))
+			totalPatched += int(pd.StreamCap)
+		}
+		usePatch := totalPatched*32 < len(out)
 		crc := binary.LittleEndian.Uint32(out[20:24])
 		for idx, key := range sc.activeKeys {
 			up := &sc.rebuilt[idx]
-			pd := &p.partBuf[p.tplMeta[key.tpl].partOff+key.part]
+			pd := p.readPartDesc(p.tplMeta[key.tpl].partsOff+uint32(key.part*PartDescSize), int(p.tplMeta[key.tpl].rowCount))
 			off := int(pd.StreamOff)
-			oldSlice := src[off : off+int(pd.StreamCap)]
 			newSlice := out[off : off+int(pd.StreamCap)]
 			upData := sc.streamArena[up.streamOff : up.streamOff+up.streamLen]
 			copy(newSlice, upData)
 			// Zero any freed tail slack inside streamCap.
 			clear(newSlice[len(upData):])
-			tailZero := len(out) - (off + int(pd.StreamCap))
-			crc = crc32cpatch.PatchBytes(crc, oldSlice, newSlice, tailZero)
+			if usePatch {
+				oldSlice := src[off : off+int(pd.StreamCap)]
+				tailZero := len(out) - (off + int(pd.StreamCap))
+				crc = crc32cpatch.PatchBytes(crc, oldSlice, newSlice, tailZero)
+			}
+		}
+		if !usePatch {
+			crc = computePageCRC(out)
 		}
 		binary.LittleEndian.PutUint32(out[20:24], crc)
 		return UpdateResult{
@@ -368,7 +397,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 	prefixLen := int(p.streamsStart)
 	totalStreams := 0
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &sc.litBuf, &sc.partBuf)
 		for pi := range tpl.NumParts {
 			if idx := int(sc.partMap[t*MaxParts+pi]) - 1; idx >= 0 {
 				totalStreams += sc.rebuilt[idx].streamCap
@@ -388,7 +417,7 @@ func UpdateRowsInto(dst, src []byte, updates []RowUpdate, sc *UpdateScratch) (Up
 	descPos := HeaderSize + len(p.nullBitmap) + len(p.idStream)
 	curOff := uint32(prefixLen)
 	for t := range int(p.numTemplates) {
-		tpl := p.templateValue(t)
+		tpl := p.readTemplate(t, &sc.litBuf, &sc.partBuf)
 		descPos += TemplateEntrySize + (tpl.NumParts+1)*2
 		for _, lit := range tpl.Literals {
 			descPos += len(lit)
@@ -630,26 +659,27 @@ func applyPartEdits(
 			sc.enc.dictHash.insert(hashBytesFNV(e), uint32(d))
 		}
 		allExist := true
-		for _, e := range edits {
+		editCodes := sc.enc.ensureDictCodes(len(edits))
+		for i, e := range edits {
 			if !isLast && containsBoundaryCollision(e.val, nextLit) {
 				return updatedPart{}, false
 			}
-			if _, ok := sc.enc.dictHash.lookup(e.val, hashBytesFNV(e.val), entries); !ok {
+			code, ok := sc.enc.dictHash.lookup(e.val, hashBytesFNV(e.val), entries)
+			if !ok {
 				allExist = false
+			} else {
+				editCodes[i] = code
 			}
 		}
 		if allExist {
-			// Patch packed codes directly in place.
+			// Patch packed codes directly in place in O(len(edits)).
 			data := sc.enc.ensureCand(len(stream))
 			copy(data, stream)
-			codes := sc.enc.ensureDictCodes(rows)
 			if pd.BitWidth > 0 {
-				bp128.UnpackSlice(data[pd.dictCodeOff:], codes, 0, rows, pd.BitWidth)
-				for _, e := range edits {
-					code, _ := sc.enc.dictHash.lookup(e.val, hashBytesFNV(e.val), entries)
-					codes[e.subIdx] = code
+				dstCodes := data[pd.dictCodeOff:]
+				for i, e := range edits {
+					setUint64At(dstCodes, e.subIdx, pd.BitWidth, uint64(editCodes[i]))
 				}
-				bp128.Pack(data[pd.dictCodeOff:], codes, pd.BitWidth)
 			}
 			return sc.storeStream(PartDict, pd.Flags, 0, pd.BitWidth, data, true), true
 		}

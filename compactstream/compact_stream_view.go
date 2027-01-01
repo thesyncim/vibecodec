@@ -781,16 +781,16 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 			}
 			return out, true
 		}
-		var col structural.StructuralColumn
-		if err := structural.DecodeStructuralColumnAdmittedInto(&col, v.data); err != nil {
+		if len(v.data) < structural.HeaderLen {
 			return dst[:start], false
 		}
-		quoted := col.Kind() != structural.StructuralALP && col.Kind() != structural.StructuralVRT1
+		kind := structural.StructuralKind(v.data[3])
+		quoted := kind != structural.StructuralALP && kind != structural.StructuralVRT1
 		if quoted {
 			dst = append(dst, '"')
 		}
 		var err error
-		if dst, err = col.DecodeRow(dst, row); err != nil {
+		if dst, err = structural.AppendAdmittedRow(dst, v.data, row); err != nil {
 			return dst[:start], false
 		}
 		if quoted {
