@@ -731,6 +731,78 @@ func TestEncTemplateLikeContainsFuzzParity(t *testing.T) {
 	}
 }
 
+func TestFilterEncodedBytesRangeStrictNonDigitBoundary(t *testing.T) {
+	// Reproduces pow10I64[19] panic in computeTplBucketBound when w==18, i==0
+	// and target starts with a non-digit byte (e.g. "/" < '0', "f" > '9') or is empty.
+	const rows = 512
+	var wb WideBatch
+	wb.ResetSchema(ColSpec{Name: "url", Type: TypeBytes})
+	vals := make([][]byte, rows)
+	for i := range rows {
+		s := fmt.Sprintf("https://big.io/id/%d/ok", i*13)
+		if i == rows-1 {
+			s = "https://big.io/id/9223372036854775807/ok" // 19-digit bucket w==18
+		}
+		vals[i] = []byte(s)
+		wb.Cols[0].AppendBytes(vals[i])
+	}
+	wb.Rows = rows
+	_, vs := encodeTestWideStripe(t, &wb)
+	if vs.ColEncoding(0) != EncTemplate {
+		t.Fatalf("expected EncTemplate, got %s", vs.ColEncoding(0))
+	}
+
+	bounds := []string{
+		"https://big.io/id/",
+		"https://big.io/id//",
+		"https://big.io/id/foo",
+		"https://big.io/id/0",
+		"https://big.io/id/1/",
+		"https://big.io/id/1z",
+		"https://big.io/id/9",
+		"https://big.io/id/922337203685477580a",
+		"https://big.io/id/9999999999999999999",
+		"https://big.io/id/130/ok",
+		"https://big.io/id/130/oz",
+	}
+	var sc CompressedOpScratch
+	var got []uint32
+	for _, b := range bounds {
+		bb := []byte(b)
+		for _, strict := range []bool{false, true} {
+			for _, isLo := range []bool{true, false} {
+				var lo, hi []byte
+				hasLo, hasHi, strictLo, strictHi := false, false, false, false
+				if isLo {
+					lo, hasLo, strictLo = bb, true, strict
+				} else {
+					hi, hasHi, strictHi = bb, true, strict
+				}
+				var ok bool
+				var err error
+				got, ok, err = FilterEncodedBytesRangeStrict(&vs, 0, lo, hi, hasLo, hasHi, strictLo, strictHi, got[:0], &sc)
+				if err != nil || !ok {
+					t.Fatalf("bound=%q isLo=%v strict=%v: ok=%v err=%v", b, isLo, strict, ok, err)
+				}
+				var want []uint32
+				for r, v := range vals {
+					if inBytesRangeStrict(v, lo, hi, hasLo, hasHi, strictLo, strictHi) {
+						want = append(want, uint32(r))
+					}
+				}
+				if len(got) != len(want) {
+					t.Fatalf("bound=%q isLo=%v strict=%v: got %d want %d", b, isLo, strict, len(got), len(want))
+				}
+				for i := range got {
+					if got[i] != want[i] {
+						t.Fatalf("bound=%q isLo=%v strict=%v idx=%d: got %d want %d", b, isLo, strict, i, got[i], want[i])
+					}
+				}
+			}
+		}
+	}
+}
+
 func FuzzV0200Codecs(f *testing.F) {
 	keys := make([][]byte, 8)
 	for i := range keys {
