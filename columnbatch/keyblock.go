@@ -103,13 +103,14 @@ func EncodeKeyBlockInto(dst []byte, keys [][]byte) ([]byte, error) {
 // Compact monotonic keyBlock format ("\xffMK1"):
 //   - width 8: magic(4) + width(1)=8 + baseBE(8) + rowsLE(4) = 17 bytes
 //   - width 9: magic(4) + width(1)=9 + tag(1) + baseBE(8) + rowsLE(4) = 18 bytes
+//
 // The magic uint32 little-endian (0x314B4DFF) cannot collide with any valid
 // front-coded restart table length (max 16384 for MaxWideStripeRows).
 const (
-	monotonicKeyBlockMagic     = "\xffMK1"
-	monotonicKeyBlockLen8      = 17
-	monotonicKeyBlockLen9      = 18
-	monotonicKeyBlockMinRows   = 4 // strictly smaller than front-coded for rows >= 4
+	monotonicKeyBlockMagic   = "\xffMK1"
+	monotonicKeyBlockLen8    = 17
+	monotonicKeyBlockLen9    = 18
+	monotonicKeyBlockMinRows = 4 // strictly smaller than front-coded for rows >= 4
 )
 
 func isMonotonicKeyBlockMagic(data []byte) bool {
