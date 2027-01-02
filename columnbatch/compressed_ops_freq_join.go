@@ -40,8 +40,11 @@ func (vs *VerifiedStripe) OpenDictLikeView(colIdx int, dst *DictLikeView, sc *Co
 	if dst != nil {
 		*dst = DictLikeView{}
 	}
-	if dst == nil || colIdx < 0 || colIdx >= vs.cols {
+	if dst == nil {
 		return false, ErrBoundsExceeded
+	}
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -100,8 +103,11 @@ func (vs *VerifiedStripe) AccumulateDictCodeFreq(
 		dst.DictLikeView = DictLikeView{}
 		dst.Touched = dst.Touched[:0]
 	}
-	if dst == nil || colIdx < 0 || colIdx >= vs.cols {
+	if dst == nil {
 		return false, ErrBoundsExceeded
+	}
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -316,8 +322,8 @@ func (vs *VerifiedStripe) SumTranslatedDictFreq(
 	codeFreq []uint64,
 	sc *CompressedOpScratch,
 ) (total uint64, overflow, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return 0, false, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return 0, false, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -538,8 +544,8 @@ func (vs *VerifiedStripe) ExtractFactJoinWeightsInto(
 ) (rows []uint32, weights []uint64, dictEntriesChecked uint64, ok bool, err error) {
 	dstRows = dstRows[:0]
 	dstWeights = dstWeights[:0]
-	if joinCol < 0 || joinCol >= vs.cols {
-		return dstRows, dstWeights, 0, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(joinCol); err != nil {
+		return dstRows, dstWeights, 0, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -701,8 +707,8 @@ func (vs *VerifiedStripe) GatherDictLikeCodesInto(
 	dstNulls []uint8,
 	sc *CompressedOpScratch,
 ) (view DictLikeView, codes []uint32, nulls []uint8, hasNull, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return view, dstCodes[:0], dstNulls[:0], false, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return view, dstCodes[:0], dstNulls[:0], false, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -822,8 +828,8 @@ func (vs *VerifiedStripe) GatherEncodedInt64Into(
 	dstNulls []uint8,
 	sc *CompressedOpScratch,
 ) (vals []int64, nulls []uint8, hasNull bool, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dstVals[:0], dstNulls[:0], false, 0, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dstVals[:0], dstNulls[:0], false, 0, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -1036,8 +1042,8 @@ func (vs *VerifiedStripe) GatherEncodedFloat64Into(
 	dstNulls []uint8,
 	sc *CompressedOpScratch,
 ) (vals []float64, nulls []uint8, hasNull bool, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dstVals[:0], dstNulls[:0], false, 0, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dstVals[:0], dstNulls[:0], false, 0, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -1136,8 +1142,8 @@ func (vs *VerifiedStripe) ExtractFactSemiAntiRowsInto(
 	sc *CompressedOpScratch,
 ) (rows []uint32, dictEntriesChecked uint64, ok bool, err error) {
 	dstRows = dstRows[:0]
-	if joinCol < 0 || joinCol >= vs.cols {
-		return dstRows, 0, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(joinCol); err != nil {
+		return dstRows, 0, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -1361,8 +1367,8 @@ func (vs *VerifiedStripe) CollectTouchedDictCodes(
 	sc *CompressedOpScratch,
 ) (touched []uint32, ok bool, err error) {
 	dstTouched = dstTouched[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dstTouched, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dstTouched, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -1679,8 +1685,18 @@ func (vs *VerifiedStripe) FusedWeightedJoinGroupAggInt64(
 	err error,
 ) {
 	touched = dstTouched[:0]
-	if joinCol < 0 || joinCol >= vs.cols || groupCol >= vs.cols || valCol >= vs.cols {
-		return dstSlots[:0], touched, gView, false, 0, 0, false, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(joinCol); err != nil {
+		return dstSlots[:0], touched, gView, false, 0, 0, false, false, err
+	}
+	if groupCol >= 0 {
+		if err := vs.checkColVerified(groupCol); err != nil {
+			return dstSlots[:0], touched, gView, false, 0, 0, false, false, err
+		}
+	}
+	if valCol >= 0 {
+		if err := vs.checkColVerified(valCol); err != nil {
+			return dstSlots[:0], touched, gView, false, 0, 0, false, false, err
+		}
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}

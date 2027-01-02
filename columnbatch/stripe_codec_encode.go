@@ -41,6 +41,7 @@ type StripeEncoder struct {
 	dhRemap      []uint32
 	dhScratch    []byte
 	rleScratch   []byte
+	uuidScratch  []byte
 	fsst         *fsstEncoderScratch
 	tpl          *tplEncoderScratch
 }
@@ -62,6 +63,7 @@ func (e *StripeEncoder) ResetScratch() {
 	e.alpScratch = pool.ReuseBytes(e.alpScratch, limit)
 	e.dhScratch = pool.ReuseBytes(e.dhScratch, limit)
 	e.rleScratch = pool.ReuseBytes(e.rleScratch, limit)
+	e.uuidScratch = pool.ReuseBytes(e.uuidScratch, limit)
 	e.dictEntries = pool.ReuseCap(e.dictEntries, limit/24)
 	e.dictU64 = pool.ReuseCap(e.dictU64, limit/8)
 	e.dictIndices = pool.ReuseCap(e.dictIndices, limit/4)
@@ -378,9 +380,19 @@ func (e *StripeEncoder) encodeBytesColumnWithTemplate(dst []byte, col *Column, r
 		}
 	}
 
-	// 3. Try EncTemplate (only at top level; never recursively inside slots/residual).
+	// 3. Try EncUUID when the first non-null row has canonical UUID shape.
+	var uuidPayload []byte
+	if firstSet && looksLikeUUIDShape(firstSlice) {
+		if enc, ok := e.tryEncodeUUID(col, rows, bestSize); ok {
+			uuidPayload = enc
+			bestSize = len(enc)
+			bestEnc = EncUUID
+		}
+	}
+
+	// 4. Try EncTemplate (only at top level; never recursively inside slots/residual).
 	var tplPayload []byte
-	if allowTemplate && bestSize > 128 {
+	if allowTemplate && bestSize > 128 && bestEnc != EncUUID {
 		enc, ok, err := e.tryEncodeTemplate(col, rows, bestSize)
 		if err != nil {
 			return nil, 0, err
@@ -392,7 +404,7 @@ func (e *StripeEncoder) encodeBytesColumnWithTemplate(dst []byte, col *Column, r
 		}
 	}
 
-	// 4. Try EncFSST (pure-Go symbol table compression).
+	// 5. Try EncFSST (pure-Go symbol table compression).
 	var fsstPayload []byte
 	if bestSize > 64 {
 		if enc, ok := e.tryEncodeFSST(col, rows, bestSize); ok {
@@ -460,6 +472,9 @@ func (e *StripeEncoder) encodeBytesColumnWithTemplate(dst []byte, col *Column, r
 	}
 
 	switch bestEnc {
+	case EncUUID:
+		dst = append(dst, uuidPayload...)
+		return dst, EncUUID, nil
 	case EncTemplate:
 		dst = append(dst, tplPayload...)
 		return dst, EncTemplate, nil

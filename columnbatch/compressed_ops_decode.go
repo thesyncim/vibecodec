@@ -636,6 +636,11 @@ func (col *Column) decodeSelectedBytes(enc Encoding, rows int, sel []uint32, has
 			}
 			col.Refs[i] = PackRef(start, cellLen)
 		}
+	case EncUUID:
+		if err := col.decodeSelectedUUID(rows, sel, hasNulls, nullData, data); err != nil {
+			return err
+		}
+		return nil
 	default:
 		return ErrInvalidEncoding
 	}
@@ -661,6 +666,9 @@ func (vs *VerifiedStripe) DecodeSelectedRowsInto(
 	if err := validateSelection(sel, vs.rows, MaxBatchRows); err != nil {
 		return err
 	}
+	if err := vs.checkColsVerified(projCols); err != nil {
+		return err
+	}
 	outCols, err := projectionSize(projCols, vs.cols)
 	if err != nil {
 		return err
@@ -680,6 +688,9 @@ func (vs *VerifiedStripe) DecodeWideChunkWithScratchInto(
 ) error {
 	if dst == nil || vs == nil || len(vs.src) == 0 {
 		return ErrInvalidBatch
+	}
+	if err := vs.checkColsVerified(cols); err != nil {
+		return err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}

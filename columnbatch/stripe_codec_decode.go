@@ -911,6 +911,9 @@ func (batch *Batch) decodeBytesColumn(col *Column, enc Encoding, rows int, data 
 	case EncTemplate:
 		return batch.decodeTemplateColumn(col, rows, data)
 
+	case EncUUID:
+		return col.decodeUUIDColumn(rows, data)
+
 	default:
 		return ErrInvalidEncoding
 	}

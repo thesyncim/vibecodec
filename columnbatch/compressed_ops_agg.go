@@ -121,8 +121,8 @@ func (vs *VerifiedStripe) AggEncodedInt64(
 	wantSum bool,
 	sc *CompressedOpScratch,
 ) (res EncodedInt64AggResult, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return res, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return res, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -1005,13 +1005,13 @@ func (vs *VerifiedStripe) GroupByEncodedDict(
 	dst []DictGroupAgg,
 	sc *CompressedOpScratch,
 ) (out []DictGroupAgg, groupView DictLikeView, nullGroup DictGroupAgg, hasNullGroup, overflow, ok bool, err error) {
-	if groupCol < 0 || groupCol >= vs.cols {
-		return dst[:0], groupView, nullGroup, false, false, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(groupCol); err != nil {
+		return dst[:0], groupView, nullGroup, false, false, false, err
 	}
 	var aci *stripeColInfo
 	if aggOp != DictAggCount || aggCol >= 0 {
-		if aggCol < 0 || aggCol >= vs.cols {
-			return dst[:0], groupView, nullGroup, false, false, false, ErrBoundsExceeded
+		if err := vs.checkColVerified(aggCol); err != nil {
+			return dst[:0], groupView, nullGroup, false, false, false, err
 		}
 		value := vs.column(aggCol)
 		aci = &value
@@ -1506,8 +1506,8 @@ func (vs *VerifiedStripe) AggEncodedFloat64(
 	wantSum bool,
 	sc *CompressedOpScratch,
 ) (res EncodedFloat64AggResult, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return res, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return res, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}

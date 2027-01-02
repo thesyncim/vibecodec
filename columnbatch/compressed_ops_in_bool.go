@@ -16,8 +16,8 @@ func (vs *VerifiedStripe) FilterBoolEq(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	_ = sc
 	ci := vs.column(colIdx)
@@ -121,8 +121,8 @@ func (vs *VerifiedStripe) FilterDictInBytes(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -244,8 +244,8 @@ func (vs *VerifiedStripe) FilterInt64In(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -423,8 +423,8 @@ func (vs *VerifiedStripe) FilterIsNull(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	_ = sc
 	ci := vs.column(colIdx)
@@ -466,8 +466,8 @@ func (vs *VerifiedStripe) FilterIsNotNull(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	_ = sc
 	ci := vs.column(colIdx)
@@ -490,8 +490,8 @@ func (vs *VerifiedStripe) FilterDictNotInBytes(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -607,8 +607,8 @@ func (vs *VerifiedStripe) FilterInt64NotIn(
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}

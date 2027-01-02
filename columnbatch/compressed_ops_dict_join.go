@@ -291,8 +291,11 @@ func (vs *VerifiedStripe) JoinEncodedDict(
 	if vs == nil || probe == nil {
 		return dst, false, ErrInvalidBatch
 	}
-	if buildCol < 0 || buildCol >= vs.cols || probeCol < 0 || probeCol >= probe.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(buildCol); err != nil {
+		return dst, false, err
+	}
+	if err := probe.checkColVerified(probeCol); err != nil {
+		return dst, false, err
 	}
 	build, other := vs.column(buildCol), probe.column(probeCol)
 	if sc == nil {
@@ -564,8 +567,11 @@ func (vs *VerifiedStripe) ProbeEncodedDictSelected(
 	if vs == nil || probe == nil || codeMap == nil || len(codeMap.ProbeToBuild) == 0 {
 		return dst, false, nil
 	}
-	if buildCol < 0 || buildCol >= vs.cols || probeCol < 0 || probeCol >= probe.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(buildCol); err != nil {
+		return dst, false, err
+	}
+	if err := probe.checkColVerified(probeCol); err != nil {
+		return dst, false, err
 	}
 	build, other := vs.column(buildCol), probe.column(probeCol)
 	if sc == nil {
