@@ -880,8 +880,74 @@ func (s WideSkipView) vttView(col int) (smartskip.VSK1TokenTrigramView, bool, bo
 	return v, false, true
 }
 
+// extractLikePrefix returns the unescaped literal prefix before the first
+// unescaped '%' or '_' wildcard. Zero-alloc when pattern contains no '\' or
+// fits in buf.
+func extractLikePrefix(buf, pattern []byte) []byte {
+	hasEsc := false
+	end := len(pattern)
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '%' || c == '_' {
+			end = i
+			break
+		}
+		if c == '\\' && i+1 < len(pattern) {
+			hasEsc = true
+			i++
+		}
+	}
+	if !hasEsc {
+		return pattern[:end]
+	}
+	out := buf[:0]
+	for i := 0; i < end && len(out) < cap(buf); i++ {
+		c := pattern[i]
+		if c == '\\' && i+1 < len(pattern) {
+			i++
+			c = pattern[i]
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // CanSkipLike reports whether SQL LIKE/ILIKE pattern is provably unmatched by col.
 func (s WideSkipView) CanSkipLike(col int, pattern []byte, caseInsensitive bool) bool {
+	if !caseInsensitive {
+		var pfxBuf [256]byte
+		pfx := extractLikePrefix(pfxBuf[:], pattern)
+		if len(pfx) > 0 {
+			minB, _, _, allNull, ok := s.BytesMinMax(col)
+			if ok {
+				if allNull {
+					return true
+				}
+				cut := len(pfx) - 1
+				for cut >= 0 && pfx[cut] == 0xFF {
+					cut--
+				}
+				if cut >= 0 {
+					var hiBuf [256]byte
+					if cut+1 <= len(hiBuf) {
+						copy(hiBuf[:cut+1], pfx[:cut+1])
+						hiBuf[cut]++
+						if bytes.Compare(hiBuf[:cut+1], minB) <= 0 {
+							return true
+						}
+					} else {
+						c := bytes.Compare(pfx[:cut], minB[:min(len(minB), cut)])
+						if c < 0 || (c == 0 && len(minB) > cut && minB[cut] >= pfx[cut]+1) {
+							return true
+						}
+					}
+				}
+				if s.CanSkipBytesRange(col, pfx, pfx, true, false) {
+					return true
+				}
+			}
+		}
+	}
 	v, allNull, ok := s.vttView(col)
 	if !ok {
 		return false

@@ -403,14 +403,53 @@ func (ci *stripeColInfo) matchUUIDEq(needle []byte, dst []uint32) ([]uint32, boo
 			return dst, true, nil
 		}
 	}
+	var target [uuidRawLen]byte
+	binary.BigEndian.PutUint64(target[0:8], tHi)
+	binary.BigEndian.PutUint64(target[8:16], tLo)
+	w0 := binary.NativeEndian.Uint64(target[0:8])
+	w1 := binary.NativeEndian.Uint64(target[8:16])
 	raw := v.raw
 	checkCase := !anyCase && v.flag == uuidFlagMixedCase
 	if !ci.hasNulls {
-		for k := 0; k < nonNull; k++ {
-			off := k * uuidRawLen
-			if binary.BigEndian.Uint64(raw[off:off+8]) == tHi &&
-				binary.BigEndian.Uint64(raw[off+8:off+16]) == tLo {
-				if !checkCase || v.isUpperAt(k) == hasUpper {
+		k := 0
+		if !checkCase {
+			for ; k+1 < nonNull; k += 2 {
+				p := raw[k*uuidRawLen : (k+2)*uuidRawLen]
+				if binary.NativeEndian.Uint64(p[0:8]) == w0 &&
+					binary.NativeEndian.Uint64(p[8:16]) == w1 {
+					dst = append(dst, uint32(k))
+				}
+				if binary.NativeEndian.Uint64(p[16:24]) == w0 &&
+					binary.NativeEndian.Uint64(p[24:32]) == w1 {
+					dst = append(dst, uint32(k+1))
+				}
+			}
+			if k < nonNull {
+				p := raw[k*uuidRawLen : (k+1)*uuidRawLen]
+				if binary.NativeEndian.Uint64(p[0:8]) == w0 &&
+					binary.NativeEndian.Uint64(p[8:16]) == w1 {
+					dst = append(dst, uint32(k))
+				}
+			}
+		} else {
+			for ; k+1 < nonNull; k += 2 {
+				p := raw[k*uuidRawLen : (k+2)*uuidRawLen]
+				if binary.NativeEndian.Uint64(p[0:8]) == w0 &&
+					binary.NativeEndian.Uint64(p[8:16]) == w1 &&
+					v.isUpperAt(k) == hasUpper {
+					dst = append(dst, uint32(k))
+				}
+				if binary.NativeEndian.Uint64(p[16:24]) == w0 &&
+					binary.NativeEndian.Uint64(p[24:32]) == w1 &&
+					v.isUpperAt(k+1) == hasUpper {
+					dst = append(dst, uint32(k+1))
+				}
+			}
+			if k < nonNull {
+				p := raw[k*uuidRawLen : (k+1)*uuidRawLen]
+				if binary.NativeEndian.Uint64(p[0:8]) == w0 &&
+					binary.NativeEndian.Uint64(p[8:16]) == w1 &&
+					v.isUpperAt(k) == hasUpper {
 					dst = append(dst, uint32(k))
 				}
 			}
@@ -427,9 +466,9 @@ func (ci *stripeColInfo) matchUUIDEq(needle []byte, dst []uint32) ([]uint32, boo
 		for valid != 0 {
 			bit := bits.TrailingZeros64(valid)
 			valid &= valid - 1
-			off := k * uuidRawLen
-			if binary.BigEndian.Uint64(raw[off:off+8]) == tHi &&
-				binary.BigEndian.Uint64(raw[off+8:off+16]) == tLo {
+			p := raw[k*uuidRawLen : (k+1)*uuidRawLen]
+			if binary.NativeEndian.Uint64(p[0:8]) == w0 &&
+				binary.NativeEndian.Uint64(p[8:16]) == w1 {
 				if !checkCase || v.isUpperAt(k) == hasUpper {
 					dst = append(dst, uint32(pos+bit))
 				}
