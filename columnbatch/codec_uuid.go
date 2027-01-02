@@ -25,7 +25,28 @@ const (
 
 	uuidHexLower = "0123456789abcdef"
 	uuidHexUpper = "0123456789ABCDEF"
+
+	uuidLUTLower = uint8(0x10)
+	uuidLUTUpper = uint8(0x20)
+	uuidLUTBad   = uint8(0x80)
 )
+
+var uuidHexLUT = func() [256]uint8 {
+	var t [256]uint8
+	for i := range t {
+		t[i] = uuidLUTBad
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = uint8(c - '0')
+	}
+	for c := 'a'; c <= 'f'; c++ {
+		t[c] = uuidLUTLower | uint8(c-'a'+10)
+	}
+	for c := 'A'; c <= 'F'; c++ {
+		t[c] = uuidLUTUpper | uint8(c-'A'+10)
+	}
+	return t
+}()
 
 func looksLikeUUIDShape(b []byte) bool {
 	return len(b) == uuidTextLen && b[8] == '-' && b[13] == '-' && b[18] == '-' && b[23] == '-'
@@ -35,40 +56,64 @@ func looksLikeUUIDShape(b []byte) bool {
 // (hi, lo) uint64s plus whether lowercase / uppercase hex letters were seen.
 // Returns ok=false if b is invalid or contains mixed case within the row.
 func parseUUIDCanonical(b []byte) (hi, lo uint64, hasLower, hasUpper, ok bool) {
-	if !looksLikeUUIDShape(b) {
+	if len(b) != uuidTextLen || b[8] != '-' || b[13] != '-' || b[18] != '-' || b[23] != '-' {
 		return 0, 0, false, false, false
 	}
-	var nibbles [32]byte
-	ni := 0
-	for i := 0; i < uuidTextLen; i++ {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			continue
-		}
-		c := b[i]
-		switch {
-		case c >= '0' && c <= '9':
-			nibbles[ni] = c - '0'
-		case c >= 'a' && c <= 'f':
-			nibbles[ni] = c - 'a' + 10
-			hasLower = true
-		case c >= 'A' && c <= 'F':
-			nibbles[ni] = c - 'A' + 10
-			hasUpper = true
-		default:
-			return 0, 0, false, false, false
-		}
-		ni++
-	}
-	if hasLower && hasUpper {
+	_ = b[35]
+	d0 := uuidHexLUT[b[0]]
+	d1 := uuidHexLUT[b[1]]
+	d2 := uuidHexLUT[b[2]]
+	d3 := uuidHexLUT[b[3]]
+	d4 := uuidHexLUT[b[4]]
+	d5 := uuidHexLUT[b[5]]
+	d6 := uuidHexLUT[b[6]]
+	d7 := uuidHexLUT[b[7]]
+	flags := d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7
+	hi = uint64(d0&0xF)<<60 | uint64(d1&0xF)<<56 | uint64(d2&0xF)<<52 | uint64(d3&0xF)<<48 |
+		uint64(d4&0xF)<<44 | uint64(d5&0xF)<<40 | uint64(d6&0xF)<<36 | uint64(d7&0xF)<<32
+
+	d8 := uuidHexLUT[b[9]]
+	d9 := uuidHexLUT[b[10]]
+	d10 := uuidHexLUT[b[11]]
+	d11 := uuidHexLUT[b[12]]
+	flags |= d8 | d9 | d10 | d11
+	hi |= uint64(d8&0xF)<<28 | uint64(d9&0xF)<<24 | uint64(d10&0xF)<<20 | uint64(d11&0xF)<<16
+
+	d12 := uuidHexLUT[b[14]]
+	d13 := uuidHexLUT[b[15]]
+	d14 := uuidHexLUT[b[16]]
+	d15 := uuidHexLUT[b[17]]
+	flags |= d12 | d13 | d14 | d15
+	hi |= uint64(d12&0xF)<<12 | uint64(d13&0xF)<<8 | uint64(d14&0xF)<<4 | uint64(d15&0xF)
+
+	d16 := uuidHexLUT[b[19]]
+	d17 := uuidHexLUT[b[20]]
+	d18 := uuidHexLUT[b[21]]
+	d19 := uuidHexLUT[b[22]]
+	flags |= d16 | d17 | d18 | d19
+	lo = uint64(d16&0xF)<<60 | uint64(d17&0xF)<<56 | uint64(d18&0xF)<<52 | uint64(d19&0xF)<<48
+
+	d20 := uuidHexLUT[b[24]]
+	d21 := uuidHexLUT[b[25]]
+	d22 := uuidHexLUT[b[26]]
+	d23 := uuidHexLUT[b[27]]
+	d24 := uuidHexLUT[b[28]]
+	d25 := uuidHexLUT[b[29]]
+	d26 := uuidHexLUT[b[30]]
+	d27 := uuidHexLUT[b[31]]
+	d28 := uuidHexLUT[b[32]]
+	d29 := uuidHexLUT[b[33]]
+	d30 := uuidHexLUT[b[34]]
+	d31 := uuidHexLUT[b[35]]
+	flags |= d20 | d21 | d22 | d23 | d24 | d25 | d26 | d27 | d28 | d29 | d30 | d31
+	lo |= uint64(d20&0xF)<<44 | uint64(d21&0xF)<<40 | uint64(d22&0xF)<<36 | uint64(d23&0xF)<<32 |
+		uint64(d24&0xF)<<28 | uint64(d25&0xF)<<24 | uint64(d26&0xF)<<20 | uint64(d27&0xF)<<16 |
+		uint64(d28&0xF)<<12 | uint64(d29&0xF)<<8 | uint64(d30&0xF)<<4 | uint64(d31&0xF)
+
+	if flags&uuidLUTBad != 0 || flags&(uuidLUTLower|uuidLUTUpper) == (uuidLUTLower|uuidLUTUpper) {
 		return 0, 0, false, false, false
 	}
-	for i := 0; i < 16; i++ {
-		hi = (hi << 4) | uint64(nibbles[i])
-	}
-	for i := 16; i < 32; i++ {
-		lo = (lo << 4) | uint64(nibbles[i])
-	}
-	return hi, lo, hasLower, hasUpper, true
+	return hi, lo, flags&uuidLUTLower != 0, flags&uuidLUTUpper != 0, true
 }
 
 func formatUUIDCanonical(dst []byte, hi, lo uint64, isUpper bool) {
@@ -76,24 +121,58 @@ func formatUUIDCanonical(dst []byte, hi, lo uint64, isUpper bool) {
 	if isUpper {
 		tbl = uuidHexUpper
 	}
-	var nibs [32]byte
-	for i := 15; i >= 0; i-- {
-		nibs[i] = byte(hi & 0xF)
-		hi >>= 4
+	_ = dst[35]
+	dst[0] = tbl[(hi>>60)&0xF]
+	dst[1] = tbl[(hi>>56)&0xF]
+	dst[2] = tbl[(hi>>52)&0xF]
+	dst[3] = tbl[(hi>>48)&0xF]
+	dst[4] = tbl[(hi>>44)&0xF]
+	dst[5] = tbl[(hi>>40)&0xF]
+	dst[6] = tbl[(hi>>36)&0xF]
+	dst[7] = tbl[(hi>>32)&0xF]
+	dst[8] = '-'
+	dst[9] = tbl[(hi>>28)&0xF]
+	dst[10] = tbl[(hi>>24)&0xF]
+	dst[11] = tbl[(hi>>20)&0xF]
+	dst[12] = tbl[(hi>>16)&0xF]
+	dst[13] = '-'
+	dst[14] = tbl[(hi>>12)&0xF]
+	dst[15] = tbl[(hi>>8)&0xF]
+	dst[16] = tbl[(hi>>4)&0xF]
+	dst[17] = tbl[hi&0xF]
+	dst[18] = '-'
+	dst[19] = tbl[(lo>>60)&0xF]
+	dst[20] = tbl[(lo>>56)&0xF]
+	dst[21] = tbl[(lo>>52)&0xF]
+	dst[22] = tbl[(lo>>48)&0xF]
+	dst[23] = '-'
+	dst[24] = tbl[(lo>>44)&0xF]
+	dst[25] = tbl[(lo>>40)&0xF]
+	dst[26] = tbl[(lo>>36)&0xF]
+	dst[27] = tbl[(lo>>32)&0xF]
+	dst[28] = tbl[(lo>>28)&0xF]
+	dst[29] = tbl[(lo>>24)&0xF]
+	dst[30] = tbl[(lo>>20)&0xF]
+	dst[31] = tbl[(lo>>16)&0xF]
+	dst[32] = tbl[(lo>>12)&0xF]
+	dst[33] = tbl[(lo>>8)&0xF]
+	dst[34] = tbl[(lo>>4)&0xF]
+	dst[35] = tbl[lo&0xF]
+}
+
+// FormatUUIDInto appends the canonical 36-byte RFC-4122 ASCII representation of
+// (hi, lo) in lower or upper case onto dst with zero allocations when dst has cap.
+func FormatUUIDInto(dst []byte, hi, lo uint64, upper bool) []byte {
+	start := len(dst)
+	if cap(dst)-start >= uuidTextLen {
+		dst = dst[:start+uuidTextLen]
+	} else {
+		var buf [uuidTextLen]byte
+		formatUUIDCanonical(buf[:], hi, lo, upper)
+		return append(dst, buf[:]...)
 	}
-	for i := 31; i >= 16; i-- {
-		nibs[i] = byte(lo & 0xF)
-		lo >>= 4
-	}
-	di := 0
-	for ni := 0; ni < 32; ni++ {
-		if di == 8 || di == 13 || di == 18 || di == 23 {
-			dst[di] = '-'
-			di++
-		}
-		dst[di] = tbl[nibs[ni]]
-		di++
-	}
+	formatUUIDCanonical(dst[start:start+uuidTextLen], hi, lo, upper)
+	return dst
 }
 
 func formatUUIDFromRaw(dst, raw []byte, isUpper bool) {
@@ -108,53 +187,29 @@ func (e *StripeEncoder) tryEncodeUUID(col *Column, rows int, sizeLimit int) ([]b
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
 
-	nonNull := 0
-	anyLower := false
-	anyUpper := false
-	for i := 0; i < rows; i++ {
-		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-			continue
-		}
-		ref := refs[i]
-		off := int(ref >> refOffBits)
-		l := int(ref & refLenMask)
-		_, _, hl, hu, ok := parseUUIDCanonical(arena[off : off+l])
-		if !ok {
-			return nil, false
-		}
-		if hl {
-			anyLower = true
-		}
-		if hu {
-			anyUpper = true
-		}
-		nonNull++
-	}
+	nonNull := countNonNullFromNulls(nulls, hasNulls, rows)
 	if nonNull == 0 {
 		return nil, false
 	}
-	flag := uuidFlagAllLower
-	maskLen := 0
-	if anyLower && anyUpper {
-		flag = uuidFlagMixedCase
-		maskLen = (nonNull + 7) >> 3
-	} else if anyUpper {
-		flag = uuidFlagAllUpper
-	}
-	need := 1 + maskLen + nonNull*uuidRawLen
-	if need >= sizeLimit {
+	minNeed := 1 + nonNull*uuidRawLen
+	if minNeed >= sizeLimit {
 		return nil, false
 	}
-	if cap(e.uuidScratch) < need {
-		e.uuidScratch = make([]byte, need)
+	maxMaskLen := (nonNull + 7) >> 3
+	scratchNeed := minNeed + maxMaskLen
+	if cap(e.uuidScratch) < scratchNeed {
+		e.uuidScratch = make([]byte, scratchNeed)
 	} else {
-		e.uuidScratch = e.uuidScratch[:need]
+		e.uuidScratch = e.uuidScratch[:scratchNeed]
 	}
 	out := e.uuidScratch
-	out[0] = flag
-	mask := out[1 : 1+maskLen]
+	mask := out[1 : 1+maxMaskLen]
 	clear(mask)
-	rawOff := 1 + maskLen
+	rawStart := 1 + maxMaskLen
+	rawOff := rawStart
+
+	anyLower := false
+	anyUpper := false
 	k := 0
 	for i := 0; i < rows; i++ {
 		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
@@ -163,8 +218,15 @@ func (e *StripeEncoder) tryEncodeUUID(col *Column, rows int, sizeLimit int) ([]b
 		ref := refs[i]
 		off := int(ref >> refOffBits)
 		l := int(ref & refLenMask)
-		hi, lo, _, hu, _ := parseUUIDCanonical(arena[off : off+l])
-		if flag == uuidFlagMixedCase && hu {
+		hi, lo, hl, hu, ok := parseUUIDCanonical(arena[off : off+l])
+		if !ok {
+			return nil, false
+		}
+		if hl {
+			anyLower = true
+		}
+		if hu {
+			anyUpper = true
 			mask[k>>3] |= 1 << uint(k&7)
 		}
 		binary.BigEndian.PutUint64(out[rawOff:rawOff+8], hi)
@@ -172,7 +234,131 @@ func (e *StripeEncoder) tryEncodeUUID(col *Column, rows int, sizeLimit int) ([]b
 		rawOff += uuidRawLen
 		k++
 	}
-	return out, true
+	if anyLower && anyUpper {
+		if scratchNeed >= sizeLimit {
+			return nil, false
+		}
+		out[0] = uuidFlagMixedCase
+		return out[:scratchNeed], true
+	}
+	if anyUpper {
+		out[0] = uuidFlagAllUpper
+	} else {
+		out[0] = uuidFlagAllLower
+	}
+	copy(out[1:], out[rawStart:rawOff])
+	return out[:minNeed], true
+}
+
+// UUIDCaseFlag identifies the ASCII hex letter-case encoding of an EncUUID column.
+type UUIDCaseFlag uint8
+
+const (
+	UUIDCaseAllLower  UUIDCaseFlag = UUIDCaseFlag(uuidFlagAllLower)
+	UUIDCaseAllUpper  UUIDCaseFlag = UUIDCaseFlag(uuidFlagAllUpper)
+	UUIDCaseMixedCase UUIDCaseFlag = UUIDCaseFlag(uuidFlagMixedCase)
+)
+
+// UUIDView exposes zero-copy access to a validated EncUUID column inside a
+// VerifiedStripe. Raw holds NonNull*16 big-endian UUID bytes (hi:8, lo:8).
+// All byte slices borrow the immutable stripe backing buffer.
+type UUIDView struct {
+	Rows     int
+	NonNull  int
+	Flag     UUIDCaseFlag
+	HasNulls bool
+	AllNull  bool
+	NullData []byte // raw LE uint64 null words when HasNulls && !AllNull
+	Mask     []byte // ceil(NonNull/8) bytes when Flag == UUIDCaseMixedCase (bit k = uppercase)
+	Raw      []byte // NonNull * 16 raw big-endian UUID bytes
+}
+
+// Clear drops all borrowed slices from v.
+func (v *UUIDView) Clear() { *v = UUIDView{} }
+
+// IsNull reports whether physical row is null.
+func (v *UUIDView) IsNull(row int) bool {
+	if v.AllNull {
+		return true
+	}
+	if !v.HasNulls {
+		return false
+	}
+	word := binary.LittleEndian.Uint64(v.NullData[(row>>6)*8 : (row>>6)*8+8])
+	return (word>>(uint(row)&63))&1 != 0
+}
+
+// IsUpperAt reports whether non-null entry nonNullIdx uses uppercase hex letters.
+func (v *UUIDView) IsUpperAt(nonNullIdx int) bool {
+	switch v.Flag {
+	case UUIDCaseAllUpper:
+		return true
+	case UUIDCaseMixedCase:
+		return (v.Mask[nonNullIdx>>3]>>uint(nonNullIdx&7))&1 != 0
+	default:
+		return false
+	}
+}
+
+// UUIDAt returns the big-endian (hi, lo) uint64 pair for non-null entry nonNullIdx.
+func (v *UUIDView) UUIDAt(nonNullIdx int) (hi, lo uint64) {
+	off := nonNullIdx * uuidRawLen
+	return binary.BigEndian.Uint64(v.Raw[off : off+8]), binary.BigEndian.Uint64(v.Raw[off+8 : off+16])
+}
+
+// FormatUUIDAtInto appends the canonical 36-byte RFC-4122 ASCII UUID for
+// non-null entry nonNullIdx onto dst, preserving exact lower/upper/mixed case.
+// Zero allocations when dst has >= 36 bytes of spare capacity.
+func (v *UUIDView) FormatUUIDAtInto(dst []byte, nonNullIdx int) ([]byte, error) {
+	if v == nil || nonNullIdx < 0 || nonNullIdx >= v.NonNull {
+		return dst, ErrBoundsExceeded
+	}
+	hi, lo := v.UUIDAt(nonNullIdx)
+	return FormatUUIDInto(dst, hi, lo, v.IsUpperAt(nonNullIdx)), nil
+}
+
+// OpenUUIDView binds a validated EncUUID column from an already-verified stripe
+// into dst with zero allocations and without re-running CRC32C.
+// Returns (false, nil) when colIdx is not a TypeBytes EncUUID column.
+// Fails closed with ErrColUnverified / ErrBoundsExceeded / ErrInvalidBatch if
+// colIdx has not been CRC-verified on vs, or ErrCorruptStream on malformed payload.
+func (vs *VerifiedStripe) OpenUUIDView(colIdx int, dst *UUIDView) (bool, error) {
+	if dst == nil {
+		return false, ErrInvalidBatch
+	}
+	*dst = UUIDView{}
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return false, err
+	}
+	ci := vs.column(colIdx)
+	if ci.colType != TypeBytes || ci.enc != EncUUID {
+		return false, nil
+	}
+	if ci.rows == 0 || ci.allNull {
+		*dst = UUIDView{
+			Rows:     ci.rows,
+			HasNulls: ci.hasNulls,
+			AllNull:  ci.allNull,
+			NullData: ci.nullData,
+		}
+		return true, nil
+	}
+	nonNull := int(ci.nonNullInRange(0, ci.rows))
+	pv, err := parseUUIDMeta(ci.data, nonNull)
+	if err != nil {
+		return false, err
+	}
+	*dst = UUIDView{
+		Rows:     ci.rows,
+		NonNull:  pv.nonNull,
+		Flag:     UUIDCaseFlag(pv.flag),
+		HasNulls: ci.hasNulls,
+		AllNull:  false,
+		NullData: ci.nullData,
+		Mask:     pv.mask[:len(pv.mask):len(pv.mask)],
+		Raw:      pv.raw[:len(pv.raw):len(pv.raw)],
+	}
+	return true, nil
 }
 
 type uuidPayloadView struct {

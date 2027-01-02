@@ -2,6 +2,7 @@ package columnbatch
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"strconv"
 )
@@ -965,4 +966,349 @@ func (ci *stripeColInfo) filterTemplateRangeStrict(
 		}
 	}
 	return dst, true, nil
+}
+
+// ---------- Direct EncTemplate views ----------
+
+// TemplateSlotDesc describes a single typed slot within a parsed EncTemplate definition.
+type TemplateSlotDesc struct {
+	Type ColType // TypeInt64 or TypeBytes
+	Enc  Encoding
+}
+
+// TemplateDefView exposes one parsed template definition inside an EncTemplate column.
+// Parts has NumSlots+1 literal fragments borrowed from the immutable VerifiedStripe.
+type TemplateDefView struct {
+	Rows     int
+	NumSlots int
+	Parts    [][]byte
+	Slots    []TemplateSlotDesc
+}
+
+// TemplateView exposes zero-copy parsed EncTemplate definitions, unpacked
+// per-row template IDs, and fast-path decoded int64 slot arrays so callers can
+// execute GROUP BY, COUNT(DISTINCT), ORDER BY, and JOIN directly on
+// (templateID, slot0_int64) without strconv.AppendInt or string rebuilds.
+//
+// Byte slices borrow the immutable VerifiedStripe; IDs, Defs, Parts, Slots, and
+// Slot0I64 borrow internal buffers owned by this TemplateView so repeated warm
+// opens achieve 0 allocs/op.
+type TemplateView struct {
+	Rows          int
+	NonNull       int
+	NumTemplates  int
+	ResidualRows  int
+	HasNulls      bool
+	AllNull       bool
+	NullData      []byte
+	IsSingleInt64 bool
+	IDs           []uint32
+	Defs          []TemplateDefView
+	Slot0I64      [tplMaxTemplates][]int64
+
+	idsBuf   []uint32
+	i64Buf   []int64
+	partsBuf [tplMaxTemplates][tplMaxSlots + 1][]byte
+	slotsBuf [tplMaxTemplates][tplMaxSlots]TemplateSlotDesc
+	defsBuf  [tplMaxTemplates]TemplateDefView
+	raw      tplView
+}
+
+// Clear drops all borrowed references and resets v.
+func (v *TemplateView) Clear() { *v = TemplateView{} }
+
+func (v *TemplateView) resetReuse() {
+	idsBuf := v.idsBuf
+	i64Buf := v.i64Buf
+	*v = TemplateView{
+		idsBuf: idsBuf[:0],
+		i64Buf: i64Buf[:0],
+	}
+}
+
+// IsNull reports whether physical row is null.
+func (v *TemplateView) IsNull(row int) bool {
+	if v.AllNull {
+		return true
+	}
+	if !v.HasNulls {
+		return false
+	}
+	word := binary.LittleEndian.Uint64(v.NullData[(row>>6)*8 : (row>>6)*8+8])
+	return (word>>(uint(row)&63))&1 != 0
+}
+
+// HasSingleInt64Slot reports whether template tplIdx has exactly one slot of TypeInt64.
+func (v *TemplateView) HasSingleInt64Slot(tplIdx int) bool {
+	if v == nil || tplIdx < 0 || tplIdx >= v.NumTemplates {
+		return false
+	}
+	d := &v.Defs[tplIdx]
+	return d.NumSlots == 1 && d.Slots[0].Type == TypeInt64
+}
+
+// FormatTemplateRowInto appends the materialized bytes for single-int64-slot
+// template tplIdx with slot value slotInt64 onto dst without heap allocations
+// when dst has sufficient spare capacity.
+func (v *TemplateView) FormatTemplateRowInto(dst []byte, tplIdx int, slotInt64 int64) ([]byte, error) {
+	if !v.HasSingleInt64Slot(tplIdx) {
+		return dst, ErrBoundsExceeded
+	}
+	var numBuf [24]byte
+	num := strconv.AppendInt(numBuf[:0], slotInt64, 10)
+	p0 := v.Defs[tplIdx].Parts[0]
+	p1 := v.Defs[tplIdx].Parts[1]
+	need := len(p0) + len(num) + len(p1)
+	if len(dst) > stripeMaxArenaSize || need > stripeMaxArenaSize-len(dst) {
+		return dst, ErrBoundsExceeded
+	}
+	dst = append(dst, p0...)
+	dst = append(dst, num...)
+	dst = append(dst, p1...)
+	return dst, nil
+}
+
+// DecodeSlotInt64Into decodes a TypeInt64 slot of template tplIdx into dst
+// (reusing capacity for 0 allocs warm) and fails closed on corrupt/negative values.
+func (v *TemplateView) DecodeSlotInt64Into(tplIdx, slotIdx int, dst []int64, sc *CompressedOpScratch) ([]int64, error) {
+	if v == nil || tplIdx < 0 || tplIdx >= v.NumTemplates {
+		return dst[:0], ErrBoundsExceeded
+	}
+	td := &v.raw.tpls[tplIdx]
+	if slotIdx < 0 || slotIdx >= td.numSlots {
+		return dst[:0], ErrBoundsExceeded
+	}
+	slot := td.slots[slotIdx]
+	if slot.colType != TypeInt64 {
+		return dst[:0], ErrInvalidColumn
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	vals, err := sc.decodeTplInt64Slot(slot, td.rows)
+	if err != nil {
+		return dst[:0], err
+	}
+	for _, x := range vals {
+		if x < 0 {
+			return dst[:0], ErrCorruptStream
+		}
+	}
+	out := growScratch(dst, td.rows)
+	copy(out, vals)
+	return out, nil
+}
+
+// DecodeSlotBytesInto decodes a TypeBytes slot of template tplIdx into dst.
+func (v *TemplateView) DecodeSlotBytesInto(tplIdx, slotIdx int, dst *Column, sc *CompressedOpScratch) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	if v == nil || tplIdx < 0 || tplIdx >= v.NumTemplates {
+		return ErrBoundsExceeded
+	}
+	td := &v.raw.tpls[tplIdx]
+	if slotIdx < 0 || slotIdx >= td.numSlots {
+		return ErrBoundsExceeded
+	}
+	slot := td.slots[slotIdx]
+	if slot.colType != TypeBytes {
+		return ErrInvalidColumn
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	dst.Reset()
+	dst.Type = TypeBytes
+	dst.Rows = td.rows
+	return sc.wideBatch.decodeColumn(dst, slot.enc, colFlagAllValid, td.rows, slot.data)
+}
+
+// DecodeResidualInto decodes all residual rows of v into dst.
+func (v *TemplateView) DecodeResidualInto(dst *Column, sc *CompressedOpScratch) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	if v == nil {
+		return ErrInvalidBatch
+	}
+	dst.Reset()
+	dst.Type = TypeBytes
+	if v.ResidualRows == 0 {
+		dst.Rows = 0
+		return nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	dst.Rows = v.ResidualRows
+	return sc.wideBatch.decodeColumn(dst, v.raw.resEnc, colFlagAllValid, v.ResidualRows, v.raw.resData)
+}
+
+// DecodeResidualRowInto appends a single decoded residual row (0..ResidualRows-1)
+// onto dst using sc as transient scratch.
+func (v *TemplateView) DecodeResidualRowInto(dst []byte, resIdx int, sc *CompressedOpScratch) ([]byte, error) {
+	if v == nil || resIdx < 0 || resIdx >= v.ResidualRows {
+		return dst, ErrBoundsExceeded
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	sc.wideCol.Reset()
+	sc.wideCol.Type = TypeBytes
+	if err := sc.wideBatch.decodeColumnRow(&sc.wideCol, v.raw.resEnc, colFlagAllValid, v.ResidualRows, resIdx, v.raw.resData); err != nil {
+		return dst, err
+	}
+	return appendTemplateBytes(dst, sc.wideCol.Bytes(0))
+}
+
+// OpenTemplateView parses an already-verified EncTemplate column into dst
+// without decoding slot payloads or rebuilding row strings. Reusing dst achieves
+// 0 allocs/op warm. Returns (false, nil) when colIdx is not TypeBytes EncTemplate.
+// Fails closed with ErrColUnverified / ErrBoundsExceeded / ErrInvalidBatch if
+// colIdx is not CRC-verified on vs, or ErrCorruptStream on malformed metadata.
+func (vs *VerifiedStripe) OpenTemplateView(colIdx int, dst *TemplateView, sc *CompressedOpScratch) (bool, error) {
+	if dst == nil {
+		return false, ErrInvalidBatch
+	}
+	dst.resetReuse()
+	if err := vs.checkColVerified(colIdx); err != nil {
+		dst.Clear()
+		return false, err
+	}
+	_ = sc
+	ci := vs.column(colIdx)
+	if ci.colType != TypeBytes || ci.enc != EncTemplate {
+		return false, nil
+	}
+	if ci.rows == 0 || ci.allNull {
+		dst.Rows = ci.rows
+		dst.HasNulls = ci.hasNulls
+		dst.AllNull = ci.allNull
+		dst.NullData = ci.nullData
+		return true, nil
+	}
+	nonNull := ci.nonNullInRange(0, ci.rows)
+	if nonNull == 0 {
+		dst.Clear()
+		return false, ErrCorruptStream
+	}
+	pv, err := parseTemplateMeta(ci.data, ci.rows, nonNull)
+	if err != nil {
+		dst.Clear()
+		return false, err
+	}
+	ids := growScratch(dst.idsBuf, ci.rows)
+	unpackUint32(ids, pv.idsPacked, pv.idBW)
+	var counts [tplMaxTemplates + 1]int
+	for r := 0; r < ci.rows; r++ {
+		if ci.isNull(r) {
+			ids[r] = 0
+			continue
+		}
+		id := ids[r]
+		if id > uint32(pv.numTemplates) || (id == uint32(pv.numTemplates) && pv.residualRows == 0) {
+			dst.Clear()
+			return false, ErrCorruptStream
+		}
+		counts[id]++
+	}
+	for t := 0; t < pv.numTemplates; t++ {
+		if counts[t] != pv.tpls[t].rows {
+			dst.Clear()
+			return false, ErrCorruptStream
+		}
+	}
+	if counts[pv.numTemplates] != pv.residualRows {
+		dst.Clear()
+		return false, ErrCorruptStream
+	}
+
+	allSingle := pv.numTemplates > 0
+	for t := 0; t < pv.numTemplates; t++ {
+		td := &pv.tpls[t]
+		for p := 0; p <= td.numSlots; p++ {
+			b := td.parts[p]
+			dst.partsBuf[t][p] = b[:len(b):len(b)]
+		}
+		for s := 0; s < td.numSlots; s++ {
+			dst.slotsBuf[t][s] = TemplateSlotDesc{
+				Type: td.slots[s].colType,
+				Enc:  td.slots[s].enc,
+			}
+		}
+		dst.defsBuf[t] = TemplateDefView{
+			Rows:     td.rows,
+			NumSlots: td.numSlots,
+			Parts:    dst.partsBuf[t][: td.numSlots+1 : td.numSlots+1],
+			Slots:    dst.slotsBuf[t][:td.numSlots:td.numSlots],
+		}
+		if td.numSlots != 1 || td.slots[0].colType != TypeInt64 {
+			allSingle = false
+		}
+	}
+
+	dst.Rows = ci.rows
+	dst.NonNull = int(nonNull)
+	dst.NumTemplates = pv.numTemplates
+	dst.ResidualRows = pv.residualRows
+	dst.HasNulls = ci.hasNulls
+	dst.AllNull = false
+	dst.NullData = ci.nullData
+	dst.IsSingleInt64 = allSingle
+	dst.idsBuf = ids
+	dst.IDs = ids[:ci.rows:ci.rows]
+	dst.Defs = dst.defsBuf[:pv.numTemplates:pv.numTemplates]
+	dst.raw = pv
+	return true, nil
+}
+
+// OpenTemplateInt64View opens an already-verified EncTemplate column whose
+// templates all have exactly one TypeInt64 slot and decodes every template's
+// slot 0 int64 array into dst.Slot0I64[t] (backed by dst's reusable buffer for
+// 0 allocs/op warm). Residual rows, if any, remain accessible via
+// DecodeResidualInto / DecodeResidualRowInto.
+// Returns (false, nil) if colIdx is not EncTemplate or any template is not a
+// single-int64-slot template. Respects VerifiedStripe checkColVerified guard.
+func (vs *VerifiedStripe) OpenTemplateInt64View(colIdx int, dst *TemplateView, sc *CompressedOpScratch) (bool, error) {
+	ok, err := vs.OpenTemplateView(colIdx, dst, sc)
+	if err != nil || !ok {
+		return ok, err
+	}
+	if dst.NumTemplates == 0 {
+		return true, nil
+	}
+	if !dst.IsSingleInt64 {
+		dst.resetReuse()
+		return false, nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	total := 0
+	for t := 0; t < dst.NumTemplates; t++ {
+		total += dst.Defs[t].Rows
+	}
+	buf := growScratch(dst.i64Buf, total)
+	off := 0
+	for t := 0; t < dst.NumTemplates; t++ {
+		tRows := dst.Defs[t].Rows
+		vals, err := sc.decodeTplInt64Slot(dst.raw.tpls[t].slots[0], tRows)
+		if err != nil {
+			dst.Clear()
+			return false, err
+		}
+		for _, x := range vals {
+			if x < 0 {
+				dst.Clear()
+				return false, ErrCorruptStream
+			}
+		}
+		slotSlice := buf[off : off+tRows : off+tRows]
+		copy(slotSlice, vals)
+		dst.Slot0I64[t] = slotSlice
+		off += tRows
+	}
+	dst.i64Buf = buf
+	return true, nil
 }

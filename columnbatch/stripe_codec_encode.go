@@ -42,6 +42,7 @@ type StripeEncoder struct {
 	dhScratch    []byte
 	rleScratch   []byte
 	uuidScratch  []byte
+	spliceMap    []int
 	fsst         *fsstEncoderScratch
 	tpl          *tplEncoderScratch
 }
@@ -72,6 +73,7 @@ func (e *StripeEncoder) ResetScratch() {
 	e.alpExcBits = pool.ReuseCap(e.alpExcBits, limit/8)
 	e.dhOrder = pool.ReuseCap(e.dhOrder, limit/4)
 	e.dhRemap = pool.ReuseCap(e.dhRemap, limit/4)
+	e.spliceMap = pool.ReuseCap(e.spliceMap, MaxBatchCols)
 
 	if cap(e.dhTable) > dictBuildTableSize {
 		e.dhTable = nil
@@ -203,6 +205,10 @@ func (e *StripeEncoder) encodeBatchCols(dst []byte, cols []Column, rows, maxRows
 }
 
 func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows, start, index int) ([]byte, error) {
+	return e.encodeColumnWithName(dst, col, col.Name, rows, start, index)
+}
+
+func (e *StripeEncoder) encodeColumnWithName(dst []byte, col *Column, name string, rows, start, index int) ([]byte, error) {
 	nullCount := col.NullCount()
 	var colFlags uint8
 	if rows == 0 || nullCount == 0 {
@@ -212,7 +218,7 @@ func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows, start, index
 	}
 
 	spanStart := len(dst)
-	dst = append(dst, col.Name...)
+	dst = append(dst, name...)
 
 	// Write null bitset only if neither allValid nor allNull.
 	if colFlags == 0 {
@@ -237,7 +243,7 @@ func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows, start, index
 	if uint64(len(dst)-start) > math.MaxUint32 {
 		return nil, ErrBoundsExceeded
 	}
-	putStripeEntry(dst[start+directorySize(index):], len(dst)-start, col.Type, enc, colFlags, col.Scale, dst[spanStart:], len(col.Name))
+	putStripeEntry(dst[start+directorySize(index):], len(dst)-start, col.Type, enc, colFlags, col.Scale, dst[spanStart:], len(name))
 	return dst, nil
 }
 
