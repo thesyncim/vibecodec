@@ -40,10 +40,11 @@ const (
 	EncALP
 	EncFSST
 	EncTemplate
+	EncUUID
 )
 
 func (e Encoding) valid() bool {
-	return e >= EncRaw && e <= EncTemplate
+	return e >= EncRaw && e <= EncUUID
 }
 
 // String returns a human-readable encoding name.
@@ -71,6 +72,8 @@ func (e Encoding) String() string {
 		return "fsst"
 	case EncTemplate:
 		return "template"
+	case EncUUID:
+		return "uuid"
 	default:
 		return fmt.Sprintf("Encoding(%d)", uint8(e))
 	}
@@ -86,6 +89,7 @@ var (
 	ErrInvalidColumn   = errors.New("columnbatch: invalid column metadata")
 	ErrInvalidEncoding = errors.New("columnbatch: invalid column encoding")
 	ErrBoundsExceeded  = errors.New("columnbatch: stripe bounds exceeded")
+	ErrColUnverified   = errors.New("columnbatch: column CRC not verified")
 )
 
 type stripeColSpan struct {

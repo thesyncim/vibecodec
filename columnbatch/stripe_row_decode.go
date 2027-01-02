@@ -36,7 +36,7 @@ func validEncodingForColType(colType ColType, enc Encoding) bool {
 	case TypeBool:
 		return enc == EncRaw || enc == EncConst || enc == EncRLE
 	case TypeBytes:
-		return enc == EncRaw || enc == EncConst || enc == EncDict || enc == EncRLE || enc == EncFSST || enc == EncTemplate
+		return enc == EncRaw || enc == EncConst || enc == EncDict || enc == EncRLE || enc == EncFSST || enc == EncTemplate || enc == EncUUID
 	case TypeDynamic:
 		return enc == EncRaw
 	default:
@@ -547,6 +547,9 @@ func (batch *Batch) decodeBytesRow(col *Column, enc Encoding, colFlags uint8, fu
 
 	case EncTemplate:
 		return col.decodeTemplateRow(colFlags, fullPayload, rows, rowIdx, data)
+
+	case EncUUID:
+		return col.decodeUUIDRow(colFlags, fullPayload, rows, rowIdx, data)
 
 	default:
 		return ErrInvalidEncoding

@@ -38,8 +38,13 @@ func (vs *VerifiedStripe) FusedEncodedDictGroupAggInt64(
 	err error,
 ) {
 	touched = dstTouched[:0]
-	if groupCol < 0 || groupCol >= vs.cols || valCol >= vs.cols {
-		return dstSlots[:0], touched, gView, false, 0, 0, false, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(groupCol); err != nil {
+		return dstSlots[:0], touched, gView, false, 0, 0, false, false, err
+	}
+	if valCol >= 0 {
+		if err := vs.checkColVerified(valCol); err != nil {
+			return dstSlots[:0], touched, gView, false, 0, 0, false, false, err
+		}
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}

@@ -194,8 +194,11 @@ func (vs *VerifiedStripe) BuildEncodedDictCodeMap(
 	if dst == nil || vs == nil || probe == nil {
 		return false, ErrInvalidBatch
 	}
-	if buildCol < 0 || buildCol >= vs.cols || probeCol < 0 || probeCol >= probe.cols {
-		return false, ErrBoundsExceeded
+	if err := vs.checkColVerified(buildCol); err != nil {
+		return false, err
+	}
+	if err := probe.checkColVerified(probeCol); err != nil {
+		return false, err
 	}
 	build, other := vs.column(buildCol), probe.column(probeCol)
 	return buildEncodedDictCodeMapCols(&build, &other, dst, sc)

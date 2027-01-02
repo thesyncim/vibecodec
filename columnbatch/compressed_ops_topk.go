@@ -249,8 +249,8 @@ func (vs *VerifiedStripe) TopKEncodedInt64Into(
 	dst []uint32,
 	sc *CompressedOpScratch,
 ) (winners []uint32, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst[:0], 0, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst[:0], 0, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -717,8 +717,8 @@ func (vs *VerifiedStripe) TopKEncodedFloat64Into(
 	dst []uint32,
 	sc *CompressedOpScratch,
 ) (winners []uint32, unpacked uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst[:0], 0, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst[:0], 0, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}
@@ -1022,8 +1022,8 @@ func (vs *VerifiedStripe) TopKEncodedDictBytesInto(
 	dst []uint32,
 	sc *CompressedOpScratch,
 ) (winners []uint32, dictEvaluated uint64, ok bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst[:0], 0, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst[:0], 0, false, err
 	}
 	if sc == nil {
 		sc = &CompressedOpScratch{}

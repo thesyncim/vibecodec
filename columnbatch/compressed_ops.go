@@ -34,6 +34,8 @@ type CompressedOpScratch struct {
 	grpGen    uint32
 	// Reusable template decode scratch (no per-call heap allocations).
 	tmpBytes   []byte
+	tplMinBuf  []byte
+	tplMaxBuf  []byte
 	tplMatches []bool
 	// Reusable small-dim join lookup buffers (0 allocs warm).
 	joinDimOff []uint32
@@ -142,8 +144,11 @@ func (ci *stripeColInfo) nullWord(blockIdx, blockRows int) uint64 {
 // is the index. Copies are independent handles to the same borrowed bytes.
 // Read-only operations can run concurrently with separate scratch and output.
 type VerifiedStripe struct {
-	src        []byte
-	rows, cols int
+	src          []byte
+	rows, cols   int
+	allVerified  bool
+	verifiedMask uint64
+	verifiedBig  []uint64 // populated only when cols > 64 and !allVerified
 }
 
 // OpenVerifiedStripe checks all framing and checksums before binding dst.
@@ -158,7 +163,196 @@ func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
 		dst.Clear()
 		return err
 	}
-	*dst = VerifiedStripe{src: src[:len(src):len(src)], rows: rows, cols: cols}
+	var mask uint64
+	if cols >= 64 {
+		mask = ^uint64(0)
+	} else {
+		mask = (uint64(1) << uint(cols)) - 1
+	}
+	*dst = VerifiedStripe{
+		src:          src[:len(src):len(src)],
+		rows:         rows,
+		cols:         cols,
+		allVerified:  true,
+		verifiedMask: mask,
+	}
+	return nil
+}
+
+// OpenProjectedStripe validates the stripe header, directoryCRC, and bounds of
+// all directory entries, then verifies CRC32C ONLY on columns listed in cols.
+// A nil cols slice verifies all columns. An empty non-nil cols slice verifies
+// only the directory. Failure leaves dst empty.
+func OpenProjectedStripe(raw []byte, cols []int, dst *VerifiedStripe) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	if cols == nil {
+		return OpenVerifiedStripe(raw, dst)
+	}
+	d, err := openDirectory(raw, len(raw), true, true, false)
+	if err != nil {
+		dst.Clear()
+		return err
+	}
+	for _, c := range cols {
+		if c < 0 || c >= d.cols {
+			dst.Clear()
+			return ErrBoundsExceeded
+		}
+	}
+	oldBig := dst.verifiedBig
+	*dst = VerifiedStripe{
+		src:  raw[:len(raw):len(raw)],
+		rows: d.rows,
+		cols: d.cols,
+	}
+	if d.cols > 64 {
+		dst.verifiedBig = growScratch(oldBig, NullWords(d.cols))
+		clear(dst.verifiedBig)
+	}
+	for _, c := range cols {
+		if dst.isColVerified(c) {
+			continue
+		}
+		sp := stripeSpan(dst.src, c)
+		if err := checkSpan(dst.src, c, dst.src[sp.nameStart:sp.payloadEnd]); err != nil {
+			dst.Clear()
+			return err
+		}
+		dst.markColVerified(c)
+	}
+	return nil
+}
+
+// OpenProjectedStripeMask validates the stripe header, directoryCRC, and bounds
+// of all directory entries, then verifies CRC32C ONLY on columns selected by
+// colMask (for stripes with <= 64 columns; zero slice allocations).
+func OpenProjectedStripeMask(raw []byte, colMask uint64, dst *VerifiedStripe) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	d, err := openDirectory(raw, len(raw), true, true, false)
+	if err != nil {
+		dst.Clear()
+		return err
+	}
+	if d.cols > 64 {
+		dst.Clear()
+		return ErrBoundsExceeded
+	}
+	var valid uint64
+	if d.cols == 64 {
+		valid = ^uint64(0)
+	} else {
+		valid = (uint64(1) << uint(d.cols)) - 1
+	}
+	if colMask&^valid != 0 {
+		dst.Clear()
+		return ErrBoundsExceeded
+	}
+	*dst = VerifiedStripe{
+		src:  raw[:len(raw):len(raw)],
+		rows: d.rows,
+		cols: d.cols,
+	}
+	for m := colMask; m != 0; m &= m - 1 {
+		c := bits.TrailingZeros64(m)
+		sp := stripeSpan(dst.src, c)
+		if err := checkSpan(dst.src, c, dst.src[sp.nameStart:sp.payloadEnd]); err != nil {
+			dst.Clear()
+			return err
+		}
+		dst.verifiedMask |= uint64(1) << uint(c)
+	}
+	return nil
+}
+
+func (vs *VerifiedStripe) isColVerified(col int) bool {
+	if vs == nil || col < 0 || col >= vs.cols {
+		return false
+	}
+	if vs.allVerified {
+		return true
+	}
+	if col < 64 {
+		return (vs.verifiedMask>>uint(col))&1 != 0
+	}
+	w := col >> 6
+	return w < len(vs.verifiedBig) && (vs.verifiedBig[w]>>uint(col&63))&1 != 0
+}
+
+func (vs *VerifiedStripe) markColVerified(col int) {
+	if col < 64 {
+		vs.verifiedMask |= uint64(1) << uint(col)
+		return
+	}
+	w := col >> 6
+	if len(vs.verifiedBig) <= w {
+		next := make([]uint64, NullWords(vs.cols))
+		copy(next, vs.verifiedBig)
+		vs.verifiedBig = next
+	}
+	vs.verifiedBig[w] |= uint64(1) << uint(col&63)
+}
+
+func (vs *VerifiedStripe) checkColVerified(col int) error {
+	if vs == nil || len(vs.src) == 0 {
+		return ErrInvalidBatch
+	}
+	if col < 0 || col >= vs.cols {
+		return ErrBoundsExceeded
+	}
+	if !vs.isColVerified(col) {
+		return ErrColUnverified
+	}
+	return nil
+}
+
+func (vs *VerifiedStripe) checkColsVerified(cols []int) error {
+	if vs == nil || len(vs.src) == 0 {
+		return ErrInvalidBatch
+	}
+	if cols == nil {
+		if vs.allVerified {
+			return nil
+		}
+		for i := range vs.cols {
+			if !vs.isColVerified(i) {
+				return ErrColUnverified
+			}
+		}
+		return nil
+	}
+	for _, c := range cols {
+		if c < 0 || c >= vs.cols {
+			return ErrBoundsExceeded
+		}
+		if !vs.isColVerified(c) {
+			return ErrColUnverified
+		}
+	}
+	return nil
+}
+
+// EnsureColVerified verifies CRC32C for col if not already verified and records
+// it on vs. Callers sharing vs concurrently must verify needed columns before
+// concurrent reads.
+func (vs *VerifiedStripe) EnsureColVerified(col int) error {
+	if vs == nil || len(vs.src) == 0 {
+		return ErrInvalidBatch
+	}
+	if col < 0 || col >= vs.cols {
+		return ErrBoundsExceeded
+	}
+	if vs.isColVerified(col) {
+		return nil
+	}
+	sp := stripeSpan(vs.src, col)
+	if err := checkSpan(vs.src, col, vs.src[sp.nameStart:sp.payloadEnd]); err != nil {
+		return err
+	}
+	vs.markColVerified(col)
 	return nil
 }
 
@@ -215,7 +409,7 @@ func (vs *VerifiedStripe) SourceBytes() []byte { return vs.src }
 // ColLayout returns the physical encoding, column type, null flags, and data
 // payload slice for colIdx without re-validating CRC32C.
 func (vs *VerifiedStripe) ColLayout(colIdx int) (enc Encoding, colType ColType, hasNulls, allNull bool, data []byte, ok bool) {
-	if colIdx < 0 || colIdx >= vs.cols {
+	if !vs.isColVerified(colIdx) {
 		return 0, 0, false, false, nil, false
 	}
 	ci := vs.column(colIdx)
@@ -265,7 +459,7 @@ type RawALPView struct {
 // RawFORCol returns a zero-copy RawFORView for column colIdx when it is a
 // non-all-null TypeInt64 column encoded with EncDeltaFOR sub-mode 0 (pure FOR).
 func (vs *VerifiedStripe) RawFORCol(colIdx int) (RawFORView, bool) {
-	if colIdx < 0 || colIdx >= vs.cols {
+	if !vs.isColVerified(colIdx) {
 		return RawFORView{}, false
 	}
 	ci := vs.column(colIdx)
@@ -301,7 +495,7 @@ func (ci *stripeColInfo) rawFOR() (RawFORView, bool) {
 // RawALPCol returns a zero-copy RawALPView for column colIdx when it is a
 // non-all-null TypeFloat64 column encoded with EncALP mode 0 (FOR mantissas).
 func (vs *VerifiedStripe) RawALPCol(colIdx int) (RawALPView, bool) {
-	if colIdx < 0 || colIdx >= vs.cols {
+	if !vs.isColVerified(colIdx) {
 		return RawALPView{}, false
 	}
 	ci := vs.column(colIdx)
@@ -356,7 +550,7 @@ type RawDoDView struct {
 // RawDoDCol returns a zero-copy RawDoDView for column colIdx when it is a
 // non-all-null TypeInt64 column encoded with EncDoD.
 func (vs *VerifiedStripe) RawDoDCol(colIdx int) (RawDoDView, bool) {
-	if colIdx < 0 || colIdx >= vs.cols {
+	if !vs.isColVerified(colIdx) {
 		return RawDoDView{}, false
 	}
 	ci := vs.column(colIdx)
@@ -448,8 +642,8 @@ func (vs *VerifiedStripe) DecodeInt64RangeInto(
 	dstNulls []uint64,
 	sc *CompressedOpScratch,
 ) (vals []int64, nulls []uint64, hasNulls bool, err error) {
-	if colIdx < 0 || colIdx >= vs.cols {
-		return nil, nil, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return nil, nil, false, err
 	}
 	ci := vs.column(colIdx)
 	if ci.colType != TypeInt64 {
@@ -564,8 +758,8 @@ func (vs *VerifiedStripe) ColEncoding(colIdx int) Encoding {
 // FilterInt64Range evaluates lo <= col <= hi without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterInt64Range(colIdx int, lo, hi int64, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	ci := vs.column(colIdx)
 	return ci.filterInt64Range(lo, hi, hasLo, hasHi, dst, sc)
@@ -574,8 +768,8 @@ func (vs *VerifiedStripe) FilterInt64Range(colIdx int, lo, hi int64, hasLo, hasH
 // FilterFloat64Range evaluates lo <= col <= hi without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterFloat64Range(colIdx int, lo, hi float64, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	ci := vs.column(colIdx)
 	return ci.filterFloat64Range(lo, hi, hasLo, hasHi, dst, sc)
@@ -584,8 +778,8 @@ func (vs *VerifiedStripe) FilterFloat64Range(colIdx int, lo, hi float64, hasLo, 
 // FilterDictEq evaluates col == needle without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterDictEq(colIdx int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	ci := vs.column(colIdx)
 	return ci.filterDictEq(needle, dst, sc)
@@ -594,8 +788,8 @@ func (vs *VerifiedStripe) FilterDictEq(colIdx int, needle []byte, dst []uint32, 
 // FilterDictRange evaluates lo <= col <= hi without re-computing CRC32C.
 func (vs *VerifiedStripe) FilterDictRange(colIdx int, lo, hi []byte, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	ci := vs.column(colIdx)
 	return ci.filterDictRange(lo, hi, hasLo, hasHi, dst, sc)
@@ -604,8 +798,8 @@ func (vs *VerifiedStripe) FilterDictRange(colIdx int, lo, hi []byte, hasLo, hasH
 // MatchTextEq evaluates exact text equality without re-computing CRC32C.
 func (vs *VerifiedStripe) MatchTextEq(colIdx int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
 	}
 	ci := vs.column(colIdx)
 	return ci.matchTextEq(needle, dst, sc)
@@ -614,11 +808,11 @@ func (vs *VerifiedStripe) MatchTextEq(colIdx int, needle []byte, dst []uint32, s
 // MatchTextLikeRange evaluates SQL LIKE / ILIKE over [rowLo, rowHi) without re-computing CRC32C.
 func (vs *VerifiedStripe) MatchTextLikeRange(colIdx int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
 	dst = dst[:0]
+	if err := vs.checkColVerified(colIdx); err != nil {
+		return dst, false, err
+	}
 	if caseInsensitive && !isASCIIString(pattern) {
 		return dst, false, nil
-	}
-	if colIdx < 0 || colIdx >= vs.cols {
-		return dst, false, ErrBoundsExceeded
 	}
 	ci := vs.column(colIdx)
 	return ci.matchTextLikeRange(pattern, caseInsensitive, rowLo, rowHi, dst, sc)
