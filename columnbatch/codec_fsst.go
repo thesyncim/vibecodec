@@ -36,12 +36,23 @@ func foldsToASCII(r rune) bool {
 	return false
 }
 
+var asciiLowerLUT = func() [128]byte {
+	var t [128]byte
+	for i := range 128 {
+		t[i] = byte(i)
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = byte(c + ('a' - 'A'))
+	}
+	return t
+}()
+
 // addRowToTrigramBloom sets all ASCII case-folded trigram bits from row into bloom
 // and returns true if row contains any non-ASCII rune that folds to ASCII under
 // Unicode SimpleFold (e.g. U+017F 'ſ', U+212A 'K').
 func addRowToTrigramBloom(row []byte, bloom *[4]uint64) bool {
 	hasFold := false
-	var l0, l1 byte
+	var tri uint32
 	runLen := 0
 	for i, b := range row {
 		if b >= 0x80 {
@@ -54,16 +65,14 @@ func addRowToTrigramBloom(row []byte, bloom *[4]uint64) bool {
 			}
 			continue
 		}
-		lb := toLowerASCII(b)
+		lb := asciiLowerLUT[b]
+		tri = (tri >> 8) | (uint32(lb) << 16)
 		if runLen >= 2 {
-			k := (uint32(l0) | (uint32(l1) << 8) | (uint32(lb) << 16)) * 0x9e3779b1
-			bit := uint8(k >> 24)
+			bit := uint8((tri * 0x9e3779b1) >> 24)
 			bloom[bit>>6] |= uint64(1) << (bit & 63)
 		} else {
 			runLen++
 		}
-		l0 = l1
-		l1 = lb
 	}
 	return hasFold
 }
@@ -108,29 +117,39 @@ func extractLikeTrigramBloom(pat string) (q [4]uint64, hasAny bool) {
 	return q, hasAny
 }
 
+const (
+	fsstHashBuckets = 1024
+	fsstHashShift   = 22 // 32 - 10
+)
+
+func fsstHash2(b0, b1 byte) uint32 {
+	return ((uint32(b0) | (uint32(b1) << 8)) * 0x9e3779b1) >> fsstHashShift
+}
+
 // fsstTable is a pure-Go, bounds-safe Fast Static Symbol Table (NO unsafe).
 type fsstTable struct {
-	count  int
-	syms   [fsstMaxSymbols][fsstMaxSymLen]byte
-	lens   [fsstMaxSymbols]uint8
-	bStart [256]uint16 // first symbol index with leading byte b
-	bLen   [256]uint16 // number of symbols with leading byte b (sorted longest-first)
-	order  [fsstMaxSymbols]uint8
-	words  [fsstMaxSymbols]fsstWord // the symbols in that order
+	count      int
+	syms       [fsstMaxSymbols][fsstMaxSymLen]byte
+	lens       [fsstMaxSymbols]uint8
+	singleCode [256]uint8             // 1-byte symbol code, or fsstEscape when absent
+	hStart     [fsstHashBuckets]uint8 // first multi-byte symbol index for 2-byte hash
+	hLen       [fsstHashBuckets]uint8 // number of multi-byte symbols in bucket (longest-first)
+	order      [fsstMaxSymbols]uint8
+	words      [fsstMaxSymbols]fsstWord // multi-byte symbols in hStart/hLen order
 }
 
 // fsstWord is a symbol as the little-endian word that begins with it.
 type fsstWord struct {
 	val, mask uint64
 	len       uint8
+	code      uint8
 }
 
 // fsstPairEntry tracks bigram frequency during training.
+// cnt == 0 denotes an empty slot.
 type fsstPairEntry struct {
-	a    uint16
-	b    uint16
-	cnt  uint32
-	used uint8
+	key uint32
+	cnt uint32
 }
 
 // fsstCandidate represents a candidate symbol during table selection.
@@ -159,31 +178,41 @@ type fsstEncoderScratch struct {
 }
 
 func (f *fsstTable) rebuildIndex() {
-	var counts [256]uint16
+	for b := range 256 {
+		f.singleCode[b] = fsstEscape
+	}
+	var counts [fsstHashBuckets]uint8
 	for c := 0; c < f.count; c++ {
-		if f.lens[c] > 0 {
-			counts[f.syms[c][0]]++
+		l := f.lens[c]
+		if l == 1 {
+			f.singleCode[f.syms[c][0]] = uint8(c)
+		} else if l > 1 {
+			counts[fsstHash2(f.syms[c][0], f.syms[c][1])]++
 		}
 	}
-	var pos uint16
-	for b := 0; b < 256; b++ {
-		f.bStart[b] = pos
-		f.bLen[b] = counts[b]
+	var pos uint8
+	for b := range fsstHashBuckets {
+		f.hStart[b] = pos
+		f.hLen[b] = counts[b]
 		pos += counts[b]
 	}
-	var cur [256]uint16
-	copy(cur[:], f.bStart[:])
+	var cur [fsstHashBuckets]uint8
+	copy(cur[:], f.hStart[:])
 	for c := 0; c < f.count; c++ {
-		if f.lens[c] > 0 {
-			b := f.syms[c][0]
-			f.order[cur[b]] = uint8(c)
-			cur[b]++
+		if f.lens[c] > 1 {
+			h := fsstHash2(f.syms[c][0], f.syms[c][1])
+			f.order[cur[h]] = uint8(c)
+			cur[h]++
 		}
 	}
-	// Insertion sort each bucket by descending symbol length (greedy longest match).
-	for b := 0; b < 256; b++ {
-		start := int(f.bStart[b])
-		end := start + int(f.bLen[b])
+	// Insertion sort each hash bucket by descending symbol length (greedy longest match).
+	for b := range fsstHashBuckets {
+		cnt := int(f.hLen[b])
+		if cnt <= 1 {
+			continue
+		}
+		start := int(f.hStart[b])
+		end := start + cnt
 		for i := start + 1; i < end; i++ {
 			key := f.order[i]
 			keyLen := f.lens[key]
@@ -195,13 +224,15 @@ func (f *fsstTable) rebuildIndex() {
 			f.order[j+1] = key
 		}
 	}
-	for i := range pos {
+	for i := range int(pos) {
 		c := f.order[i]
 		l := f.lens[c]
+		mask := ^uint64(0) >> (64 - 8*uint(l))
 		f.words[i] = fsstWord{
-			val:  binary.LittleEndian.Uint64(f.syms[c][:]) & (^uint64(0) >> (64 - 8*uint(l))),
-			mask: ^uint64(0) >> (64 - 8*uint(l)),
+			val:  binary.LittleEndian.Uint64(f.syms[c][:]) & mask,
+			mask: mask,
 			len:  l,
+			code: c,
 		}
 	}
 }
@@ -209,20 +240,35 @@ func (f *fsstTable) rebuildIndex() {
 // findLongest returns the longest symbol that s, which is not empty, begins
 // with, or 0, 0, false.
 func (f *fsstTable) findLongest(s []byte) (code uint8, symLen int, ok bool) {
-	var w uint64
-	if len(s) >= 8 {
-		w = binary.LittleEndian.Uint64(s)
-	} else {
-		for i, b := range s {
-			w |= uint64(b) << (8 * uint(i))
+	b0 := s[0]
+	n := len(s)
+	if n >= 2 {
+		h := fsstHash2(b0, s[1])
+		if cnt := int(f.hLen[h]); cnt != 0 {
+			start := int(f.hStart[h])
+			words := f.words[start : start+cnt]
+			if n >= 8 {
+				w := binary.LittleEndian.Uint64(s)
+				for i := range words {
+					if e := &words[i]; (w^e.val)&e.mask == 0 {
+						return e.code, int(e.len), true
+					}
+				}
+			} else {
+				var w uint64
+				for i, b := range s {
+					w |= uint64(b) << (8 * uint(i))
+				}
+				for i := range words {
+					if e := &words[i]; int(e.len) <= n && (w^e.val)&e.mask == 0 {
+						return e.code, int(e.len), true
+					}
+				}
+			}
 		}
 	}
-	start := int(f.bStart[s[0]])
-	words := f.words[start : start+int(f.bLen[s[0]])]
-	for i := range words {
-		if e := &words[i]; (w^e.val)&e.mask == 0 && int(e.len) <= len(s) {
-			return f.order[start+i], int(e.len), true
-		}
+	if sc := f.singleCode[b0]; sc != fsstEscape {
+		return sc, 1, true
 	}
 	return 0, 0, false
 }
@@ -230,6 +276,35 @@ func (f *fsstTable) findLongest(s []byte) (code uint8, symLen int, ok bool) {
 func (f *fsstTable) encodeInto(dst []byte, s []byte) []byte {
 	i := 0
 	n := len(s)
+	// Fast path while at least 8 bytes remain in input (no tail assembly or len check).
+	for i+8 <= n {
+		rem := s[i:]
+		b0 := rem[0]
+		h := fsstHash2(b0, rem[1])
+		if cnt := int(f.hLen[h]); cnt != 0 {
+			w := binary.LittleEndian.Uint64(rem)
+			start := int(f.hStart[h])
+			words := f.words[start : start+cnt]
+			matched := false
+			for j := range words {
+				if e := &words[j]; (w^e.val)&e.mask == 0 {
+					dst = append(dst, e.code)
+					i += int(e.len)
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+		if sc := f.singleCode[b0]; sc != fsstEscape {
+			dst = append(dst, sc)
+		} else {
+			dst = append(dst, fsstEscape, b0)
+		}
+		i++
+	}
 	for i < n {
 		if code, l, ok := f.findLongest(s[i:]); ok {
 			dst = append(dst, code)
@@ -315,7 +390,6 @@ func (s *fsstEncoderScratch) train(col *Column, rows, limit int) bool {
 		clear(s.symFreq[:])
 		clear(s.escFreq[:])
 		for k := 0; k < s.pairCnt; k++ {
-			s.pairs[s.pairUsed[k]].used = 0
 			s.pairs[s.pairUsed[k]].cnt = 0
 		}
 		s.pairCnt = 0
@@ -388,8 +462,8 @@ func (s *fsstEncoderScratch) train(col *Column, rows, limit int) bool {
 				continue
 			}
 			var tmp [16]byte
-			l1 := s.decodeSymBytes(pe.a, tmp[:])
-			l2 := s.decodeSymBytes(pe.b, tmp[l1:])
+			l1 := s.decodeSymBytes(uint16(pe.key>>16), tmp[:])
+			l2 := s.decodeSymBytes(uint16(pe.key&0xFFFF), tmp[l1:])
 			totalL := l1 + l2
 			if totalL > fsstMaxSymLen || totalL <= 1 {
 				continue
@@ -449,20 +523,19 @@ func (s *fsstEncoderScratch) decodeSymBytes(sym uint16, dst []byte) int {
 }
 
 func (s *fsstEncoderScratch) countPair(a, b uint16) {
+	key := (uint32(a) << 16) | uint32(b)
 	h := (uint32(a)*2654435761 ^ uint32(b)*40503) & fsstPairTabMsk
 	for probe := 0; probe < 16; probe++ {
 		idx := (int(h) + probe) & fsstPairTabMsk
 		pe := &s.pairs[idx]
-		if pe.used == 0 {
-			pe.a = a
-			pe.b = b
+		if pe.cnt == 0 {
+			pe.key = key
 			pe.cnt = 1
-			pe.used = 1
 			s.pairUsed[s.pairCnt] = uint16(idx)
 			s.pairCnt++
 			return
 		}
-		if pe.a == a && pe.b == b {
+		if pe.key == key {
 			pe.cnt++
 			return
 		}
