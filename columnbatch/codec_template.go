@@ -257,6 +257,8 @@ type tplEncoderScratch struct {
 	tplRowLists   [tplMaxTemplates][]int
 	residualList  []int
 	buf           []byte
+	foldBuf       []byte
+	slotBuf       []byte
 	slotI64       []int64
 	slotCol       Column
 	iCol          Column
@@ -450,27 +452,28 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 	for t := 0; t < numTemplates; t++ {
 		tpl := &templates[t]
 		tRows := tplRowCounts[t]
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(tRows))
-		buf = append(buf, uint8(tpl.numSlots))
-		for p := 0; p <= tpl.numSlots; p++ {
-			if len(tpl.parts[p]) > 0xFFFF {
-				ts.buf = buf
-				return nil, false, nil
-			}
-			buf = binary.LittleEndian.AppendUint16(buf, uint16(len(tpl.parts[p])))
-		}
-		for p := 0; p <= tpl.numSlots; p++ {
-			buf = append(buf, tpl.parts[p]...)
+		if len(tpl.parts[0]) > 0xFFFF {
+			ts.buf = buf
+			return nil, false, nil
 		}
 
-		// Encode each slot sub-stripe.
+		// Fold constant TypeBytes slots into surrounding literal parts[] so
+		// EncConst tokens like "v2" vanish completely at encode time.
+		var outPartLen [tplMaxSlots + 1]int
+		outNumSlots := 0
+		foldBuf := append(ts.foldBuf[:0], tpl.parts[0]...)
+		outPartLen[0] = len(tpl.parts[0])
+		slotBuf := ts.slotBuf[:0]
+
 		for s := 0; s < tpl.numSlots; s++ {
 			allInt := true
+			allConst := true
+			var firstVal []byte
 			slotI64 := ts.slotI64[:0]
 			ts.slotCol.Reset()
 			ts.slotCol.Type = TypeBytes
 			ts.slotCol.Rows = tRows
-			for _, r := range ts.tplRowLists[t] {
+			for idx, r := range ts.tplRowLists[t] {
 				ref := refs[r]
 				off, l := int(ref>>refOffBits), int(ref&refLenMask)
 				row := arena[off : off+l]
@@ -484,39 +487,87 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 						allInt = false
 					}
 				}
+				if allConst {
+					if idx == 0 {
+						firstVal = sv
+					} else if !bytes.Equal(sv, firstVal) {
+						allConst = false
+					}
+				}
 				ts.slotCol.Refs = append(ts.slotCol.Refs, PackRef(len(ts.slotCol.Arena), len(sv)))
 				ts.slotCol.Arena = append(ts.slotCol.Arena, sv...)
 			}
 			ts.slotI64 = slotI64
+
+			nextPart := tpl.parts[s+1]
+			if !allInt && allConst {
+				mergedLen := outPartLen[outNumSlots] + len(firstVal) + len(nextPart)
+				if mergedLen <= 0xFFFF {
+					foldBuf = append(foldBuf, firstVal...)
+					foldBuf = append(foldBuf, nextPart...)
+					outPartLen[outNumSlots] = mergedLen
+					continue
+				}
+			}
+			if len(nextPart) > 0xFFFF {
+				ts.buf = buf
+				ts.foldBuf = foldBuf
+				ts.slotBuf = slotBuf
+				return nil, false, nil
+			}
+
 			var slotKind uint8
 			var slotEncoding Encoding
 			var err error
-			lenPos := len(buf)
-			buf = append(buf, 0, 0, 0, 0, 0, 0) // slotKind, slotEnc, slotLen(4)
-			dataStart := len(buf)
+			lenPos := len(slotBuf)
+			slotBuf = append(slotBuf, 0, 0, 0, 0, 0, 0) // slotKind, slotEnc, slotLen(4)
+			dataStart := len(slotBuf)
 			if allInt && len(slotI64) == tRows {
 				slotKind = tplSlotInt64
 				ts.iCol.Reset()
 				ts.iCol.Type = TypeInt64
 				ts.iCol.Rows = tRows
 				ts.iCol.I64 = slotI64
-				buf, slotEncoding, err = subEnc.encodeInt64Column(buf, &ts.iCol, tRows)
+				slotBuf, slotEncoding, err = subEnc.encodeInt64Column(slotBuf, &ts.iCol, tRows)
 			} else {
 				slotKind = tplSlotBytes
-				buf, slotEncoding, err = subEnc.encodeBytesSubStripe(buf, &ts.slotCol, tRows)
+				slotBuf, slotEncoding, err = subEnc.encodeBytesSubStripe(slotBuf, &ts.slotCol, tRows)
 			}
 			if err != nil {
 				ts.buf = buf
+				ts.foldBuf = foldBuf
+				ts.slotBuf = slotBuf
 				return nil, false, err
 			}
-			buf[lenPos] = slotKind
-			buf[lenPos+1] = uint8(slotEncoding)
-			binary.LittleEndian.PutUint32(buf[lenPos+2:lenPos+6], uint32(len(buf)-dataStart))
-			if len(buf) >= sizeLimit {
+			slotBuf[lenPos] = slotKind
+			slotBuf[lenPos+1] = uint8(slotEncoding)
+			binary.LittleEndian.PutUint32(slotBuf[lenPos+2:lenPos+6], uint32(len(slotBuf)-dataStart))
+
+			outNumSlots++
+			foldBuf = append(foldBuf, nextPart...)
+			outPartLen[outNumSlots] = len(nextPart)
+
+			if len(buf)+5+2*(outNumSlots+1)+len(foldBuf)+len(slotBuf) >= sizeLimit {
 				ts.buf = buf
+				ts.foldBuf = foldBuf
+				ts.slotBuf = slotBuf
 				return nil, false, nil
 			}
 		}
+
+		ts.foldBuf = foldBuf
+		ts.slotBuf = slotBuf
+		if len(buf)+5+2*(outNumSlots+1)+len(foldBuf)+len(slotBuf) >= sizeLimit {
+			ts.buf = buf
+			return nil, false, nil
+		}
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(tRows))
+		buf = append(buf, uint8(outNumSlots))
+		for p := 0; p <= outNumSlots; p++ {
+			buf = binary.LittleEndian.AppendUint16(buf, uint16(outPartLen[p]))
+		}
+		buf = append(buf, foldBuf...)
+		buf = append(buf, slotBuf...)
 	}
 
 	if hasResidual {

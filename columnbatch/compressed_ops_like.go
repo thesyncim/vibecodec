@@ -320,91 +320,137 @@ func (ci *stripeColInfo) matchTemplateLikeRange(pattern string, caseInsensitive 
 		}
 		if lit, ok := asPurePrefixPattern(pattern); ok {
 			litBytes := byteview.Bytes(lit)
-			p0 := td.parts[0]
-			if len(litBytes) <= len(p0) {
-				if bytesHasPrefixFold(p0, litBytes, caseInsensitive) {
-					tplState[t] = tplHitAll
-				} else {
-					tplState[t] = tplSkip
+			rem := litBytes
+			s := 0
+			resolved := false
+			for {
+				p := td.parts[s]
+				if len(rem) <= len(p) {
+					if bytesHasPrefixFold(p, rem, caseInsensitive) {
+						tplState[t] = tplHitAll
+					} else {
+						tplState[t] = tplSkip
+					}
+					resolved = true
+					break
 				}
-				continue
-			}
-			if !bytesHasPrefixFold(litBytes, p0, caseInsensitive) {
-				tplState[t] = tplSkip
-				continue
-			}
-			if !caseInsensitive && td.numSlots > 0 {
-				rem := litBytes[len(p0):]
-				if td.slots[0].colType == TypeInt64 && (len(td.parts[1]) == 0 || !isASCIIDigit(td.parts[1][0])) {
+				if !bytesHasPrefixFold(rem, p, caseInsensitive) {
+					tplState[t] = tplSkip
+					resolved = true
+					break
+				}
+				rem = rem[len(p):]
+				if s >= td.numSlots {
+					tplState[t] = tplSkip
+					resolved = true
+					break
+				}
+				if caseInsensitive {
+					break
+				}
+				sm := &td.slots[s]
+				if sm.colType == TypeBytes && sm.enc == EncConst {
+					cv, cerr := parseConstBytes(sm.data, false)
+					if cerr != nil {
+						return dst, false, cerr
+					}
+					if len(rem) <= len(cv) {
+						if bytes.HasPrefix(cv, rem) {
+							tplState[t] = tplHitAll
+						} else {
+							tplState[t] = tplSkip
+						}
+						resolved = true
+						break
+					}
+					if !bytes.HasPrefix(rem, cv) {
+						tplState[t] = tplSkip
+						resolved = true
+						break
+					}
+					rem = rem[len(cv):]
+					s++
+					continue
+				}
+				if sm.colType == TypeInt64 && (s+1 == td.numSlots || (len(td.parts[s+1]) > 0 && !isASCIIDigit(td.parts[s+1][0]))) {
 					dEnd := 0
 					for dEnd < len(rem) && isASCIIDigit(rem[dEnd]) {
 						dEnd++
 					}
 					if dEnd == 0 {
 						tplState[t] = tplSkip
-						continue
+						resolved = true
+						break
 					}
 					if dEnd == len(rem) {
 						ranges, nRanges := int64PrefixRanges(rem)
 						if nRanges == 0 {
 							tplState[t] = tplSkip
-							continue
+						} else {
+							tplState[t] = tplPlan
+							tplPlans[t] = tplLikePlan{
+								kind:      planInt64Ranges,
+								slotIdx:   s,
+								nRanges:   nRanges,
+								i64Ranges: ranges,
+							}
 						}
-						tplState[t] = tplPlan
-						tplPlans[t] = tplLikePlan{
-							kind:      planInt64Ranges,
-							slotIdx:   0,
-							nRanges:   nRanges,
-							i64Ranges: ranges,
-						}
-						continue
+						resolved = true
+						break
 					}
 					ev, ok := isCanonicalNonNegInt64(rem[:dEnd])
 					if !ok {
 						tplState[t] = tplSkip
-						continue
+						resolved = true
+						break
 					}
 					tail := rem[dEnd:]
-					if len(tail) <= len(td.parts[1]) {
-						if !bytes.HasPrefix(td.parts[1], tail) {
+					if len(tail) <= len(td.parts[s+1]) {
+						if !bytes.HasPrefix(td.parts[s+1], tail) {
 							tplState[t] = tplSkip
-							continue
+						} else {
+							var r [19]i64Range
+							r[0] = i64Range{lo: ev, hi: ev}
+							tplState[t] = tplPlan
+							tplPlans[t] = tplLikePlan{
+								kind:      planInt64Ranges,
+								slotIdx:   s,
+								nRanges:   1,
+								i64Ranges: r,
+							}
 						}
-						var r [19]i64Range
-						r[0] = i64Range{lo: ev, hi: ev}
+						resolved = true
+						break
+					}
+					if !bytes.HasPrefix(tail, td.parts[s+1]) {
+						tplState[t] = tplSkip
+					} else {
 						tplState[t] = tplPlan
 						tplPlans[t] = tplLikePlan{
-							kind:      planInt64Ranges,
-							slotIdx:   0,
-							nRanges:   1,
-							i64Ranges: r,
+							kind:    planInt64EqTail,
+							slotIdx: s,
+							eqVal:   ev,
 						}
-						continue
 					}
-					if !bytes.HasPrefix(tail, td.parts[1]) {
-						tplState[t] = tplSkip
-						continue
-					}
-					tplState[t] = tplPlan
-					tplPlans[t] = tplLikePlan{
-						kind:    planInt64EqTail,
-						slotIdx: 0,
-						eqVal:   ev,
-					}
-					continue
+					resolved = true
+					break
 				}
-				if td.slots[0].colType == TypeBytes {
-					enc0 := td.slots[0].enc
-					if enc0 == EncDict || enc0 == EncConst || enc0 == EncRLE {
+				if sm.colType == TypeBytes {
+					encS := sm.enc
+					if encS == EncDict || encS == EncConst || encS == EncRLE || encS == EncRaw {
 						tplState[t] = tplPlan
 						tplPlans[t] = tplLikePlan{
 							kind:    planBytesPrefix,
-							slotIdx: 0,
+							slotIdx: s,
 							rem:     rem,
 						}
-						continue
+						resolved = true
 					}
 				}
+				break
+			}
+			if resolved {
+				continue
 			}
 		}
 		tplState[t] = tplCheck
@@ -412,13 +458,22 @@ func (ci *stripeColInfo) matchTemplateLikeRange(pattern string, caseInsensitive 
 
 	needDecode := v.residualRows > 0
 	allHit := v.residualRows == 0
+	allSkip := v.residualRows == 0
 	for t := 0; t < v.numTemplates; t++ {
-		if tplState[t] == tplCheck || tplState[t] == tplPlan {
+		switch tplState[t] {
+		case tplCheck, tplPlan:
 			needDecode = true
-		}
-		if tplState[t] != tplHitAll {
+			allHit = false
+			allSkip = false
+		case tplHitAll:
+			allSkip = false
+		case tplSkip:
 			allHit = false
 		}
+	}
+	// Fast path: every template statically skips and no residual rows -> skip unpacking ids!
+	if allSkip {
+		return dst, true, nil
 	}
 	// Fast path: every template statically hits and no residual rows -> skip unpacking ids!
 	if allHit {
@@ -597,7 +652,7 @@ func (ci *stripeColInfo) matchTemplateLikeRange(pattern string, caseInsensitive 
 			}
 
 		case planBytesPrefix:
-			ambiguous, err := sc.evalTplBytesSlotPrefix(td, pl.rem, lo, hi, hits)
+			ambiguous, err := sc.evalTplBytesSlotPrefix(td, pl.slotIdx, pl.rem, lo, hi, hits)
 			if err != nil {
 				return dst, false, err
 			}
@@ -1137,11 +1192,12 @@ func (td *tplDef) planSubstrInt64(lit []byte, pattern string, sc *CompressedOpSc
 	return fSlot, ranges, nRanges, true, false
 }
 
-// evalTplBytesSlotPrefix evaluates case-sensitive LIKE 'prefix%' on slot 0
-// when slot 0 is EncConst, EncRLE, or EncDict. Returns ambiguous=true if any
-// row shorter than rem requires checking beyond td.parts[1].
-func (sc *CompressedOpScratch) evalTplBytesSlotPrefix(td *tplDef, rem []byte, lo, hi int, hits []bool) (ambiguous bool, err error) {
-	slot := td.slots[0]
+// evalTplBytesSlotPrefix evaluates case-sensitive LIKE 'prefix%' on slot slotIdx
+// when that slot is EncConst, EncRLE, EncDict, or EncRaw. Returns ambiguous=true
+// if any row shorter than rem requires checking beyond td.parts[slotIdx+1].
+func (sc *CompressedOpScratch) evalTplBytesSlotPrefix(td *tplDef, slotIdx int, rem []byte, lo, hi int, hits []bool) (ambiguous bool, err error) {
+	slot := td.slots[slotIdx]
+	nextPart := td.parts[slotIdx+1]
 	matchEntry := func(e []byte) (hit bool, amb bool) {
 		if len(e) >= len(rem) {
 			return bytes.HasPrefix(e, rem), false
@@ -1150,13 +1206,13 @@ func (sc *CompressedOpScratch) evalTplBytesSlotPrefix(td *tplDef, rem []byte, lo
 			return false, false
 		}
 		tail := rem[len(e):]
-		if len(tail) <= len(td.parts[1]) {
-			return bytes.HasPrefix(td.parts[1], tail), false
+		if len(tail) <= len(nextPart) {
+			return bytes.HasPrefix(nextPart, tail), false
 		}
-		if td.numSlots == 1 {
+		if slotIdx+1 >= td.numSlots {
 			return false, false
 		}
-		if !bytes.HasPrefix(tail, td.parts[1]) {
+		if !bytes.HasPrefix(tail, nextPart) {
 			return false, false
 		}
 		return false, true
@@ -1253,6 +1309,39 @@ func (sc *CompressedOpScratch) evalTplBytesSlotPrefix(td *tplDef, rem []byte, lo
 			if (sc.matchBits[c>>6]>>(c&63))&1 != 0 {
 				hits[ri-lo] = true
 			}
+		}
+		return false, nil
+
+	case EncRaw:
+		arenaLen, err := parseRawArenaLen(slot.data)
+		if err != nil {
+			return false, err
+		}
+		metaBytes := uint64(4) + uint64(td.rows)*4
+		if metaBytes+uint64(arenaLen) != uint64(len(slot.data)) {
+			return false, ErrCorruptStream
+		}
+		rawArena := slot.data[int(metaBytes):]
+		var arenaOff uint64
+		for ri := 0; ri < td.rows; ri++ {
+			lU32 := binary.LittleEndian.Uint32(slot.data[4+ri*4 : 8+ri*4])
+			if lU32 > MaxCellLen || arenaOff+uint64(lU32) > uint64(arenaLen) {
+				return false, ErrCorruptStream
+			}
+			start := int(arenaOff)
+			arenaOff += uint64(lU32)
+			if ri >= lo && ri < hi {
+				hit, amb := matchEntry(rawArena[start : start+int(lU32)])
+				if amb {
+					return true, nil
+				}
+				if hit {
+					hits[ri-lo] = true
+				}
+			}
+		}
+		if arenaOff != uint64(arenaLen) {
+			return false, ErrCorruptStream
 		}
 		return false, nil
 
