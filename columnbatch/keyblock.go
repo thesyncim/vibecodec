@@ -152,7 +152,7 @@ func parseMonotonicKeyBlock(data []byte, rows int) (width int, tag byte, base ui
 
 func detectMonotonicKeys(keys [][]byte) (width int, tag byte, base uint64, ok bool) {
 	rows := len(keys)
-	if rows < monotonicKeyBlockMinRows || rows > math.MaxUint32 {
+	if rows < monotonicKeyBlockMinRows || uint64(rows) > math.MaxUint32 {
 		return 0, 0, 0, false
 	}
 	k0 := keys[0]
