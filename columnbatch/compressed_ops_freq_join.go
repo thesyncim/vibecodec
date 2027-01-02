@@ -1556,6 +1556,12 @@ type int64ValCursor struct {
 	rleOff    int
 	dv        dictInt64View
 	fv        RawFORView
+	isZZDelta bool
+	zzBW      int
+	zzBase    int64
+	zzPacked  []byte
+	zzRow     int
+	zzVal     uint64
 	allNull   bool
 	unpacked  uint64
 	lastRun   int
@@ -1600,6 +1606,23 @@ func (c *int64ValCursor) init(vs *VerifiedStripe, colIdx int) (ok bool, err erro
 	case EncDeltaFOR:
 		fv, fok := ci.rawFOR()
 		if !fok {
+			if len(ci.data) >= 10 && ci.data[0] == 2 {
+				bw := int(ci.data[1])
+				if bw > 64 {
+					return false, ErrCorruptStream
+				}
+				packed := ci.data[10:]
+				if len(packed) != packedByteLen(ci.rows-1, bw) {
+					return false, ErrCorruptStream
+				}
+				c.isZZDelta = true
+				c.zzBW = bw
+				c.zzBase = int64(binary.LittleEndian.Uint64(ci.data[2:10]))
+				c.zzPacked = packed
+				c.zzRow = 0
+				c.zzVal = uint64(c.zzBase)
+				return true, nil
+			}
 			return false, nil
 		}
 		c.fv = fv
@@ -1647,7 +1670,22 @@ func (c *int64ValCursor) valAt(pr int) (val int64, isNull bool, err error) {
 		}
 		c.unpacked++
 		return c.dv.valueAt(code), false, nil
-	default: // EncDeltaFOR mode 0 FOR
+	default: // EncDeltaFOR mode 0 FOR or mode 2 ZigZag-Delta
+		if c.isZZDelta {
+			if pr < c.zzRow {
+				c.zzRow = 0
+				c.zzVal = uint64(c.zzBase)
+			}
+			for c.zzRow < pr {
+				c.zzVal += uint64(zigzagDecode64(unpackBitWidthAt(c.zzPacked, c.zzRow, c.zzBW)))
+				c.zzRow++
+				c.unpacked++
+			}
+			if pr == 0 {
+				c.unpacked++
+			}
+			return int64(c.zzVal), false, nil
+		}
 		c.unpacked++
 		return c.fv.Base + int64(unpackBitWidthAt(c.fv.Packed, pr, int(c.fv.BitWidth))), false, nil
 	}

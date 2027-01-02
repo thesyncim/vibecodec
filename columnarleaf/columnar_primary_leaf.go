@@ -48,7 +48,7 @@ func (b *ColumnarPrimaryLeafBuilder) ResetScratch() {
 }
 
 // ColumnarPrimaryLeafExtentClass returns the 4 KiB-aligned extent class
-// (4/8/12/16/24/32/48/64 KiB) required for a columnar leaf payload of payloadLen
+// (4, 8, 12, ..., 64 KiB) required for a columnar leaf payload of payloadLen
 // bytes.
 func ColumnarPrimaryLeafExtentClass(payloadLen int) int {
 	return compactPrimaryStripeExtentClass(PageHeaderSize + payloadLen + PageTrailerSize)
@@ -128,7 +128,7 @@ func (builder *ColumnarPrimaryLeafBuilder) buildPayload(keyBlock []byte, batch *
 }
 
 // EncodeBestColumnarPrimaryLeaf encodes a sorted keyed columnbatch into a
-// sealed PagePrimaryLeaf at its smallest extent class (4/8/12/16/24/32/48/64 KiB).
+// sealed PagePrimaryLeaf at its smallest 4 KiB-step extent class (4..64 KiB).
 // Returns ErrCommonPrimaryLeafFull if the encoded leaf exceeds
 // CommonPrimaryLeafMaxExtentBytes (64 KiB).
 func EncodeBestColumnarPrimaryLeaf(
@@ -209,18 +209,7 @@ func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeaf
 	if bytes.Compare(prev, key) >= 0 {
 		return nil, ErrInvalidWrite
 	}
-	block := b.keyBlock[:0]
-	if v.rows%columnarKeyRestartInterval == 0 {
-		table := v.rows / columnarKeyRestartInterval * 4
-		for off := 0; off < table; off += 4 {
-			block = binary.LittleEndian.AppendUint32(block, binary.LittleEndian.Uint32(v.keyBlock[off:])+4)
-		}
-		block = binary.LittleEndian.AppendUint32(block, 0)
-		block = append(block, v.keyBlock[table:]...)
-	} else {
-		block = append(block, v.keyBlock...)
-	}
-	block = columnbatch.AppendKeyBlockEntry(block, v.rows, prev, key)
+	block := columnbatch.AppendKeyToBlock(b.keyBlock[:0], v.keyBlock, v.rows, prev, key)
 	payload, err := b.buildPayload(block, batch)
 	if err != nil {
 		return nil, err
@@ -342,9 +331,8 @@ func validateInlineKeyBlockHeader(keyBlock []byte, rows int, fullValidate bool) 
 		return "non-empty key block for zero rows"
 	}
 	if rows > 0 {
-		numRestarts := (rows + columnarKeyRestartInterval - 1) / columnarKeyRestartInterval
-		if uint64(numRestarts)*4 > uint64(len(keyBlock)) {
-			return "restart table bounds"
+		if err := columnbatch.CheckKeyBlockHeader(keyBlock, rows); err != nil {
+			return err.Error()
 		}
 	}
 	if fullValidate {

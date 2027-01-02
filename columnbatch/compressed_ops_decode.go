@@ -314,6 +314,27 @@ func (col *Column) decodeSelectedInt64(enc Encoding, rows int, sel []uint32, has
 			}
 			return nil
 		}
+		if mode == 2 {
+			packed := data[10:]
+			if len(packed) != packedByteLen(rows-1, bw) {
+				return ErrCorruptStream
+			}
+			curRow, curV := 0, base
+			for i, rU32 := range sel {
+				r := int(rU32)
+				for curRow < r {
+					curV += uint64(zigzagDecode64(unpackBitWidthAt(packed, curRow, bw)))
+					curRow++
+				}
+				if selRowIsNull(hasNulls, nullData, r) {
+					col.markSelNull(i)
+					dst[i] = 0
+					continue
+				}
+				dst[i] = int64(curV)
+			}
+			return nil
+		}
 		return ErrCorruptStream
 	case EncDoD:
 		numBlocks, blocksStart, err := validateDoDHeader(data, rows)

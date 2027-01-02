@@ -636,6 +636,13 @@ func (batch *Batch) decodeInt64Column(col *Column, enc Encoding, rows int, data 
 			}
 			unpackDeltaInt64(dst, packed, base, minDelta, bw)
 			return nil
+		case 2: // ZigZag-Delta-Bitpack
+			packed := data[10:]
+			if len(packed) != packedByteLen(rows-1, bw) {
+				return ErrCorruptStream
+			}
+			unpackZigZagDeltaInt64(dst, packed, base, bw)
+			return nil
 		default:
 			return ErrCorruptStream
 		}

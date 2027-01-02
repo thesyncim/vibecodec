@@ -205,21 +205,32 @@ func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]
 	forSpan := uint64(maxV) - uint64(minV)
 	forBW := bits.Len64(forSpan)
 	forBytes := 2 + 8 + packedByteLen(rows, forBW)
+	// ZigZag-Delta-Bitpack (mode 2) drops the 8-byte minDelta header; since
+	// zigzagEncode64 is monotonic in |d|, its max over [deltaMin, deltaMax] is
+	// strictly the max of the two endpoints.
+	zzMax := max(zigzagEncode64(deltaMin), zigzagEncode64(deltaMax))
+	zzBW := bits.Len64(zzMax)
+	zzBytes := 2 + 8 + packedByteLen(rows-1, zzBW)
 	rleBytes := 4 + runs*10
 	rawBytes := rows * 8
 
 	bestSize := rawBytes
 	bestEnc := EncRaw
-	useDelta := false
+	deltaMode := uint8(0)
 	if forBytes < bestSize {
 		bestSize = forBytes
 		bestEnc = EncDeltaFOR
-		useDelta = false
+		deltaMode = 0
 	}
 	if deltaBytes < bestSize {
 		bestSize = deltaBytes
 		bestEnc = EncDeltaFOR
-		useDelta = true
+		deltaMode = 1
+	}
+	if zzBytes < bestSize {
+		bestSize = zzBytes
+		bestEnc = EncDeltaFOR
+		deltaMode = 2
 	}
 	if rleBytes < bestSize {
 		bestSize = rleBytes
@@ -251,12 +262,17 @@ func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]
 		return dst, EncDict, nil
 
 	case EncDeltaFOR:
-		if useDelta {
+		switch deltaMode {
+		case 1:
 			dst = append(dst, 1 /*DeltaFOR*/, uint8(deltaBW))
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(v0))
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(deltaMin))
 			dst = col.packDeltaInt64(dst, vals, firstVal, deltaMin, deltaBW)
-		} else {
+		case 2:
+			dst = append(dst, 2 /*ZigZag-Delta*/, uint8(zzBW))
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(v0))
+			dst = col.packZigZagDeltaInt64(dst, vals, firstVal, zzBW)
+		default:
 			dst = append(dst, 0 /*FOR*/, uint8(forBW))
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
 			dst = col.packFORInt64(dst, vals, firstVal, minV, forBW)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -1018,7 +1019,8 @@ func (sc *CompressedOpScratch) tplBytesSlotCanMatchSubstring(enc Encoding, data 
 	}
 }
 
-// matchLikeBytes implements zero-allocation SQL LIKE matching ('%', '_', and '\' escapes).
+// matchLikeBytes implements zero-allocation UTF-8-aware SQL LIKE matching
+// ('%', '_', and '\' escapes), advancing by rune for '_' and backtracking.
 func matchLikeBytes(s []byte, pat string, caseInsensitive bool) bool {
 	si, pi := 0, 0
 	starPI, starSI := -1, 0
@@ -1031,20 +1033,54 @@ func matchLikeBytes(s []byte, pat string, caseInsensitive bool) bool {
 				continue
 			}
 			if pat[pi] == '\\' && pi+1 < len(pat) {
-				if byteEqFold(s[si], pat[pi+1], caseInsensitive) {
-					si++
-					pi += 2
-					continue
+				if s[si] < 0x80 && pat[pi+1] < 0x80 {
+					if byteEqFold(s[si], pat[pi+1], caseInsensitive) {
+						si++
+						pi += 2
+						continue
+					}
+				} else {
+					_, sn := utf8.DecodeRune(s[si:])
+					_, pn := utf8.DecodeRuneInString(pat[pi+1:])
+					if sn == pn && string(s[si:si+sn]) == pat[pi+1:pi+1+pn] {
+						si += sn
+						pi += 1 + pn
+						continue
+					}
 				}
-			} else if pat[pi] == '_' || byteEqFold(s[si], pat[pi], caseInsensitive) {
-				si++
+			} else if pat[pi] == '_' {
+				if s[si] < 0x80 {
+					si++
+				} else {
+					_, sn := utf8.DecodeRune(s[si:])
+					si += sn
+				}
 				pi++
 				continue
+			} else if s[si] < 0x80 && pat[pi] < 0x80 {
+				if byteEqFold(s[si], pat[pi], caseInsensitive) {
+					si++
+					pi++
+					continue
+				}
+			} else {
+				_, sn := utf8.DecodeRune(s[si:])
+				_, pn := utf8.DecodeRuneInString(pat[pi:])
+				if sn == pn && string(s[si:si+sn]) == pat[pi:pi+pn] {
+					si += sn
+					pi += pn
+					continue
+				}
 			}
 		}
 		if starPI != -1 {
 			pi = starPI + 1
-			starSI++
+			if s[starSI] < 0x80 {
+				starSI++
+			} else {
+				_, sn := utf8.DecodeRune(s[starSI:])
+				starSI += sn
+			}
 			si = starSI
 		} else {
 			return false

@@ -224,6 +224,44 @@ func (col *Column) packDeltaInt64(dst []byte, vals []int64, firstVal, minDelta i
 	return dst
 }
 
+func (col *Column) packZigZagDeltaInt64(dst []byte, vals []int64, firstVal int64, bw int) []byte {
+	if bw == 0 || len(vals) <= 1 {
+		return dst
+	}
+	hasNulls := col.hasNulls
+	prev := vals[0]
+	if hasNulls && col.IsNull(0) {
+		prev = firstVal
+	}
+	if bw == 64 {
+		for i := 1; i < len(vals); i++ {
+			v := vals[i]
+			if hasNulls && col.IsNull(i) {
+				v = prev
+			}
+			d := int64(uint64(v) - uint64(prev))
+			prev = v
+			dst = binary.LittleEndian.AppendUint64(dst, zigzagEncode64(d))
+		}
+		return dst
+	}
+	var out []byte
+	dst, out = extendUninit(dst, packedByteLen(len(vals)-1, bw))
+	p := bitPacker{out: out, ubw: uint(bw)}
+	nulls := col.Nulls
+	for i := 1; i < len(vals); i++ {
+		v := vals[i]
+		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+			v = prev
+		}
+		d := int64(uint64(v) - uint64(prev))
+		prev = v
+		p.push(zigzagEncode64(d))
+	}
+	p.flush()
+	return dst
+}
+
 func packUint32(dst []byte, vals []uint32, bw int) []byte {
 	n := len(vals)
 	if bw == 0 || n == 0 {

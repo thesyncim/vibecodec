@@ -533,6 +533,11 @@ func computeTplBucketBound(td *tplDef, w int, target []byte) tplBucketBound {
 	var t uint64
 	for i := 0; i < width; i++ {
 		if i >= len(target) || target[i] < '0' {
+			if i == 0 {
+				// Every canonical non-negative integer starts with '0'..'9',
+				// which is strictly greater than an empty target or byte < '0'.
+				return tplBucketBound{allGreater: true}
+			}
 			// Every x < t*10^(width-i) has a strictly smaller digit prefix (< target);
 			// every x >= t*10^(width-i) starts with target[:i] and has a digit (or extra digit) > target[i].
 			t *= uint64(pow10I64[width-i])
@@ -545,6 +550,11 @@ func computeTplBucketBound(td *tplDef, w int, target []byte) tplBucketBound {
 			return tplBucketBound{thresh: int64(t), inBucket: true, eqCmp: 1}
 		}
 		if target[i] > '9' {
+			if i == 0 {
+				// Every canonical non-negative integer starts with '0'..'9',
+				// which is strictly less than any byte > '9'.
+				return tplBucketBound{allLess: true}
+			}
 			// Every x < (t+1)*10^(width-i) has prefix <= target[:i] followed by a digit < target[i];
 			// every x >= (t+1)*10^(width-i) has a strictly larger digit prefix (> target).
 			t = (t + 1) * uint64(pow10I64[width-i])
