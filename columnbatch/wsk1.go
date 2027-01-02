@@ -24,14 +24,24 @@ const (
 	WideSkipMaxInlineVTT1BytesPerCol = 8 << 10
 	// WideSkipMaxTotalBytes caps the total WSK1 skip trailer size inside a <= 64 KiB leaf.
 	WideSkipMaxTotalBytes = 56 << 10
+	// WideSkipMaxTemplates caps the number of per-template slot bounds stored per column.
+	WideSkipMaxTemplates = 4
+	// WideSkipMaxTemplateBoundBytes caps inline raw static prefix/suffix byte slices per template.
+	WideSkipMaxTemplateBoundBytes = 64
+	// WideSkipMaxTemplateStaticLen caps prefix/suffix lengths accepted in template bounds.
+	WideSkipMaxTemplateStaticLen = 256
+
+	tplBoundHeaderBytes = 8 + 8 + 2 + 2 + 1 + 1 + 8 + 8 // 38 bytes
+	tplBoundHasBytes    = uint8(1 << 0)
 
 	// Per-column descriptor flags inside WSK1.
-	WideSkipFlagAllNull      uint8 = 1 << 0
-	WideSkipFlagHasNull      uint8 = 1 << 1
-	WideSkipFlagHasMinMax    uint8 = 1 << 2
-	WideSkipFlagHasVTT1      uint8 = 1 << 3
-	WideSkipFlagMaxTruncated uint8 = 1 << 4
-	WideSkipAllColFlags            = WideSkipFlagAllNull | WideSkipFlagHasNull | WideSkipFlagHasMinMax | WideSkipFlagHasVTT1 | WideSkipFlagMaxTruncated
+	WideSkipFlagAllNull           uint8 = 1 << 0
+	WideSkipFlagHasNull           uint8 = 1 << 1
+	WideSkipFlagHasMinMax         uint8 = 1 << 2
+	WideSkipFlagHasVTT1           uint8 = 1 << 3
+	WideSkipFlagMaxTruncated      uint8 = 1 << 4
+	WideSkipFlagHasTemplateBounds uint8 = 1 << 5
+	WideSkipAllColFlags                 = WideSkipFlagAllNull | WideSkipFlagHasNull | WideSkipFlagHasMinMax | WideSkipFlagHasVTT1 | WideSkipFlagMaxTruncated | WideSkipFlagHasTemplateBounds
 )
 
 // ErrWideSkipCorrupt reports a malformed or CRC-mismatched WSK1 skip trailer.
@@ -453,6 +463,13 @@ func (b *WideSkipBuilder) BuildMetaInto(dst []byte, wb *WideBatch, skipTextCols 
 						flags |= WideSkipFlagHasVTT1
 					}
 				}
+				if wb.Rows >= 4 {
+					before := len(dst)
+					dst = appendColumnTemplateBounds(dst, start, wb, ci)
+					if len(dst) > before {
+						flags |= WideSkipFlagHasTemplateBounds
+					}
+				}
 			}
 		default:
 			for r := 0; r < wb.Rows; r++ {
@@ -512,8 +529,14 @@ func StripWideSkipVTT1Into(dst, src []byte, expectCols int) ([]byte, error) {
 			maxLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
 			pos += 2 + maxLen
 		}
+		minMaxEnd := pos
+		vttLen := int(binary.LittleEndian.Uint32(entry[pos : pos+4]))
+		pos += 4 + vttLen
 		dst = append(dst, entry[0], flags&^WideSkipFlagHasVTT1)
-		dst = append(dst, entry[2:pos]...)
+		dst = append(dst, entry[2:minMaxEnd]...)
+		if flags&WideSkipFlagHasTemplateBounds != 0 {
+			dst = append(dst, entry[pos:]...)
+		}
 	}
 	hdr := dst[start : start+WideSkipHeaderBytes]
 	copy(hdr[0:4], WideSkipMagic)
@@ -591,7 +614,7 @@ func validateWideColSkipEntry(entry []byte) error {
 	}
 	pos := 2
 	if flags&WideSkipFlagAllNull != 0 {
-		if flags&(WideSkipFlagHasMinMax|WideSkipFlagHasVTT1|WideSkipFlagMaxTruncated) != 0 || pos != len(entry) {
+		if flags&(WideSkipFlagHasMinMax|WideSkipFlagHasVTT1|WideSkipFlagMaxTruncated|WideSkipFlagHasTemplateBounds) != 0 || pos != len(entry) {
 			return ErrWideSkipCorrupt
 		}
 		return nil
@@ -657,13 +680,23 @@ func validateWideColSkipEntry(entry []byte) error {
 		}
 		vttLen := uint64(binary.LittleEndian.Uint32(entry[pos : pos+4]))
 		pos += 4
-		if vttLen == 0 || vttLen != uint64(len(entry)-pos) {
+		if vttLen == 0 || vttLen > uint64(len(entry)-pos) {
 			return ErrWideSkipCorrupt
 		}
 		if _, err := smartskip.DecodeTokenTrigramFilter(entry[pos : pos+int(vttLen)]); err != nil {
 			return ErrWideSkipCorrupt
 		}
 		pos += int(vttLen)
+	}
+	if flags&WideSkipFlagHasTemplateBounds != 0 {
+		if colType != TypeBytes {
+			return ErrWideSkipCorrupt
+		}
+		nextPos, err := validateWideTemplateBounds(entry, pos)
+		if err != nil {
+			return err
+		}
+		pos = nextPos
 	}
 	if pos != len(entry) {
 		return ErrWideSkipCorrupt
@@ -870,7 +903,7 @@ func (s WideSkipView) vttView(col int) (smartskip.VSK1TokenTrigramView, bool, bo
 	}
 	vttLen := int(binary.LittleEndian.Uint32(e[pos : pos+4]))
 	pos += 4
-	if vttLen <= 0 || vttLen != len(e)-pos {
+	if vttLen <= 0 || vttLen > len(e)-pos {
 		return smartskip.VSK1TokenTrigramView{}, false, false
 	}
 	v, err := smartskip.DecodeTokenTrigramFilter(e[pos : pos+vttLen])
@@ -974,4 +1007,546 @@ func (s WideSkipView) CanSkipTokens(col int, tokens [][]byte) bool {
 func (s WideSkipView) HasVTT1(col int) bool {
 	_, _, ok := s.vttView(col)
 	return ok
+}
+
+// ---------- Per-template single-int64-slot [min, max] skip bounds ----------
+
+func parseFixedWidthNonNegInt64(s []byte, padWidth int) (int64, bool) {
+	if padWidth <= 0 || padWidth > 19 || len(s) != padWidth {
+		return 0, false
+	}
+	var v uint64
+	for _, b := range s {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		d := uint64(b - '0')
+		if v > (uint64(math.MaxInt64)-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return int64(v), true
+}
+
+func parseAnyNonNegInt64Digits(s []byte) (v int64, leadingZero bool, ok bool) {
+	if len(s) == 0 || len(s) > 19 {
+		return 0, false, false
+	}
+	leadingZero = len(s) > 1 && s[0] == '0'
+	var u uint64
+	for _, b := range s {
+		if b < '0' || b > '9' {
+			return 0, false, false
+		}
+		d := uint64(b - '0')
+		if u > (uint64(math.MaxInt64)-d)/10 {
+			return 0, false, false
+		}
+		u = u*10 + d
+	}
+	return int64(u), leadingZero, true
+}
+
+type tplBoundAccum struct {
+	prefix         []byte
+	suffix         []byte
+	prefixHash     uint64
+	suffixHash     uint64
+	minVal         int64
+	maxVal         int64
+	minDigits      int
+	maxDigits      int
+	anyLeadingZero bool
+	padWidth       uint8
+}
+
+func appendColumnTemplateBounds(dst []byte, start int, wb *WideBatch, ci int) []byte {
+	col := &wb.Cols[ci]
+	rows := wb.Rows
+	var (
+		tpls    [WideSkipMaxTemplates]tplBoundAccum
+		numTpls int
+		tmpBack [tplMaxSampleBytes]byte
+		backing [WideSkipMaxTemplates * 2 * WideSkipMaxTemplateStaticLen]byte
+		backOff int
+	)
+
+	for r := 0; r < rows; r++ {
+		if col.IsNull(r) {
+			continue
+		}
+		ref := col.Refs[r]
+		off, l := UnpackRef(ref)
+		s := col.Arena[off : off+l]
+		if l > len(tmpBack) {
+			return dst
+		}
+		cand, _, ok := extractTemplateSkeleton(s, tmpBack[:0])
+		if !ok || cand.numSlots != 1 {
+			return dst
+		}
+		p0, p1 := cand.parts[0], cand.parts[1]
+		if len(p0) > WideSkipMaxTemplateStaticLen || len(p1) > WideSkipMaxTemplateStaticLen || len(p0)+len(p1) >= len(s) {
+			return dst
+		}
+		mid := s[len(p0) : len(s)-len(p1)]
+		val, leadZero, ok := parseAnyNonNegInt64Digits(mid)
+		if !ok {
+			return dst
+		}
+		ph := hashBytesFNV64(p0)
+		sh := hashBytesFNV64(p1)
+		idx := -1
+		for t := 0; t < numTpls; t++ {
+			tp := &tpls[t]
+			if tp.prefixHash == ph && tp.suffixHash == sh &&
+				len(tp.prefix) == len(p0) && len(tp.suffix) == len(p1) &&
+				bytes.Equal(tp.prefix, p0) && bytes.Equal(tp.suffix, p1) {
+				idx = t
+				break
+			}
+		}
+		if idx < 0 {
+			if numTpls >= WideSkipMaxTemplates || backOff+len(p0)+len(p1) > len(backing) {
+				return dst
+			}
+			idx = numTpls
+			numTpls++
+			bp := backing[backOff : backOff+len(p0)]
+			copy(bp, p0)
+			backOff += len(p0)
+			bs := backing[backOff : backOff+len(p1)]
+			copy(bs, p1)
+			backOff += len(p1)
+			tpls[idx] = tplBoundAccum{
+				prefix:         bp,
+				suffix:         bs,
+				prefixHash:     ph,
+				suffixHash:     sh,
+				minVal:         val,
+				maxVal:         val,
+				minDigits:      len(mid),
+				maxDigits:      len(mid),
+				anyLeadingZero: leadZero,
+			}
+		} else {
+			tp := &tpls[idx]
+			if val < tp.minVal {
+				tp.minVal = val
+			}
+			if val > tp.maxVal {
+				tp.maxVal = val
+			}
+			if len(mid) < tp.minDigits {
+				tp.minDigits = len(mid)
+			}
+			if len(mid) > tp.maxDigits {
+				tp.maxDigits = len(mid)
+			}
+			if leadZero {
+				tp.anyLeadingZero = true
+			}
+		}
+	}
+	if numTpls == 0 {
+		return dst
+	}
+
+	need := 1
+	for t := 0; t < numTpls; t++ {
+		tp := &tpls[t]
+		if tp.anyLeadingZero {
+			if tp.minDigits != tp.maxDigits || tp.minDigits < 2 || tp.minDigits > 19 {
+				return dst
+			}
+			tp.padWidth = uint8(tp.minDigits)
+		}
+		need += tplBoundHeaderBytes
+		if len(tp.prefix) <= WideSkipMaxTemplateBoundBytes && len(tp.suffix) <= WideSkipMaxTemplateBoundBytes {
+			need += len(tp.prefix) + len(tp.suffix)
+		}
+	}
+
+	// Reserve headroom for subsequent columns in the trailer.
+	budget := WideSkipMaxTotalBytes - (len(dst) - start)
+	for j := ci + 1; j < len(wb.Cols); j++ {
+		budget -= 2
+		switch wb.Cols[j].Type {
+		case TypeBytes:
+			budget -= 4 + 2*WideSkipMaxBoundBytes
+		case TypeInt64, TypeDecimal, TypeFloat64:
+			budget -= 16
+		case TypeBool:
+			budget -= 2
+		}
+	}
+	if need > budget {
+		return dst
+	}
+
+	dst = append(dst, uint8(numTpls))
+	for t := 0; t < numTpls; t++ {
+		tp := &tpls[t]
+		hasBytes := len(tp.prefix) <= WideSkipMaxTemplateBoundBytes && len(tp.suffix) <= WideSkipMaxTemplateBoundBytes
+		var tFlags uint8
+		if hasBytes {
+			tFlags |= tplBoundHasBytes
+		}
+		dst = binary.LittleEndian.AppendUint64(dst, tp.prefixHash)
+		dst = binary.LittleEndian.AppendUint64(dst, tp.suffixHash)
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(tp.prefix)))
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(tp.suffix)))
+		dst = append(dst, tp.padWidth, tFlags)
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(tp.minVal))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(tp.maxVal))
+		if hasBytes {
+			dst = append(dst, tp.prefix...)
+			dst = append(dst, tp.suffix...)
+		}
+	}
+	return dst
+}
+
+func validateWideTemplateBounds(entry []byte, pos int) (int, error) {
+	if pos >= len(entry) {
+		return 0, ErrWideSkipCorrupt
+	}
+	count := int(entry[pos])
+	pos++
+	if count < 1 || count > WideSkipMaxTemplates {
+		return 0, ErrWideSkipCorrupt
+	}
+	for range count {
+		if pos+tplBoundHeaderBytes > len(entry) {
+			return 0, ErrWideSkipCorrupt
+		}
+		pHash := binary.LittleEndian.Uint64(entry[pos : pos+8])
+		sHash := binary.LittleEndian.Uint64(entry[pos+8 : pos+16])
+		pLen := int(binary.LittleEndian.Uint16(entry[pos+16 : pos+18]))
+		sLen := int(binary.LittleEndian.Uint16(entry[pos+18 : pos+20]))
+		padWidth := entry[pos+20]
+		tFlags := entry[pos+21]
+		minVal := int64(binary.LittleEndian.Uint64(entry[pos+22 : pos+30]))
+		maxVal := int64(binary.LittleEndian.Uint64(entry[pos+30 : pos+38]))
+		pos += tplBoundHeaderBytes
+		if pLen > WideSkipMaxTemplateStaticLen || sLen > WideSkipMaxTemplateStaticLen ||
+			padWidth > 19 || tFlags&^tplBoundHasBytes != 0 ||
+			minVal < 0 || maxVal < minVal {
+			return 0, ErrWideSkipCorrupt
+		}
+		if padWidth > 0 && padWidth < 19 && maxVal >= pow10I64[padWidth] {
+			return 0, ErrWideSkipCorrupt
+		}
+		if tFlags&tplBoundHasBytes != 0 {
+			if pLen > WideSkipMaxTemplateBoundBytes || sLen > WideSkipMaxTemplateBoundBytes ||
+				pos+pLen+sLen > len(entry) {
+				return 0, ErrWideSkipCorrupt
+			}
+			pfx := entry[pos : pos+pLen]
+			sfx := entry[pos+pLen : pos+pLen+sLen]
+			if hashBytesFNV64(pfx) != pHash || hashBytesFNV64(sfx) != sHash {
+				return 0, ErrWideSkipCorrupt
+			}
+			pos += pLen + sLen
+		}
+	}
+	return pos, nil
+}
+
+func (s WideSkipView) templateBoundsSlice(col int) (sec []byte, allNull, ok bool) {
+	e, found := s.colSlice(col)
+	if !found {
+		return nil, false, false
+	}
+	flags := e[1]
+	if flags&WideSkipFlagAllNull != 0 {
+		return nil, true, true
+	}
+	if ColType(e[0]) != TypeBytes || flags&WideSkipFlagHasTemplateBounds == 0 {
+		return nil, false, false
+	}
+	pos := 2
+	if flags&WideSkipFlagHasMinMax != 0 {
+		if pos+2 > len(e) {
+			return nil, false, false
+		}
+		pos += 2 + int(binary.LittleEndian.Uint16(e[pos:pos+2]))
+		if pos+2 > len(e) {
+			return nil, false, false
+		}
+		pos += 2 + int(binary.LittleEndian.Uint16(e[pos:pos+2]))
+	}
+	if flags&WideSkipFlagHasVTT1 != 0 {
+		if pos+4 > len(e) {
+			return nil, false, false
+		}
+		vttLen := uint64(binary.LittleEndian.Uint32(e[pos : pos+4]))
+		pos += 4
+		if vttLen > uint64(len(e)-pos) {
+			return nil, false, false
+		}
+		pos += int(vttLen)
+	}
+	if pos >= len(e) {
+		return nil, false, false
+	}
+	return e[pos:len(e):len(e)], false, true
+}
+
+// HasTemplateBounds reports whether col carries per-template single-int64-slot bounds.
+func (s WideSkipView) HasTemplateBounds(col int) bool {
+	_, allNull, ok := s.templateBoundsSlice(col)
+	return ok && !allNull
+}
+
+type decodedTplBound struct {
+	pHash, sHash   uint64
+	pLen, sLen     int
+	padWidth       uint8
+	hasBytes       bool
+	minVal, maxVal int64
+	prefix, suffix []byte
+}
+
+func readTplBound(sec []byte, pos int) (decodedTplBound, int, bool) {
+	var tb decodedTplBound
+	if pos+tplBoundHeaderBytes > len(sec) {
+		return tb, 0, false
+	}
+	tb.pHash = binary.LittleEndian.Uint64(sec[pos : pos+8])
+	tb.sHash = binary.LittleEndian.Uint64(sec[pos+8 : pos+16])
+	tb.pLen = int(binary.LittleEndian.Uint16(sec[pos+16 : pos+18]))
+	tb.sLen = int(binary.LittleEndian.Uint16(sec[pos+18 : pos+20]))
+	tb.padWidth = sec[pos+20]
+	tFlags := sec[pos+21]
+	tb.minVal = int64(binary.LittleEndian.Uint64(sec[pos+22 : pos+30]))
+	tb.maxVal = int64(binary.LittleEndian.Uint64(sec[pos+30 : pos+38]))
+	pos += tplBoundHeaderBytes
+	if tb.padWidth > 19 || tFlags&^tplBoundHasBytes != 0 || tb.minVal < 0 || tb.maxVal < tb.minVal {
+		return tb, 0, false
+	}
+	if tFlags&tplBoundHasBytes != 0 {
+		if pos+tb.pLen+tb.sLen > len(sec) {
+			return tb, 0, false
+		}
+		tb.hasBytes = true
+		tb.prefix = sec[pos : pos+tb.pLen]
+		tb.suffix = sec[pos+tb.pLen : pos+tb.pLen+tb.sLen]
+		pos += tb.pLen + tb.sLen
+	}
+	return tb, pos, true
+}
+
+// CanSkipTemplateEq reports whether col == lit is provably absent using
+// WSK1 per-template single-int64-slot bounds. Always fails open (returns false)
+// when metadata is missing, ambiguous, or malformed.
+func (s WideSkipView) CanSkipTemplateEq(col int, lit []byte) bool {
+	sec, allNull, ok := s.templateBoundsSlice(col)
+	if !ok {
+		return false
+	}
+	if allNull {
+		return true
+	}
+	count := int(sec[0])
+	if count < 1 || count > WideSkipMaxTemplates {
+		return false
+	}
+	pos := 1
+	for range count {
+		tb, next, valid := readTplBound(sec, pos)
+		if !valid {
+			return false
+		}
+		pos = next
+		if len(lit) < tb.pLen+tb.sLen+1 {
+			continue
+		}
+		if tb.hasBytes {
+			if !bytes.Equal(lit[:tb.pLen], tb.prefix) || !bytes.Equal(lit[len(lit)-tb.sLen:], tb.suffix) {
+				continue
+			}
+		} else {
+			if hashBytesFNV64(lit[:tb.pLen]) != tb.pHash || hashBytesFNV64(lit[len(lit)-tb.sLen:]) != tb.sHash {
+				continue
+			}
+		}
+		mid := lit[tb.pLen : len(lit)-tb.sLen]
+		var val int64
+		var parsed bool
+		if tb.padWidth == 0 {
+			val, parsed = isCanonicalNonNegInt64(mid)
+		} else {
+			val, parsed = parseFixedWidthNonNegInt64(mid, int(tb.padWidth))
+		}
+		if !parsed || val < tb.minVal || val > tb.maxVal {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func fixedPadDigitsOverlap(digits []byte, padWidth int, minVal, maxVal int64) bool {
+	var lo, hi uint64
+	loOv := false
+	hiOv := false
+	for _, b := range digits {
+		d := uint64(b - '0')
+		if !loOv {
+			if lo > (uint64(math.MaxInt64)-d)/10 {
+				loOv = true
+			} else {
+				lo = lo*10 + d
+			}
+		}
+		if !hiOv {
+			if hi > (uint64(math.MaxInt64)-d)/10 {
+				hiOv = true
+			} else {
+				hi = hi*10 + d
+			}
+		}
+	}
+	for i := len(digits); i < padWidth; i++ {
+		if !loOv {
+			if lo > uint64(math.MaxInt64)/10 {
+				loOv = true
+			} else {
+				lo *= 10
+			}
+		}
+		if !hiOv {
+			if hi > (uint64(math.MaxInt64)-9)/10 {
+				hiOv = true
+			} else {
+				hi = hi*10 + 9
+			}
+		}
+	}
+	if loOv {
+		return false
+	}
+	hiVal := int64(math.MaxInt64)
+	if !hiOv {
+		hiVal = int64(hi)
+	}
+	return hiVal >= minVal && int64(lo) <= maxVal
+}
+
+// CanSkipTemplatePrefix reports whether col LIKE 'prefix%' (case-sensitive) is
+// provably absent using WSK1 per-template single-int64-slot bounds. Always fails
+// open (returns false) when metadata is missing, ambiguous, hash-only where raw
+// prefix/suffix bytes are required, or malformed.
+func (s WideSkipView) CanSkipTemplatePrefix(col int, prefix []byte) bool {
+	sec, allNull, ok := s.templateBoundsSlice(col)
+	if !ok {
+		return false
+	}
+	if allNull {
+		return true
+	}
+	if len(prefix) == 0 {
+		return false
+	}
+	count := int(sec[0])
+	if count < 1 || count > WideSkipMaxTemplates {
+		return false
+	}
+	pos := 1
+	for range count {
+		tb, next, valid := readTplBound(sec, pos)
+		if !valid {
+			return false
+		}
+		pos = next
+		if len(prefix) <= tb.pLen {
+			if !tb.hasBytes {
+				return false
+			}
+			if bytes.HasPrefix(tb.prefix, prefix) {
+				return false
+			}
+			continue
+		}
+		if tb.hasBytes {
+			if !bytes.Equal(prefix[:tb.pLen], tb.prefix) {
+				continue
+			}
+		} else {
+			if hashBytesFNV64(prefix[:tb.pLen]) != tb.pHash {
+				continue
+			}
+		}
+		rem := prefix[tb.pLen:]
+		dEnd := 0
+		for dEnd < len(rem) && isASCIIDigit(rem[dEnd]) {
+			dEnd++
+		}
+		if dEnd == 0 {
+			continue
+		}
+		digits := rem[:dEnd]
+		if dEnd == len(rem) {
+			if tb.padWidth == 0 {
+				if tb.sLen > 0 && (!tb.hasBytes || isASCIIDigit(tb.suffix[0])) {
+					return false
+				}
+				ranges, n := int64PrefixRanges(digits)
+				if n == 0 {
+					continue
+				}
+				for _, r := range ranges[:n] {
+					if r.hi >= tb.minVal && r.lo <= tb.maxVal {
+						return false
+					}
+				}
+				continue
+			}
+			pw := int(tb.padWidth)
+			if len(digits) > pw {
+				if tb.sLen > 0 && (!tb.hasBytes || isASCIIDigit(tb.suffix[0])) {
+					return false
+				}
+				if !tb.hasBytes {
+					return false
+				}
+				val, parsed := parseFixedWidthNonNegInt64(digits[:pw], pw)
+				if !parsed || val < tb.minVal || val > tb.maxVal {
+					continue
+				}
+				tail := digits[pw:]
+				if len(tail) > tb.sLen || !bytes.HasPrefix(tb.suffix, tail) {
+					continue
+				}
+				return false
+			}
+			if fixedPadDigitsOverlap(digits, pw, tb.minVal, tb.maxVal) {
+				return false
+			}
+			continue
+		}
+		var val int64
+		var parsed bool
+		if tb.padWidth == 0 {
+			val, parsed = isCanonicalNonNegInt64(digits)
+		} else {
+			val, parsed = parseFixedWidthNonNegInt64(digits, int(tb.padWidth))
+		}
+		if !parsed || val < tb.minVal || val > tb.maxVal {
+			continue
+		}
+		tail := rem[dEnd:]
+		if len(tail) > tb.sLen {
+			continue
+		}
+		if !tb.hasBytes {
+			return false
+		}
+		if bytes.HasPrefix(tb.suffix, tail) {
+			return false
+		}
+	}
+	return true
 }

@@ -190,24 +190,8 @@ func commonPrimaryLeafValidateExpectedRef(
 }
 
 func compactPrimaryStripeExtentClass(need int) int {
-	switch {
-	case need <= 4<<10:
-		return 4 << 10
-	case need <= 8<<10:
-		return 8 << 10
-	case need <= 12<<10:
-		return 12 << 10
-	case need <= 16<<10:
-		return 16 << 10
-	case need <= 24<<10:
-		return 24 << 10
-	case need <= 32<<10:
-		return 32 << 10
-	case need <= 48<<10:
-		return 48 << 10
-	case need <= CommonPrimaryLeafMaxExtentBytes:
-		return CommonPrimaryLeafMaxExtentBytes
-	default:
-		return (need + int(physicalPageQuantum) - 1) &^ (int(physicalPageQuantum) - 1)
+	if need <= int(physicalPageQuantum) {
+		return int(physicalPageQuantum)
 	}
+	return (need + int(physicalPageQuantum) - 1) &^ (int(physicalPageQuantum) - 1)
 }

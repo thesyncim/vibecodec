@@ -199,6 +199,17 @@ func (col *Column) decodeInt64Row(enc Encoding, rows, rowIdx int, data []byte) e
 			}
 			col.AppendInt64(unpackDeltaInt64At(packed, base, minDelta, bw, rowIdx))
 			return nil
+		case 2: // ZigZag-Delta-Bitpack — prefix sum up to rowIdx without allocating full vector.
+			packed := data[10:]
+			if len(packed) != packedByteLen(rows-1, bw) {
+				return ErrCorruptStream
+			}
+			curV := uint64(base)
+			for r := 0; r < rowIdx; r++ {
+				curV += uint64(zigzagDecode64(unpackBitWidthAt(packed, r, bw)))
+			}
+			col.AppendInt64(int64(curV))
+			return nil
 		default:
 			return ErrCorruptStream
 		}

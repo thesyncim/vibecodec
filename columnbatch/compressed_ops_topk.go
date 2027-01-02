@@ -466,21 +466,36 @@ func (vs *VerifiedStripe) TopKEncodedInt64Into(
 	case EncDeltaFOR:
 		fv, fok := vs.RawFORCol(colIdx)
 		if !fok {
-			if len(ci.data) < 18 || ci.data[0] != 1 {
+			if len(ci.data) < 10 {
 				return dst[:0], 0, false, nil
 			}
+			mode := ci.data[0]
 			bw := int(ci.data[1])
 			if bw > 64 {
 				return dst[:0], 0, false, ErrCorruptStream
 			}
 			base := int64(binary.LittleEndian.Uint64(ci.data[2:10]))
-			minDelta := int64(binary.LittleEndian.Uint64(ci.data[10:18]))
-			packed := ci.data[18:]
-			if len(packed) != packedByteLen(ci.rows-1, bw) {
-				return dst[:0], 0, false, ErrCorruptStream
-			}
 			vals := sc.ensureI64(ci.rows)
-			unpackDeltaInt64(vals, packed, base, minDelta, bw)
+			switch mode {
+			case 1:
+				if len(ci.data) < 18 {
+					return dst[:0], 0, false, ErrCorruptStream
+				}
+				minDelta := int64(binary.LittleEndian.Uint64(ci.data[10:18]))
+				packed := ci.data[18:]
+				if len(packed) != packedByteLen(ci.rows-1, bw) {
+					return dst[:0], 0, false, ErrCorruptStream
+				}
+				unpackDeltaInt64(vals, packed, base, minDelta, bw)
+			case 2:
+				packed := ci.data[10:]
+				if len(packed) != packedByteLen(ci.rows-1, bw) {
+					return dst[:0], 0, false, ErrCorruptStream
+				}
+				unpackZigZagDeltaInt64(vals, packed, base, bw)
+			default:
+				return dst[:0], 0, false, nil
+			}
 			unpacked = uint64(ci.rows)
 			for i := range count {
 				pr := i

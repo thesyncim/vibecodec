@@ -394,6 +394,28 @@ func unpackDeltaInt64General(dst []int64, packed []byte, first, minDelta int64, 
 	}
 }
 
+func unpackZigZagDeltaInt64(dst []int64, packed []byte, first int64, bw int) {
+	if len(dst) == 0 {
+		return
+	}
+	dst[0] = first
+	if len(dst) <= 1 {
+		return
+	}
+	if bw == 0 {
+		for i := 1; i < len(dst); i++ {
+			dst[i] = first
+		}
+		return
+	}
+	unpackGeneralBits(dst[1:], packed, 0, bw)
+	prev := uint64(first)
+	for i := 1; i < len(dst); i++ {
+		prev += uint64(zigzagDecode64(uint64(dst[i])))
+		dst[i] = int64(prev)
+	}
+}
+
 func unpackUint32(dst []uint32, packed []byte, bw int) {
 	if len(dst) == 0 {
 		return
