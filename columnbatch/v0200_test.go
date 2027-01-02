@@ -803,6 +803,86 @@ func TestFilterEncodedBytesRangeStrictNonDigitBoundary(t *testing.T) {
 	}
 }
 
+func TestMatchLikeBytesUTF8Regression(t *testing.T) {
+	// Reproduces UTF-8 rune mismatch in case-sensitive LIKE:
+	// "café" (4 runes, 5 UTF-8 bytes) LIKE 'caf_' must match.
+	vocab := []string{"café", "cafe", "café!", "東京", "aébé", "café_x", `x\éy`}
+	cases := []struct {
+		pat  string
+		want []uint32
+	}{
+		{"caf_", []uint32{0, 1}},
+		{"caf__", []uint32{2}},
+		{"__", []uint32{3}},
+		{"___", nil},
+		{"%é", []uint32{0, 4}},
+		{"%b_", []uint32{4}},
+		{`caf\é`, []uint32{0}},
+		{`café\_x`, []uint32{5}},
+		{`x\\\éy`, []uint32{6}},
+		{"_é_é", []uint32{4}},
+	}
+	// Direct matchLikeBytes check.
+	for _, tc := range cases {
+		var got []uint32
+		for i, s := range vocab {
+			if matchLikeBytes([]byte(s), tc.pat, false) {
+				got = append(got, uint32(i))
+			}
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("matchLikeBytes pat=%q: got %v want %v", tc.pat, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("matchLikeBytes pat=%q idx=%d: got %d want %d", tc.pat, i, got[i], tc.want[i])
+			}
+		}
+	}
+
+	// Via VerifiedStripe.MatchTextLikeRange on EncDict (repeated vocab).
+	const reps = 16
+	rows := len(vocab) * reps
+	var wb WideBatch
+	wb.ResetSchema(ColSpec{Name: "s", Type: TypeBytes})
+	for range reps {
+		for _, s := range vocab {
+			wb.Cols[0].AppendString(s)
+		}
+	}
+	wb.Rows = rows
+	_, vs := encodeTestWideStripe(t, &wb)
+	if vs.ColEncoding(0) != EncDict {
+		t.Fatalf("expected EncDict, got %s", vs.ColEncoding(0))
+	}
+	var sc CompressedOpScratch
+	var got []uint32
+	for _, tc := range cases {
+		var ok bool
+		var err error
+		got, ok, err = vs.MatchTextLikeRange(0, tc.pat, false, 0, rows, got[:0], &sc)
+		if err != nil || !ok {
+			t.Fatalf("EncDict pat=%q: ok=%v err=%v", tc.pat, ok, err)
+		}
+		wantLen := len(tc.want) * reps
+		if len(got) != wantLen {
+			t.Fatalf("EncDict pat=%q: got %d rows want %d (%v)", tc.pat, len(got), wantLen, got)
+		}
+	}
+	// Verify 0 allocs warm on UTF-8 LIKE.
+	allocs := testing.AllocsPerRun(100, func() {
+		var ok bool
+		var err error
+		got, ok, err = vs.MatchTextLikeRange(0, "caf_", false, 0, rows, got[:0], &sc)
+		if !ok || err != nil || len(got) != 2*reps {
+			t.Fatalf("alloc check failed: len=%d ok=%v err=%v", len(got), ok, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("UTF-8 MatchTextLikeRange allocated %v allocs/op, want 0", allocs)
+	}
+}
+
 func FuzzV0200Codecs(f *testing.F) {
 	keys := make([][]byte, 8)
 	for i := range keys {
